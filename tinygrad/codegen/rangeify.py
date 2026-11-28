@@ -317,6 +317,9 @@ split_kernels = PatternMatcher([
 def get_kernel_graph(tsink:UOp) -> UOp:
   # convert movement ops to ranges
   tsink = run_rangeify(tsink)
+  if any(u.op is Ops.STAGE and isinstance(u.arg.device, str) and u.arg.device.split(":")[0] == "TT" for u in tsink.toposort()):
+    from tinygrad.renderer.tt import tt_keep_mvmul_operands
+    tsink = tt_keep_mvmul_operands(tsink)
 
   # cleanups for speed and runability
   tsink = graph_rewrite(tsink,

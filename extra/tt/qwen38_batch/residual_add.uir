@@ -1,0 +1,25 @@
+%0 = param 163840 slot=1 dtype=bf16 tiles=[16 16]
+%1 = reshape %0 [160 32 32]
+%2 = special 80 name=gidx0
+%3 = mul %2 -1
+%4 = add 239 %3
+%5 = div %4 80
+%6 = range %5 slot=0
+%7 = mul %6 80
+%8 = add %2 %7
+%9 = index %1 %8
+%10 = buffer 1024 slot=0 dtype=bf16 addrspace=LOCAL tiles=[16 16] depth=2
+%11 = reshape %10 [32 32]
+%12 = store %11 %9
+%13 = after %11 %12
+%14 = buffer 1024 slot=1 dtype=bf16 addrspace=LOCAL tiles=[16 16] depth=2
+%15 = reshape %14 [32 32]
+%16 = param 163840 slot=0 dtype=bf16 tiles=[16 16]
+%17 = reshape %16 [160 32 32]
+%18 = index %17 %8
+%19 = store %15 %18
+%20 = after %15 %19
+%21 = add %13 %20
+%22 = store %9 %21
+%23 = end %22 %6
+%24 = sink %23

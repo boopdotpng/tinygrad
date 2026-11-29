@@ -119,7 +119,7 @@ class Tensor(Mixin):
         data = _fromnp(data.astype(npdtype) if _dtype is not None and (npdtype:=_to_np_dtype(_dtype)) is not None else data)
       elif isinstance(data, pathlib.Path):
         _dtype = _dtype or dtypes.uint8
-        data = UOp.new_buffer(f"DISK:{data.resolve()}", data.stat().st_size // _dtype.itemsize, _dtype)
+        data = UOp.new_buffer(f"DISK:{data.resolve()}", _dtype.numel(data.stat().st_size), _dtype)
 
     # by this point, it has to be a UOp
     if not isinstance(data, UOp): raise RuntimeError(f"can't create Tensor from {data!r} with type {type(data)}")

@@ -1,0 +1,10 @@
+%0 = param 512 slot=1 dtype=u32
+%1 = reshape %0 [32 16]
+%2 = buffer 512 slot=0 dtype=u32 addrspace=SCALAR
+%3 = reshape %2 [32 16]
+%4 = param 512 slot=0 dtype=u32 addrspace=HOST
+%5 = reshape %4 [32 16]
+%6 = store %3 %5
+%7 = after %3 %6
+%8 = store %1 %7
+%9 = sink %8

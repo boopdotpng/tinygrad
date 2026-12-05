@@ -111,8 +111,8 @@ class TestTT(unittest.TestCase):
     for i in range(RING_DEPTH * 2): (a, b)[(i + 1) % 2].copy_from((a, b)[i % 2])
     self.assertEqual(bytes(a.as_memoryview()), bytes(host.host[:]))
 
-  def test_lowering_not_implemented(self):
-    with self.assertRaises(NotImplementedError): (tt(range(16)) + 1).realize()
+  def test_lowering(self): # a tinygrad kernel, lowered by the TT renderer
+    self.assertEqual((tt(range(300)) + 1).tolist(), list(range(1, 301)))
 
 if __name__ == "__main__":
   unittest.main()

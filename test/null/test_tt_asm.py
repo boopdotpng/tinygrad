@@ -47,10 +47,13 @@ class TestTTProgram(unittest.TestCase):
     self.assertEqual(struct.unpack_from("<2I", blob, PROG_HDR), (0x00100293, 0x00008067))
     self.assertEqual(struct.unpack_from("<2I", blob, PROG_HDR + 32), (isa.inline(0x7100bf80), 0x00200313))
 
-  def test_no_lowering(self):
-    out, inp, i = UOp.param(0, dtypes.int, 4), UOp.param(1, dtypes.int, 4), UOp.range(4, 0)
+  def test_lowering(self): # a scheduled kernel lowers to one packed program for every worker
+    out, inp, i = UOp.param(0, dtypes.float, 300), UOp.param(1, dtypes.float, 300), UOp.range(300, 0)
     ast = out[i].store(inp[i] + 1).end(i).sink(arg=KernelInfo(name="add_one"))
-    with self.assertRaises(NotImplementedError): to_program(ast, TTRenderer(Target("TT", arch="p150a")))
+    prg = to_program(ast, TTRenderer(Target("TT", arch="p150a")))
+    offs = struct.unpack_from("<5I", blob:=prg.src[3].arg)
+    self.assertTrue(all(o == 0 or PROG_HDR <= o < len(blob) for o in offs) and any(offs))
+    self.assertEqual((prg.arg.global_size, prg.arg.outs, prg.arg.ins), ((138, 1, 1), (0,), (1,)))
 
 if __name__ == "__main__":
   unittest.main()

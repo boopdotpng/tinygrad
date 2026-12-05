@@ -5,7 +5,7 @@ from tinygrad.codegen.hcq2 import HWQueue, to_name, patch, pack_args, make_progr
 from tinygrad.uop.ops import UOp, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.device import BufferStorage, BufferSpec, Buffer, Allocator, Compiled, host_of
 from tinygrad.dtype import dtypes
-from tinygrad.helpers import round_up, getenv, fetch, pluralize, unwrap
+from tinygrad.helpers import round_up, getenv, fetch, pluralize, unwrap, FUSE_MATMUL_INPUTS
 from tinygrad.renderer.tt import TTRenderer, MAX_ARGS, isa
 from tinygrad.runtime.support.memory import MMIOInterface, TLSFAllocator
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices
@@ -232,6 +232,8 @@ class TTDevice(Compiled):
   ifaces = [KMDIface]
 
   def __init__(self, device:str=""):
+    # the matrix unit unpacks its operands from L1: math on a matmul input can't be folded into the load, so it gets its own kernel
+    FUSE_MATMUL_INPUTS.value = 0
     self.iface = self._select_iface(device)
     super().__init__(device, TTAllocator(self), None, arch=self.iface.card, props={"cols": self.iface.cols, "banks": self.iface.banks})
     self.timestamp_divider = float(self.iface.telemetry(TAG_AICLK)) # the wall clock ticks at aiclk, in MHz

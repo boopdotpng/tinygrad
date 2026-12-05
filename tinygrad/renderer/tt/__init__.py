@@ -1,5 +1,7 @@
 import struct
-from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
+from dataclasses import replace
+from tinygrad.dtype import AddrSpace
+from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, ProgramInfo
 from tinygrad.helpers import panic
 from tinygrad.renderer.x86 import ISARenderer
 from tinygrad.renderer.tt import isa
@@ -24,6 +26,28 @@ def pack_program(code:dict[str, bytes], ctrl_bytes:int=0) -> bytes:
 
 class TTRenderer(ISARenderer):
   device = "TT"
+
+  def lower_kernel(self, ast:UOp) -> UOp|None:
+    """the scheduled kernel through blackhole-py's TT compiler (until it lives here): cut, tiled for every worker, lowered to the five RISCs'
+    images. Every buffer is linear (row-major, unpadded, like every other device's): the data movers tile it row by row"""
+    from tinybh.compiler import lower, tile, uir
+    from tinybh.dtype import dtypes as bh_dtypes
+    from tinybh.layout import LINEAR
+    params = sorted({u.arg.slot: u for u in ast.toposort() if u.op is Ops.PARAM}.values(), key=lambda p: p.arg.slot)
+    if [p.arg.slot for p in params] != list(range(len(params))):
+      raise RuntimeError(f"TT kernel params aren't slots 0..n-1: {[p.arg.slot for p in params]}")
+    def arg(p:UOp) -> uir.Arg:
+      if p.addrspace is AddrSpace.ALU: return uir.Arg(f"b{p.arg.slot}", p.arg.slot, bh_dtypes.u32, (), None)
+      return uir.Arg(f"b{p.arg.slot}", p.arg.slot, lower.storage(p.dtype), (p.src[0].arg if p.src else 1,), LINEAR)
+    args = [arg(p) for p in params]
+    workers = 10 * int(self.target.get("cols", 14)) - 2   # every worker: the CP and the DMA core end the last column
+    k = uir.from_tinygrad(ast)
+    images, layout, _, _ = lower.lower(tile.tile(k, workers), args)
+    info = ProgramInfo.from_sink(ast, self.target)
+    outs = tuple(sorted({u.src[0].buf_uop.arg.slot for u in ast.toposort() if u.op is Ops.STORE}))
+    info = replace(info, global_size=(workers, 1, 1), outs=outs, ins=tuple(s for s in info.globals if s not in outs))
+    image = pack_program(images, layout.ctrl_bytes)
+    return UOp(Ops.PROGRAM, src=(ast, UOp(Ops.LINEAR), UOp(Ops.SOURCE, arg=""), UOp(Ops.BINARY, arg=image)), arg=info)
   # TODO: lower uops to the RV32 and Tensix instructions of the five RISCs
   pre_isel_matcher = PatternMatcher([(UPat(Ops.SINK), lambda: panic(NotImplementedError, "TT can't lower kernels yet, only run assembled programs"))])
   isel_matcher = pre_regalloc_matcher = post_regalloc_matcher = PatternMatcher([])

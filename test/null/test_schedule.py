@@ -1832,5 +1832,18 @@ class TestCopyFolding(unittest.TestCase):
     s_out = forward_call_outputs(UOp.sink(s_tgt.store(s_alloc.after(UOp.sink().call(s_alloc)).shrink(((0, 2), (0, 3))))))
     self.assertIn(Ops.ALLOC, [u.op for u in s_out.toposort()])
 
+class TestFuseMatmulInputs(unittest.TestCase):
+  # FUSE_MATMUL_INPUTS=0: a matmul's inputs are plain loads. computed inputs get their own kernel, epilogues and casts still fuse
+  def setUp(self): self.x, self.w = Tensor.empty(16, 32), Tensor.empty(32, 8)
+  def test_prologue_fused_by_default(self): check_schedule((self.x * 2 + 1) @ self.w, 1)
+  def test_prologue_kept(self):
+    with Context(FUSE_MATMUL_INPUTS=0): check_schedule((self.x * 2 + 1) @ self.w, 2)
+  def test_prologue_through_permute(self):
+    with Context(FUSE_MATMUL_INPUTS=0): check_schedule((self.w * 2).T @ self.x.T, 2)
+  def test_epilogue_fused(self):
+    with Context(FUSE_MATMUL_INPUTS=0): check_schedule((self.x @ self.w).relu() + 1, 1)
+  def test_cast_fused(self):
+    with Context(FUSE_MATMUL_INPUTS=0): check_schedule(self.x.cast(dtypes.half) @ self.w.cast(dtypes.half), 1)
+
 if __name__ == '__main__':
   unittest.main(verbosity=2)

@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, replace
 from tinygrad.uop.ops import PatternMatcher, UPat, Ops, UOp, resolve, GroupOp, graph_rewrite, sint, AxisType, rewrite_group, broadcast_axes
 from tinygrad.uop.ops import gate_kernel_sink, StageOpts
 from tinygrad.uop.symbolic import symbolic, pm_simplify_valid, pm_drop_and_clauses
-from tinygrad.helpers import argsort, all_same, cpu_profile, Context, SPEC
+from tinygrad.helpers import argsort, all_same, cpu_profile, Context, SPEC, FUSE_MATMUL_INPUTS
 
 @dataclass
 class IndexingContext:
@@ -39,7 +39,25 @@ def realize_custom_kernel_srcs(ctx:IndexingContext, c:UOp) -> None:
       ctx.realize_map[s] = None
       ctx.non_removable[s] = None
 
+def realize_matmul_inputs(ctx:IndexingContext, r:UOp) -> None:
+  # FUSE_MATMUL_INPUTS=0: a matmul (a sum of products with a broadcast factor) loads its factors straight from memory, so one
+  # that is computed (or computed then cast) gets its own kernel
+  if FUSE_MATMUL_INPUTS or r.arg[0] is not Ops.ADD: return
+  body = r.src[0]
+  while body.op is Ops.CAST or body.op in GroupOp.Movement: body = body.src[0]
+  if body.op is not Ops.MUL or not any(broadcast_axes(f.shape, body.shape) for f in body.src): return
+  def computed(u:UOp) -> bool:
+    while u.op is Ops.CAST or u.op in GroupOp.Movement: u = u.src[0]
+    return u.op in GroupOp.ALU or (u.op is Ops.STACK and any(computed(s) for s in u.src))
+  for f in body.src:
+    while f.op in GroupOp.Movement: f = f.src[0]
+    if computed(f):
+      ctx.realize_map[f] = None
+      ctx.non_removable[f] = None
+
 pm_generate_realize_map = PatternMatcher([
+  # realize the computed inputs of matmuls on devices that can't fuse them
+  (UPat(Ops.REDUCE, name="r"), realize_matmul_inputs),
   # realize the inputs of custom kernel calls
   (UPat(Ops.CALL, src=(UPat((Ops.SINK, Ops.PROGRAM)),), name="c", allow_any_len=True), realize_custom_kernel_srcs),
   # always realize

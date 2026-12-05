@@ -7,19 +7,16 @@ from tinygrad.runtime.ops_tt import RING_DEPTH
 
 @functools.cache
 def plus_one(n:int) -> tuple[bytes, int]:
-  """x + 1 on n float32s, compiled by blackhole-py's TT compiler (until it lives in the renderer): [n / 16, 16] in 8 x 16 tiles, which
-  is the flat buffer when n is a multiple of 128. -> the packed program and the workers it runs on"""
-  import tinybh as bh
-  from types import SimpleNamespace
-  from tinybh.compiler import compile as bh_compile
-  @bh.kernel
-  def k(k, out, x):
-    rows, cols = out.tiles
-    for t in range(k.core_id, rows * cols, k.num_cores):
-      out[t // cols, t % cols] = x[t // cols, t % cols] + 1.0
-  arg = SimpleNamespace(shape=(n // 16, 16), dtype=bh.dtypes.fp32, layout=bh.layout.T(8), host=False)
-  prog = bh_compile(k.trace(arg, arg, grid=(14, 10)))
-  return pack_program(prog.images, prog.layout.ctrl_bytes), prog.kernel.worker_count
+  """x + 1 on n float32s, the kernel tinygrad schedules for it lowered by the TT compiler with linear buffers -> the packed
+  program and the workers it runs on"""
+  from tinygrad.renderer.tt import lower, tile, uir
+  from tinygrad.renderer.tt.dtype import dtypes as tt_dtypes
+  from tinygrad.renderer.tt.layout import LINEAR
+  ((k, _),) = uir.tinygrad_calls((Tensor.empty(n, dtype=dtypes.float32, device="CPU") + 1).contiguous())
+  args = [uir.Arg(f"b{i}", i, tt_dtypes.fp32, (n,), LINEAR) for i in range(2)]
+  workers = 10 * int(Device[Device.DEFAULT].renderer.target.get("cols", 14)) - 2
+  images, layout, _, _ = lower.lower(tile.tile(k, workers), args)
+  return pack_program(images, layout.ctrl_bytes), workers
 
 def add_one(out:UOp, inp:UOp) -> UOp:
   assert out.numel() % 128 == 0, "whole 8 x 16 tiles"

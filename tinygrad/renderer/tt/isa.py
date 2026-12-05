@@ -4,7 +4,7 @@ from enum import Enum, IntEnum, IntFlag
 from functools import partial
 from typing import Any, dataclass_transform
 
-# RV32IM and Tensix instruction words for Tenstorrent Blackhole. An instruction is an int with named fields: isa.addi(rd=5, rs1=0, imm=1)
+# descriptions of every instruction and field are in boop-docs isa/index.html
 
 # ---- DSL: one Inst subclass per encoding, fields declared as `name: type = bits[hi:lo]` ----
 
@@ -118,6 +118,7 @@ mulhsu, mulhu = partial(R, opcode=0x33, funct3=2, funct7=1), partial(R, opcode=0
 div, divu = partial(R, opcode=0x33, funct3=4, funct7=1), partial(R, opcode=0x33, funct3=5, funct7=1)
 rem, remu = partial(R, opcode=0x33, funct3=6, funct7=1), partial(R, opcode=0x33, funct3=7, funct7=1)
 fence = partial(I, opcode=0x0F, funct3=0, imm=0xFF)  # imm = pred << 4 | succ, default iorw,iorw
+amoadd, amoswap = partial(R, opcode=0x2F, funct3=2, funct7=0), partial(R, opcode=0x2F, funct3=2, funct7=4)  # .w, local L1 only
 
 RV32 = {n.rstrip("_"): f for n, f in dict(globals()).items() if isinstance(f, partial) and isinstance(f.func, type) and issubclass(f.func, RV)}
 
@@ -268,8 +269,7 @@ STALLWAIT, SEMINIT, SEMWAIT = partial(StallWait, O.STALLWAIT), partial(SemInit, 
 SEMPOST, SEMGET = partial(SemOp, O.SEMPOST), partial(SemOp, O.SEMGET)
 SETC16, WRCFG, RDCFG = partial(SetC16, O.SETC16), partial(WrCfg, O.WRCFG), partial(RdCfg, O.RDCFG)
 CFGSHIFTMASK = partial(CfgShiftMask, O.CFGSHIFTMASK)
-RMWCIB0, RMWCIB1 = partial(RmwCib, O.RMWCIB0), partial(RmwCib, O.RMWCIB1)
-RMWCIB2, RMWCIB3 = partial(RmwCib, O.RMWCIB2), partial(RmwCib, O.RMWCIB3)
+RMWCIB0, RMWCIB1, RMWCIB2, RMWCIB3 = partial(RmwCib, O.RMWCIB0), partial(RmwCib, O.RMWCIB1), partial(RmwCib, O.RMWCIB2), partial(RmwCib, O.RMWCIB3)
 SETDMAREG, SHIFTDMAREG = partial(SetDmaReg, O.SETDMAREG), partial(ShiftDmaReg, O.SHIFTDMAREG)
 ADDDMAREG, SUBDMAREG, MULDMAREG = partial(DmaRegOp, O.ADDDMAREG), partial(DmaRegOp, O.SUBDMAREG), partial(DmaRegOp, O.MULDMAREG)
 LOADIND, STOREIND = partial(LoadInd, O.LOADIND), partial(StoreInd, O.STOREIND)
@@ -287,13 +287,11 @@ ZEROACC, ZEROSRC, CLEARDVALID = partial(ZeroAcc, O.ZEROACC), partial(ZeroSrc, O.
 SETRWC, INCRWC = partial(SetRwc, O.SETRWC), partial(IncRwc, O.INCRWC)
 SFPLOAD, SFPSTORE, SFPLOADMACRO = partial(SfpuMem, O.SFPLOAD), partial(SfpuMem, O.SFPSTORE), partial(SfpuMem, O.SFPLOADMACRO)
 SFPLOADI, SFPCONFIG = partial(SfpuLoadImm, O.SFPLOADI), partial(SfpuConfig, O.SFPCONFIG)
-SFPMAD, SFPADD = partial(SfpuMad, O.SFPMAD), partial(SfpuMad, O.SFPADD)
-SFPMUL, SFPMUL24 = partial(SfpuMad, O.SFPMUL), partial(SfpuMad, O.SFPMUL24)
+SFPMAD, SFPADD, SFPMUL, SFPMUL24 = partial(SfpuMad, O.SFPMAD), partial(SfpuMad, O.SFPADD), partial(SfpuMad, O.SFPMUL), partial(SfpuMad, O.SFPMUL24)
 SFPADDI, SFPMULI = partial(SfpuImm16, O.SFPADDI), partial(SfpuImm16, O.SFPMULI)
 SFPLUT, SFPLUTFP32 = partial(SfpuLut, O.SFPLUT), partial(SfpuLutFp32, O.SFPLUTFP32)
 SFPCAST, SFP_STOCH_RND = partial(SfpuCast, O.SFPCAST), partial(SfpuStochRnd, O.SFP_STOCH_RND)
-SFPARECIP, SFPMOV = partial(SfpuAlu, O.SFPARECIP), partial(SfpuAlu, O.SFPMOV)
-SFPABS, SFPAND = partial(SfpuAlu, O.SFPABS), partial(SfpuAlu, O.SFPAND)
+SFPARECIP, SFPMOV, SFPABS, SFPAND = partial(SfpuAlu, O.SFPARECIP), partial(SfpuAlu, O.SFPMOV), partial(SfpuAlu, O.SFPABS), partial(SfpuAlu, O.SFPAND)
 SFPOR, SFPXOR, SFPNOT, SFPLZ = partial(SfpuAlu, O.SFPOR), partial(SfpuAlu, O.SFPXOR), partial(SfpuAlu, O.SFPNOT), partial(SfpuAlu, O.SFPLZ)
 SFPSHFT, SFPSHFT2, SFPIADD = partial(SfpuAlu, O.SFPSHFT), partial(SfpuAlu, O.SFPSHFT2), partial(SfpuAlu, O.SFPIADD)
 SFPEXEXP, SFPEXMAN, SFPDIVP2 = partial(SfpuAlu, O.SFPEXEXP), partial(SfpuAlu, O.SFPEXMAN), partial(SfpuAlu, O.SFPDIVP2)
@@ -305,8 +303,8 @@ SFPPUSHC, SFPPOPC, SFPCOMPC = partial(SfpuAlu, O.SFPPUSHC), partial(SfpuAlu, O.S
 
 TENSIX: dict[int, type[Tensix]] = {f.args[0]: f.func for f in dict(globals()).values()
                                    if isinstance(f, partial) and isinstance(f.func, type) and issubclass(f.func, Tensix)}
-_HIDDEN: dict[type, tuple[str, ...]] = {c: ("op",) for c in set(TENSIX.values())}
-_HIDDEN |= {c: ("opcode", "funct3", "funct7") for c in (R, I, Shift, S, B, U, J)}
+_HIDDEN: dict[type, tuple[str, ...]] = ({c: ("op",) for c in set(TENSIX.values())} |
+                                       {c: ("opcode", "funct3", "funct7") for c in (R, I, Shift, S, B, U, J)})
 
 def decode(w:int) -> Tensix | None:
   # an unrotated Tensix word, or None if it isn't one we encode (unknown opcode or stray bits)
@@ -314,6 +312,7 @@ def decode(w:int) -> Tensix | None:
   return int.__new__(cls, w)
 
 def inline(w:int) -> int: return (w << 2 | w >> 30) & 0xFFFFFFFF  # as stored in a TRISC instruction stream
+
 def outline(w:int) -> int: return (w >> 2 | w << 30) & 0xFFFFFFFF
 
 MOP_CFG_WORDS = 9

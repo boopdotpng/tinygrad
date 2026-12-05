@@ -28,11 +28,11 @@ class TTRenderer(ISARenderer):
   device = "TT"
 
   def lower_kernel(self, ast:UOp) -> UOp|None:
-    """the scheduled kernel through blackhole-py's TT compiler (until it lives here): cut, tiled for every worker, lowered to the five RISCs'
+    """the scheduled kernel through the TT compiler (uir, tile, lower): cut, tiled for every worker, lowered to the five RISCs'
     images. Every buffer is linear (row-major, unpadded, like every other device's): the data movers tile it row by row"""
-    from tinybh.compiler import lower, tile, uir
-    from tinybh.dtype import dtypes as bh_dtypes
-    from tinybh.layout import LINEAR
+    from tinygrad.renderer.tt import lower, tile, uir
+    from tinygrad.renderer.tt.dtype import dtypes as bh_dtypes
+    from tinygrad.renderer.tt.layout import LINEAR
     params = sorted({u.arg.slot: u for u in ast.toposort() if u.op is Ops.PARAM}.values(), key=lambda p: p.arg.slot)
     if [p.arg.slot for p in params] != list(range(len(params))):
       raise RuntimeError(f"TT kernel params aren't slots 0..n-1: {[p.arg.slot for p in params]}")

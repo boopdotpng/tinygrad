@@ -361,6 +361,12 @@ class Compiled:
   can_recover:bool = False
   var_vals: dict[str, int] = {}
 
+  # tiled storage for a new buffer of this logical shape (ParamArg.layout), None for plain row-major. it's asked without opening the device
+  @staticmethod
+  def default_layout(shape:tuple[int, ...], dtype:DType) -> tuple[int, int, int, int]|None: return None
+  # passes over a whole linear before its kernels compile (e.g. a device's layout assignment), and rewrites of its copies
+  linear_passes:list[Callable[[UOp], UOp]] = []
+
   # hcq2
   pm_encode:PatternMatcher = PatternMatcher([])
   pm_lower:PatternMatcher = PatternMatcher([])

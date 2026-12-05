@@ -44,14 +44,24 @@ class ParamArg:
   # tiled storage layout (e.g. (16, 16) faces, (32, 32) tiles, (1, 16) row-major) and multi-buffer CB depth
   tiles: tuple[int, ...]|None = None
   depth: int = 1
+  # tiled device storage, chosen by the device (Compiled.default_layout) or its layout pass: (r, c, P, e), the buffer's elements as a
+  # row-major [ceil(n / P), P] matrix stored in r x c tiles of e-byte elements (the device's storage format, which may be wider than
+  # the dtype), tile rows then tiles along them, rows padded to r and P to c
+  layout: tuple[int, int, int, int]|None = None
   def __repr__(self):
     fields = (("vmin_vmax", None), ("name", None), ("addrspace", AddrSpace.GLOBAL), ("device", None),
               ("volatile", False), ("image", None), ("bind_on_realize", False), ("val", None), ("spec", None),
-              ("tiles", None), ("depth", 1))
+              ("tiles", None), ("depth", 1), ("layout", None))
     args = [repr(self.slot), repr(self.dtype)] + [f"{k}={v!r}" for k,default in fields if (v:=getattr(self, k)) != default]
     if self.buffer is not None:
-      args.append(f"buffer=UOp.new_buffer({self.device!r}, {self.dtype.numel(self.buffer.nbytes)}, {self.dtype!r}, {self.slot}).buffer")
+      args.append(f"buffer=UOp.new_buffer({self.device!r}, {self.dtype.numel(self.buffer.nbytes)}, {self.dtype!r}, {self.slot}, {self.layout!r}).buffer")
     return f"ParamArg({', '.join(args)})"
+
+def layout_nbytes(n:int, dtype:DType, layout:tuple[int, int, int, int]|None) -> int:
+  """the bytes storage of n elements takes; tiled: [ceil(n / P), P] with its rows padded to r and P to c, e bytes each"""
+  if layout is None: return dtype.nbytes(n)
+  r, c, p, e = layout
+  return -(-max(-(-n // p), 1) // r) * r * (-(-p // c) * c) * e
 
 @dataclass(frozen=True)
 class StageOpts:
@@ -814,14 +824,17 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return UOp(Ops.BUFFER, src=(shape_to_shape_arg((size,)),)+UOp.device_range_src(device),
                arg=ParamArg(slot, dtype, addrspace=addrspace, device=device, buffer=buffer, name=name, tiles=tiles, depth=depth))
   @staticmethod
-  def new_buffer(device:str|tuple[str, ...], size:int, dtype:DType, num=None):
+  def new_buffer(device:str|tuple[str, ...], size:int, dtype:DType, num=None, layout:tuple[int, int, int, int]|None=None):
     if dtype in dtypes.weaks: raise RuntimeError(f"cannot create storage for weak dtype {dtype}")
     assert dtype.storage, f"not a storage dtype: {dtype}"
     assert isinstance(size, int), f"new_buffer size must be a concrete int, got {size}"
     slot = next(UOp.unique_num) if num is None else num
     from tinygrad.device import Buffer, MultiBuffer
-    buf = MultiBuffer(device, dtype.nbytes(size)) if isinstance(device, tuple) else Buffer(device, dtype.nbytes(size))
-    return UOp._buffer(size, dtype, slot, device=device, buffer=buf)
+    # tiled storage is bigger than the size the graph sees: the padding of its tiles
+    nbytes = layout_nbytes(size, dtype, layout)
+    buf = MultiBuffer(device, nbytes) if isinstance(device, tuple) else Buffer(device, nbytes)
+    ret = UOp._buffer(size, dtype, slot, device=device, buffer=buf)
+    return ret.replace(arg=replace(ret.arg, layout=layout)) if layout is not None else ret
   @staticmethod
   def from_buffer(opaque:Buffer|MultiBuffer, dtype:DType, device:str|tuple[str, ...]|None=None):
     if dtype in dtypes.weaks: raise RuntimeError(f"cannot create storage for weak dtype {dtype}")
@@ -1230,7 +1243,11 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     # multi-device values become a per-shard sized param wrapped in UNSHARD: the sharding lives in the graph, not the arg
     if self.axis is not None and isinstance(self.device, tuple):
       return UOp.param(slot, self.dtype, prod(to_max_shape(self.shard_shape)), self.device, name=name).view_as(self.shard_shape, self.axis)
-    return UOp.param(slot, self.dtype, self._shape, self.device, name=name)
+    ret = UOp.param(slot, self.dtype, self._shape, self.device, name=name)
+    # a tiled buffer's kernels address it through its layout: part of the kernel, so of its cache key
+    if self.op in {Ops.BUFFER, Ops.EXTERN, Ops.ALLOC, Ops.PARAM} and (lay:=self.arg.layout) is not None:
+      ret = ret.substitute({(p:=ret.base): p.replace(arg=replace(p.arg, layout=lay))})
+    return ret
   def view_as(self:UOp, shape:tuple[sint, ...], axis:int|None=None) -> UOp:
     """view flat storage as the given (possibly symbolic) shape, optionally sharded on axis, the UNSHARD gives back the multiplied shape"""
     storage_shape = _sshape(shape := tuple(ssimplify(s) for s in shape))

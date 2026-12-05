@@ -167,7 +167,7 @@ def devices_of(linear:UOp) -> list[str]:
 class LinkCtx: inputs:list[UOp]; refs:list[UOp] = field(default_factory=list) # noqa: E702
 
 def bufferize_buf(ctx:LinkCtx, b:UOp) -> UOp:
-  if b.arg.name is None: return UOp.new_buffer(b.device, b.max_numel(), b.dtype)
+  if b.arg.name is None: return UOp.new_buffer(b.device, b.max_numel(), b.dtype, layout=b.arg.layout)
   dev, spec = Device[b.device], b.arg.spec or BufferSpec(cpu_access=True)
   r = Buffer(dev.device, max(b.max_numel(), 1) * b.dtype.itemsize, options=spec, preallocate=True)
   return UOp.from_buffer(r, b.dtype, HCQ_RUNTIME_DEV.device)

@@ -7,15 +7,16 @@ from tinygrad.runtime.ops_tt import RING_DEPTH
 
 @functools.cache
 def plus_one(n:int) -> tuple[bytes, int]:
-  """x + 1 on n float32s, the kernel tinygrad schedules for it lowered by the TT compiler with linear buffers -> the packed
-  program and the workers it runs on"""
+  """x + 1 on n float32s, the kernel tinygrad schedules for it lowered by the TT compiler against the layout a realized [n]
+  buffer gets (dense rows of 16 in T(8) tiles) -> the packed program and the workers it runs on"""
   from tinygrad.renderer.tt import lower, tile, uir
   from tinygrad.renderer.tt.dtype import dtypes as tt_dtypes
-  from tinygrad.renderer.tt.layout import LINEAR
+  from tinygrad.renderer.tt.layout import default_layout, of_tuple
+  lay, pitch = of_tuple(default_layout((n,), dtypes.float32))
   ((k, _),) = uir.tinygrad_calls((Tensor.empty(n, dtype=dtypes.float32, device="CPU") + 1).contiguous())
-  args = [uir.Arg(f"b{i}", i, tt_dtypes.fp32, (n,), LINEAR) for i in range(2)]
+  args = [uir.Arg(f"b{i}", i, tt_dtypes.fp32, (-(-n // pitch), pitch), lay) for i in range(2)]
   workers = 10 * int(Device[Device.DEFAULT].renderer.target.get("cols", 14)) - 2
-  images, layout, _, _ = lower.lower(tile.tile(k, workers), args)
+  images, layout, _, _ = lower.lower(tile.tile(k, workers, pitch), args)
   return pack_program(images, layout.ctrl_bytes), workers
 
 def add_one(out:UOp, inp:UOp) -> UOp:

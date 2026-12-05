@@ -4,8 +4,9 @@ At the cut a buffer is flat: tinygrad has folded every movement op (reshape, per
 kernel's index math, so two kernels that "see a buffer differently" are just two index functions on the same memory.
 A layout is a row pitch P and a tile height: the buffer is a row-major [ceil(size / P), P] matrix cut into T(r) tiles
 (r rows x 16 columns). Each kernel then addresses its tiles against that layout (the writer stores into the layout its
-readers want); nothing copies a buffer into another layout. Where a kernel can't address the layout (a transposed
-operand the hardware can't take, a store of part of a tile's rows), the lowering refuses it, naming why.
+readers want); nothing copies a buffer into another layout. Where a kernel's block isn't one of the layout's tiles (a
+transposed or strided read, a reshape to another pitch, a store of part of a tile), the lowering gathers it (each stored
+tile it touches read whole into L1) or scatters it (each element written), slower but in any layout.
 
 Weights (and anything else given, e.g. tensors uploaded from the host) come with their layout. The others get:
   P  proposed by each access, from the kernel's tile frame (tile.column_range / tile.row_range: the ranges its tiles run
@@ -73,6 +74,7 @@ def frame(k: UOp, pitch: int | None = None) -> tuple[UOp | None, UOp | None]:
   return col, cands[0] if cands else None
 
 def accesses(k: UOp, out_pitch: int | None = None) -> list[Access]:
+  if out_pitch is not None: k = tile.unflatten(k, out_pitch)   # the kernel's tiles are its output's (tile.tile does the same)
   col, row = frame(k, out_pitch)
   contractions = [r for r in k.toposort() if r.op is Ops.REDUCE and tile.is_contraction(r)]
   stores = {st.src[0] for st in k.toposort() if st.op is Ops.STORE}
@@ -118,30 +120,46 @@ class Placement:
 
 def assign(calls: list[tuple[UOp, tuple[UOp, ...]]], given: dict[UOp, Place] | None = None) -> Placement:
   """A layout for every buffer of a schedule (`calls`: uir.tinygrad_calls, a kernel and the buffer bound to each slot).
-  `given`: buffers whose layout is fixed (weights, in the layout they were uploaded in)."""
+  `given`: buffers whose layout is fixed (weights, in the layout they were uploaded in, and anything realized before).
+  The writer stores into the layout its readers want: the kernels are visited last to first, so each kernel's output is
+  decided by the kernels after it that read it, before its own frame (which follows its output) proposes for its inputs.
+  Contraction operands decide first (the matrix unit has the fewest options), then a row reduction's own output (one
+  value per row is what the vector unit makes), then the first reader; a writer that can store in any layout (an
+  elementwise kernel, a matmul's output) has no say."""
   places: dict[UOp, Place] = dict(given or {})
   proposals: dict[UOp, list[tuple[int, int, Access]]] = {}   # buffer -> (priority, kernel, access)
   sizes: dict[UOp, int] = {}
 
-  def propose(i: int, k: UOp, out_pitch: int | None):
+  def propose(i: int, k: UOp, out_pitch: int | None, stores: bool):
     for acc in accesses(k, out_pitch):
+      if acc.store and not stores: continue
       b = calls[i][1][acc.slot].buf_uop
       sizes[b] = _size(next(u for u in k.toposort() if u.op is Ops.PARAM and u.arg.slot == acc.slot))
-      if acc.pitch is not None: proposals.setdefault(b, []).append((0 if acc.role else 1 if acc.store else 2, i, acc))
+      # a pitch is a positive row length: a reversed (flip) or broadcast access proposes nothing
+      if acc.pitch is not None and acc.pitch > 0: proposals.setdefault(b, []).append((0 if acc.role else 1 if acc.store else 2, i, acc))
+  def decide(b: UOp) -> int: return min(proposals[b], key=lambda x: (x[0], x[1]))[2].pitch
+  def out_of(i: int) -> UOp | None:
+    k, args = calls[i]
+    o = _out(k)
+    return args[tile.buffer_param(o).arg.slot].buf_uop if o is not None and tile.buffer_param(o) is not None else None
+  def is_row_reduction(k: UOp) -> bool: return any(r.op is Ops.REDUCE and not tile.is_contraction(r) for r in k.toposort())
 
   # contraction operands first: their kernels' frames don't depend on their output's layout
   for i, (k, _) in enumerate(calls):
-    if any(r.op is Ops.REDUCE and tile.is_contraction(r) for r in k.toposort()): propose(i, k, None)
-  decide = lambda b: min(proposals[b], key=lambda x: (x[0], x[1]))[2].pitch   # noqa: E731
+    if any(r.op is Ops.REDUCE and tile.is_contraction(r) for r in k.toposort()): propose(i, k, None, stores=False)
   for b in list(proposals):
     if b not in places and any(p == 0 for p, _, _ in proposals[b]): places[b] = Place(decide(b), sizes[b], T(8))
-  # then every kernel in schedule order, its frame following its output's layout where that's already decided
-  for i, (k, args) in enumerate(calls):
-    o = _out(k)
-    ob = args[tile.buffer_param(o).arg.slot].buf_uop if o is not None and tile.buffer_param(o) is not None else None
-    propose(i, k, places[ob].pitch if ob in places else None)
-    for b in dict.fromkeys(a.buf_uop for a in args):
-      if b not in places and b in proposals: places[b] = Place(decide(b), sizes[b], T(8))
+  # then last to first: a kernel's output from its readers (a row reduction's from itself), then its inputs from its frame
+  for i in reversed(range(len(calls))):
+    k, _ = calls[i]
+    if (ob := out_of(i)) is not None and ob not in places:
+      if is_row_reduction(k): propose(i, k, None, stores=True)
+      if ob in proposals: places[ob] = Place(decide(ob), sizes[ob], T(8))
+    propose(i, k, places[ob].pitch if ob is not None and ob in places else None, stores=ob is not None and ob not in places)
+    if ob is not None and ob not in places and ob in proposals: places[ob] = Place(decide(ob), sizes[ob], T(8))
+  # what no kernel writes (a copy's destination) from its readers; what nothing proposes for is one dense row
+  for b in proposals:
+    if b not in places: places[b] = Place(decide(b), sizes[b], T(8))
   for b, s in sizes.items():
     if b not in places: places[b] = Place(max(s, 1), s, T(8))
   notes = [f"{b}: {acc.why} wants P={pitch}, placed {places[b]}" for b, ps in proposals.items() for _, _, acc in ps

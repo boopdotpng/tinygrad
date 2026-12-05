@@ -1,9 +1,9 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import cast
 import itertools
 from tinygrad.dtype import dtypes, AddrSpace, Invalid
 from tinygrad.uop.ops import PatternMatcher, UPat, Ops, UOp, resolve, GroupOp, KernelInfo, graph_rewrite, sint, AxisType, BottomUpGate, rewrite_group
-from tinygrad.uop.ops import StageOpts
+from tinygrad.uop.ops import StageOpts, ParamArg
 from tinygrad.uop.symbolic import symbolic
 from tinygrad.helpers import prod, dedup, VIZ, MAX_KERNEL_BUFFERS, SPEC, get_single_element, to_tuple
 from tinygrad.codegen.simplify import pm_flatten_range, pm_reduce_simplify
@@ -259,6 +259,7 @@ def add_buf(ctx:LocalAddBufferContext, buf:UOp):
 
 def debuf(slot:int, buf:UOp):
   param = UOp.param(slot, buf.dtype, buf.max_numel(), addrspace=buf.addrspace, device=buf.device)
+  if isinstance(buf.arg, ParamArg) and buf.arg.layout is not None: param = param.replace(arg=replace(param.arg, layout=buf.arg.layout))
   return param.reshape(buf.max_shape).view_as(buf.shape)
 
 def handle_after(ctx:LocalAddBufferContext, after:UOp):

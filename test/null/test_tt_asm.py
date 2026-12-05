@@ -1,9 +1,11 @@
 import unittest, struct
+from dataclasses import replace
 from tinygrad import dtypes
 from tinygrad.uop.ops import UOp, Ops, KernelInfo
 from tinygrad.helpers import Target
 from tinygrad.codegen import to_program
 from tinygrad.renderer.tt import TTRenderer, isa, pack_program, RET, PROG_HDR
+from tinygrad.renderer.tt.layout import default_layout
 
 class TestTTIsa(unittest.TestCase):
   def test_rv32(self):
@@ -48,7 +50,9 @@ class TestTTProgram(unittest.TestCase):
     self.assertEqual(struct.unpack_from("<2I", blob, PROG_HDR + 32), (isa.inline(0x7100bf80), 0x00200313))
 
   def test_lowering(self): # a scheduled kernel lowers to one packed program for every worker
-    out, inp, i = UOp.param(0, dtypes.float, 300), UOp.param(1, dtypes.float, 300), UOp.range(300, 0)
+    lay = default_layout((300,), dtypes.float)   # every TT buffer is tiled: the kernel addresses its params through their layouts
+    out, inp = (UOp.param(s, dtypes.float, 300).replace(arg=replace(UOp.param(s, dtypes.float, 300).arg, layout=lay)) for s in (0, 1))
+    i = UOp.range(300, 0)
     ast = out[i].store(inp[i] + 1).end(i).sink(arg=KernelInfo(name="add_one"))
     prg = to_program(ast, TTRenderer(Target("TT", arch="p150a")))
     offs = struct.unpack_from("<5I", blob:=prg.src[3].arg)

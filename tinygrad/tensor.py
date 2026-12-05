@@ -47,6 +47,12 @@ pm_export: PatternMatcher = PatternMatcher([
   (UPat(Ops.CALL, name="c"), export_call),
 ])
 
+def _default_layout(device, shape:tuple, dtype:DType) -> tuple[int, int, int, int]|None:
+  # a device with tiled storage picks the layout of a buffer from its logical shape, the only time that shape is known
+  if not isinstance(device, str) or not all_int(shape): return None
+  from tinygrad.device import Device
+  return Device.get_class(device).default_layout(tuple(shape), dtype)
+
 # *** all in scope Tensors are here. this gets relevant UOps ***
 
 all_tensors: dict[weakref.ref[Tensor], None] = {}
@@ -206,7 +212,8 @@ class Tensor(Mixin):
     tensor_map:dict[UOp, UOp] = {}
     for x in sink.toposort():
       u = x.replace(src=tuple(tensor_map.get(s, s) for s in x.src))
-      if x.op is Ops.ALLOC and (x.arg.bind_on_realize or x in bases): u = UOp.new_buffer(x.device, x.max_numel(), x.dtype)
+      if x.op is Ops.ALLOC and (x.arg.bind_on_realize or x in bases):
+        u = UOp.new_buffer(x.device, x.max_numel(), x.dtype, layout=x.arg.layout or _default_layout(x.device, x.max_shape, x.dtype))
       elif x in bases and u.needs_storage():
         # unwrap the rebuilt output to the compute; a STAGE means a contiguous view was requested
         src, contiguous = u, False
@@ -217,7 +224,8 @@ class Tensor(Mixin):
         elif src.op is Ops.AFTER and (src.src[1].op is Ops.STORE or (not contiguous and src.storage_base.has_buffer_identity())): u = src
         elif contiguous and (view := contiguous_mops_to_view(None, u, src)) is not None: u = view
         else:  # allocate fresh storage and store the compute into it
-          buf = UOp.new_buffer(src.device, prod(src.max_shard_shape), src.dtype).reshape(src.max_shard_shape).shrink_to(src.shard_shape)
+          buf = UOp.new_buffer(src.device, prod(src.max_shard_shape), src.dtype, layout=_default_layout(src.device, src.max_shard_shape, src.dtype))
+          buf = buf.reshape(src.max_shard_shape).shrink_to(src.shard_shape)
           if isinstance(src.device, tuple) and src.axis is not None: buf = buf.unshard(src.axis)
           u = buf.after(buf.store(src))
       if u is not x: tensor_map[x] = u
@@ -335,7 +343,9 @@ class Tensor(Mixin):
       raise JitError("cannot access tensor data during JIT capture, the value will be baked in")
     x = self.contiguous()
     if self.uop.device is None or isinstance(self.device, tuple): x = x.clone("CPU")
-    return cast(Buffer, x.realize().uop.buffer).ensure_allocated()
+    # tiled storage (ParamArg.layout) isn't the elements in order: read it through a copy, the copy untiles it
+    if (b:=(x:=x.realize()).uop.storage_base).op is Ops.BUFFER and b.arg.layout is not None: x = x.clone("CPU").realize()
+    return cast(Buffer, x.uop.buffer).ensure_allocated()
 
   def _data(self) -> memoryview: return self._buffer().as_memoryview()
 

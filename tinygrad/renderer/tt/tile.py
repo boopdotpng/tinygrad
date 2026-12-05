@@ -101,6 +101,26 @@ def row_range(k: UOp, col: UOp | None, pitch: int | None = None) -> UOp | None:
            and size(r) and fits(s)]
   return max(cands, key=lambda r: (size(r), -a[r])) if cands else None
 
+def unflatten(k: UOp, pitch: int) -> UOp:
+  """tinygrad merges the dims of a contiguous elementwise kernel into one range; a layout's rows are `pitch` apart. The
+  output's stride-1 range over whole rows (extent a multiple of the pitch) becomes a row range and a pitch-wide column
+  range, so the kernel's tiles are its output's tiles."""
+  from tinygrad.uop.ops import graph_rewrite
+  from tinygrad.uop.symbolic import symbolic
+  reduced = {r for u in k.toposort() if u.op is Ops.REDUCE for r in u.src[1:]}
+  for st in (u for u in k.toposort() if u.op is Ops.STORE):
+    a = affine(st.src[0].src[1])
+    if a is None: continue
+    r = next((r for r, s in a.items() if r is not None and r.op is Ops.RANGE and s == 1 and r not in reduced), None)
+    if r is None or (e := size(r)) is None or e <= pitch or e % pitch: continue
+    ids = max(u.arg[1] for u in k.toposort() if u.op is Ops.RANGE) + 1
+    rr, cc = UOp.range(e // pitch, ids, r.arg[0]), UOp.range(pitch, ids + 1, r.arg[0])
+    def lists(u: UOp) -> UOp:   # an END closes both ranges in r's place
+      return u.replace(src=(u.src[0], *(x for s in u.src[1:] for x in ((rr, cc) if s is r else (s,))))) if u.op is Ops.END and r in u.src[1:] else u
+    k = k.substitute({u: lists(u) for u in k.toposort() if u.op is Ops.END and r in u.src[1:]})
+    return graph_rewrite(k.substitute({r: rr * pitch + cc}), symbolic, name="tt unflatten")
+  return k
+
 def tile(k: UOp, num_cores: int, pitch: int | None = None, tile_rows: int = 8) -> UOp:
   """An elementwise, row-reduction or matmul kernel at the cut, tiled for the TT backend (the B form): the column range split
   into 16-wide UPCAST tile columns, the row range (the output's range at row pitch `pitch`, see row_range) into
@@ -114,6 +134,7 @@ def tile(k: UOp, num_cores: int, pitch: int | None = None, tile_rows: int = 8) -
   from tinygrad.uop.ops import AxisType
   from tinygrad.uop.symbolic import symbolic
   from tinygrad.uop.ops import graph_rewrite
+  if pitch is not None: k = unflatten(k, pitch)
   topo = k.toposort()
   contractions = [r for r in topo if r.op is Ops.REDUCE and is_contraction(r)]
   col = column_range(k)
@@ -123,8 +144,9 @@ def tile(k: UOp, num_cores: int, pitch: int | None = None, tile_rows: int = 8) -
   ids = iter(range(1000, 2000))
   new: dict[UOp, tuple[UOp, tuple[UOp, ...], int | None]] = {}   # range -> (its value, ranges replacing it, its extent if ragged)
   factor: dict[UOp, int] = {}
-  def rng(n: int, t) -> UOp: return UOp.range(n, next(ids), t) if n > 1 else UOp.const(0, r0.dtype)   # one trip: no range
-  r0 = next(u for u in topo if u.op is Ops.RANGE)
+  # one trip: no range. (a kernel may have none: one element)
+  idx_dtype = next((u.dtype for u in topo if u.op is Ops.RANGE), UOp.range(2, 0).dtype)
+  def rng(n: int, t) -> UOp: return UOp.range(n, next(ids), t) if n > 1 else UOp.const(0, idx_dtype)
   def split(r: UOp, n: int):
     e = size(r)
     if e is None: raise NotImplementedError(f"a {r} of symbolic size")

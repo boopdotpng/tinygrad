@@ -77,6 +77,7 @@ class TTOps(FastEnum):
   SFPU_LT = auto()        # (Dst or CONST, Dst or CONST, faces, d, last) -> 1.0 where a < b, else 0.0
   SFPU_WHERE = auto()     # (Dst, Dst or CONST, Dst or CONST, faces, d, last) -> t where c != 0, else f
   SFPU_COL_INDEX = auto() # (faces, d) -> each value's column in its tile (0.0 .. 15.0)
+  SFPU_ROW_INDEX = auto() # (faces, d) -> each value's row in its tile (0.0 .. 8 * faces - 1)
   # TRISC2: pack Dst -> L1
   PACK = auto()           # (Dst, faces, edge mask or -1, nbytes[, slot]) -> the tile in an L1 ring slot
   # a value another TRISC made (in Dst: its register d; or SrcA): no code, src0 is the producer's src0 (added by the split)
@@ -94,10 +95,10 @@ SFPU_ACC = (TTOps.SFPU_ACC_ADD, TTOps.SFPU_ACC_MAX)
 SFPU_ROW = (TTOps.SFPU_ROW_SUM, TTOps.SFPU_ROW_MAX)
 SFPU_SELECT = (TTOps.SFPU_LT, TTOps.SFPU_WHERE)   # compares and selects: lanewise, fused into SFPU runs
 TO_DST = (TTOps.UNPACK, TTOps.SRCA_TO_DST, TTOps.SRCB_TO_DST, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ROW, *SFPU_SELECT,
-          TTOps.SFPU_COL_INDEX)   # make a value in Dst
+          TTOps.SFPU_COL_INDEX, TTOps.SFPU_ROW_INDEX)   # make a value in Dst
 FPU_MOVES = (TTOps.SRCA_TO_DST, TTOps.SRCB_TO_DST)   # Src -> Dst on the matrix unit
 FPU = (*FPU_MOVES, TTOps.MVMUL)                       # everything on the matrix unit
-MATH = (*FPU_MOVES, TTOps.MVMUL, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ACC, *SFPU_ROW, *SFPU_SELECT, TTOps.SFPU_COL_INDEX)
+MATH = (*FPU_MOVES, TTOps.MVMUL, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ACC, *SFPU_ROW, *SFPU_SELECT, TTOps.SFPU_COL_INDEX, TTOps.SFPU_ROW_INDEX)
 
 SCALAR_TT = (TTOps.READ_SCALAR,)   # instructions whose value is a scalar register (on their core)
 CORE: dict[TTOps, Role] = {TTOps.DRAM_TO_L1: "brisc", TTOps.READ_SCALAR: "brisc", TTOps.L1_TO_DRAM: "ncrisc", TTOps.UNPACK: "trisc0",

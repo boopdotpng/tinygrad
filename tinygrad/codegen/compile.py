@@ -3,7 +3,7 @@ from tinygrad.helpers import CAPTURE_PROCESS_REPLAY, DEBUG, ansipad, prod, Conte
 from tinygrad.helpers import diskcache_get, diskcache_put, NO_MEMORY_PLANNER, Target
 from tinygrad.uop.ops import get_process_replay_loc, Ops, PatternMatcher, UOp, UPat, graph_rewrite, ProgramInfo, KernelInfo
 from tinygrad.uop.ops import pm_flatten_linear, rewrite_group
-from tinygrad.device import Device, DEV, HCQ_RUNTIME_DEV, host_of
+from tinygrad.device import Device, DEV, HCQ_RUNTIME_DEV, host_of, Compiled
 from tinygrad.dtype import AddrSpace
 from tinygrad.renderer import Renderer
 from tinygrad.codegen import to_program, to_program_cache, to_program_key, to_program_context, to_program_config, schedule_config, schedule_cache
@@ -14,7 +14,10 @@ from tinygrad.engine.worker import get_worker_pool, terminate_worker_pool
 # **** parallel lowering + compilation
 
 def _compile_kernel(x:tuple[int, tuple[UOp, Renderer], dict]) -> tuple[int, UOp]:
-  with Context(**x[2]): return x[0], to_program(*x[1])
+  with Context(**x[2]):
+    # a StopIteration escaping a compile would end the map below silently, the kernel left uncompiled
+    try: return x[0], to_program(*x[1])
+    except StopIteration as e: raise RuntimeError(f"StopIteration compiling {x[1][0].arg}") from e
 
 def _get_call_to_compile(c:UOp) -> tuple[UOp, Renderer]|None:
   ast = c.body
@@ -71,6 +74,7 @@ pm_beam = PatternMatcher([
 def hcq_compile(linear:UOp, profile:bool) -> UOp:
   if any(getattr(c.without_after.arg, "hcq", None) is not None for c in linear.src): return linear # compiled already
 
+  for p in Compiled.linear_passes: linear = p(linear)
   linear = lower_and_compile(graph_rewrite(linear, pm_unwrap_multi+pm_insert_copy_staging+pm_flatten_linear, name="prep calls"))
   lin = graph_rewrite(sched_batches(linear, profile), pm_lower_call, walk=True, name="lower call")
   with Context(EMULATED_DTYPES=""): return lower_and_compile(lin, verbose=DEBUG>=3)

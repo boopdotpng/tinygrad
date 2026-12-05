@@ -58,9 +58,7 @@ PROGRAMS = {
   "matmul_epi": (lambda a, b, r: (a @ b).float().silu() + r, [((16, 64), BF16), ((64, 32), BF16), ((16, 32), F32)]),   # epilogue in Dst
 }
 # name: what refuses each of its kernels (a substring of the NotImplementedError), None for a kernel that lowers
-REFUSED: dict[str, tuple[str | None, ...]] = {
-  "transpose": ("a transposed operand",),
-}
+REFUSED: dict[str, tuple[str | None, ...]] = {}
 IDS = lambda d: np.array([3, 97, 0, -1, 50, 150], np.float32)   # noqa: E731  (-1 wraps to 99; 150 is out of range: zeros)
 DATA = {"max_neg": lambda d: -np.abs(d) - 1,   # the inputs, from standard normal ones; a tuple: one function per input
         "gather": (None, IDS), "gather_bf16": (None, IDS), "max_edge": lambda d: d + 10 * (np.arange(d.shape[-1]) == d.shape[-1] - 1)}

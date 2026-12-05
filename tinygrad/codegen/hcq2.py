@@ -6,7 +6,7 @@ from tinygrad.helpers import dedup, unwrap, to_tuple, partition, to_name, flatte
 from tinygrad.device import Device, Buffer, BufferSpec, Compiled, HCQ_RUNTIME_DEV, HCQ_DEVS, HOST_DEVS, UVM_DEVS, ProfileProgramEvent
 from tinygrad.device import is_iface_usb, peer_group, host_of
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, KernelInfo, graph_rewrite, rewrite_group, uopfunc, sym_infer
-from tinygrad.uop.ops import pm_renumber_slots, sint_to_uop, AxisType
+from tinygrad.uop.ops import pm_renumber_slots, sint_to_uop, AxisType, layout_nbytes
 from tinygrad.dtype import dtypes, AddrSpace, truncate
 from tinygrad.renderer import Estimates, TinyELF
 from tinygrad.runtime.support.c import Struct
@@ -403,12 +403,16 @@ def sched_batches(l:UOp, profile:bool) -> UOp:
 
 # **** encode: queue programs become cmdbufs
 
+def _layout_of(u:UOp):
+  # a copy moves the storage: a tiled buffer's is its padded tiles (ParamArg.layout)
+  return b.arg.layout if (b:=u.storage_base).op in {Ops.BUFFER, Ops.EXTERN, Ops.ALLOC, Ops.PARAM} else None
+
 class HWQueue:
   q_rewrite = PatternMatcher([
     # rewrites from calls
     (UPat(Ops.CALL, src=(UPat(Ops.PROGRAM, name="prg"),), name="call", allow_any_len=True), lambda ctx, call, prg: ctx.exec(call, prg)),
     (UPat(Ops.CALL, src=(UPat(Ops.STORE), UPat(name="dst"), UPat(name="src")), allow_any_len=True),
-     lambda ctx, dst, src: ctx.copy(dst, src, src.max_numel() * src.dtype.itemsize)),
+     lambda ctx, dst, src: ctx.copy(dst, src, layout_nbytes(src.max_numel(), src.dtype, _layout_of(src)))),
     (UPat(Ops.CALL, src=(UPat.native("encdec", name="s"),), name="c", allow_any_len=True), lambda ctx, c, s: ctx.encdec(c, s)),
 
     # ins

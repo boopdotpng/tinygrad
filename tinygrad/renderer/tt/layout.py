@@ -1,5 +1,9 @@
 """Tensor layouts: how a [..., R, C] tensor is cut into tiles and laid out in memory.
 
+Every TT buffer is tiled. tinygrad sees a flat buffer of n elements; its ParamArg.layout (r, 16, P, e) says it's stored as a
+row-major [ceil(n / P), P] matrix in T(r) tiles of e-byte elements. A buffer realized from a Tensor gets default_layout
+of its shape (the one time that shape is known); the buffers a schedule allocates get place.assign's.
+
 A Layout is a tile shape (rows x cols). Every hardware unit moves rows of 16 values, so cols is 16, except the
 legacy 32x32 tile (four 16x16 faces, face-major). Tiles are stored band by band: all tiles of rows 0..r-1 from left
 to right, then the next band. Inside a tile the values are row-major (32x32: face by face, each face row-major).
@@ -40,14 +44,34 @@ class Layout:
 
 def T(rows: int, cols: int = 16) -> Layout: return Layout(rows, cols)
 
-@dataclass(frozen=True)
-class Linear:
-  """Row-major and unpadded: how every other tinygrad device stores a buffer (and so what tinygrad's TT device stores,
-  until layout assignment). A kernel reads and writes its tiles a row of 16 values at a time: the data movers tile on
-  the way into L1 and untile on the way out, zero-filling the parts of a tile past the tensor's edges."""
-  def __repr__(self) -> str: return "linear"
-
-LINEAR = Linear()
 
 TILE32 = Layout(32, 32)
 DEFAULT = Layout(8)
+
+# ---- the layout of tinygrad buffers ----
+
+def storage_dtype(d):
+  """The tinygrad dtype a TT buffer of dtype d is stored as, None if TT has no format for it. A bool is a bf16 1.0 / 0.0:
+  the form a compare makes in Dst (SFPU_LT) and a select tests (SFPU_WHERE: != 0)."""
+  from tinygrad.dtype import dtypes as tdt
+  if d == tdt.bool: return tdt.bfloat16
+  return d if d in (tdt.float32, tdt.bfloat16, tdt.half, tdt.int32, tdt.uint32) else None
+
+def as_tuple(lay: Layout, pitch: int, d) -> tuple[int, int, int, int]:
+  """The ParamArg.layout of a buffer of dtype d in T(r) tiles with row pitch P."""
+  sd = storage_dtype(d)
+  assert sd is not None, f"no TT storage for {d}"
+  return (lay.rows, lay.cols, pitch, sd.itemsize)
+
+def default_layout(shape: tuple[int, ...], d) -> tuple[int, int, int, int] | None:
+  """A realized buffer's layout from its shape: [rows, last dim] in T(8) tiles. A single row (a vector, a decode
+  activation) is dense instead: rows of 16 values, so a T(8) tile is 128 consecutive elements, no 8-row padding."""
+  if storage_dtype(d) is None: return None
+  rows = math.prod(shape[:-1]) if shape else 1
+  pitch = shape[-1] if shape and rows > 1 else 16
+  return as_tuple(DEFAULT, max(pitch, 1), d)
+
+def of_tuple(t: tuple[int, int, int, int]) -> tuple[Layout, int]:
+  """(the tile layout, the row pitch) of a ParamArg.layout."""
+  return Layout(t[0], t[1]), t[2]
+

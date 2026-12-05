@@ -28,21 +28,25 @@ class TTRenderer(ISARenderer):
   device = "TT"
 
   def lower_kernel(self, ast:UOp) -> UOp|None:
-    """the scheduled kernel through the TT compiler (uir, tile, lower): cut, tiled for every worker, lowered to the five RISCs'
-    images. Every buffer is linear (row-major, unpadded, like every other device's): the data movers tile it row by row"""
+    """the scheduled kernel through the TT compiler: cut, tiled for every worker against its buffers' layouts (each PARAM's, from
+    the schedule's layout pass), lowered to the five RISCs' images"""
     from tinygrad.renderer.tt import lower, tile, uir
     from tinygrad.renderer.tt.dtype import dtypes as bh_dtypes
-    from tinygrad.renderer.tt.layout import LINEAR
+    from tinygrad.renderer.tt.layout import of_tuple
     params = sorted({u.arg.slot: u for u in ast.toposort() if u.op is Ops.PARAM}.values(), key=lambda p: p.arg.slot)
     if [p.arg.slot for p in params] != list(range(len(params))):
       raise RuntimeError(f"TT kernel params aren't slots 0..n-1: {[p.arg.slot for p in params]}")
     def arg(p:UOp) -> uir.Arg:
       if p.addrspace is AddrSpace.ALU: return uir.Arg(f"b{p.arg.slot}", p.arg.slot, bh_dtypes.u32, (), None)
-      return uir.Arg(f"b{p.arg.slot}", p.arg.slot, lower.storage(p.dtype), (p.src[0].arg if p.src else 1,), LINEAR)
+      if p.arg.layout is None: raise NotImplementedError(f"b{p.arg.slot}: a {p.dtype} buffer with no TT layout (no storage format for it)")
+      lay, pitch = of_tuple(p.arg.layout)
+      n = p.src[0].arg if p.src else 1
+      return uir.Arg(f"b{p.arg.slot}", p.arg.slot, lower.storage(p.dtype), (-(-n // pitch), pitch), lay)
     args = [arg(p) for p in params]
     workers = 10 * int(self.target.get("cols", 14)) - 2   # every worker: the CP and the DMA core end the last column
     k = uir.from_tinygrad(ast)
-    images, layout, _, _ = lower.lower(tile.tile(k, workers), args)
+    out = next((tile.buffer_param(u.src[0]) for u in k.toposort() if u.op is Ops.STORE), None)
+    images, layout, _, _ = lower.lower(tile.tile(k, workers, args[out.arg.slot].shape[-1] if out is not None else None), args)
     info = ProgramInfo.from_sink(ast, self.target)
     outs = tuple(sorted({u.src[0].buf_uop.arg.slot for u in ast.toposort() if u.op is Ops.STORE}))
     info = replace(info, global_size=(workers, 1, 1), outs=outs, ins=tuple(s for s in info.globals if s not in outs))

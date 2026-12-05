@@ -7,6 +7,8 @@ from tinygrad.device import BufferStorage, BufferSpec, Buffer, Allocator, Compil
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import round_up, getenv, fetch, pluralize, unwrap, FUSE_MATMUL_INPUTS
 from tinygrad.renderer.tt import TTRenderer, MAX_ARGS, isa
+from tinygrad.renderer.tt.layout import default_layout
+from tinygrad.renderer.tt.schedule import tt_linear_pass
 from tinygrad.runtime.support.memory import MMIOInterface, TLSFAllocator
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices
 from tinygrad.codegen.hcq2 import get_call_kernel_args
@@ -99,6 +101,8 @@ class TTQueue(HWQueue): # the CP and the DMA core take the same 64 byte packets,
     bufs = [UOp.extern((n,), dt, host_of(self.devs[0]), to_name(self.devs[0], name, self.queue))
             for name, n, dt in (("ring", RING_DEPTH * RING_ENTRY, dtypes.uint32), ("ptrs", 2, dtypes.uint32), ("put", 1, dtypes.uint64))]
     return tt_submit(cmdbuf, base.getaddr(self.devs) + off, *bufs)
+
+if tt_linear_pass not in Compiled.linear_passes: Compiled.linear_passes.append(tt_linear_pass)
 
 Compiled.pm_encode += PatternMatcher([
   (UPat.sink(arg=KernelInfo("tt_compute_submit")).call(UPat()).after(allow_any_len=True, name="s"), lambda s: TTQueue(s).encode()),
@@ -230,6 +234,8 @@ class KMDIface:
 class TTDevice(Compiled):
   renderers = [TTRenderer]
   ifaces = [KMDIface]
+  # every buffer is tiled (renderer/tt/layout.py): a realized one in the layout of its shape, a schedule's in place.assign's
+  default_layout = staticmethod(default_layout)
 
   def __init__(self, device:str=""):
     # the matrix unit unpacks its operands from L1: math on a matmul input can't be folded into the load, so it gets its own kernel

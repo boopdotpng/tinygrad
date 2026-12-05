@@ -476,6 +476,26 @@ class SfpuEmitter:
     a.tt(isa.STALLWAIT(stall=isa.Stall.MATH | isa.Stall.SYNC, wait=isa.Wait.SFPU))
     self.dead.discard(_dst(u).name)
 
+  def emit_row_index(self, a: RvAsm, u: UOp):
+    """SFPU_ROW_INDEX: each value of the tile set to its row (0.0 .. 8 * faces - 1). An SFPLOAD / SFPSTORE at row g takes
+    rows g..g+3 as 8 lanes a row (even columns at g, odd at g + 2): (2 * lane) >> 4 is the lane's row in them."""
+    _clobber(self._known(), (1 << L0) | (1 << L1) | (1 << L2))
+    drow, n = dst_base(u) * 8, int(value(operands(u)[0]))
+    w: list[int] = []
+    w.append(int(isa.SFPMOV(src=isa.LReg.LANE_X2, dest=L1)))
+    w.append(int(isa.SFPSHFT(imm=(-4) & 0xFFF, src=L1, dest=L1, mode=5)))
+    w.append(int(isa.SFPCAST(src=L1, dest=L1)))
+    for f in range(n):
+      for g in (0, 4):
+        if 8 * f + g: _li_f32(w, L0, float(8 * f + g)); w.append(int(isa.SFPADD(a=L_ONE, b=L1, c=L0, dest=L2)))
+        else: w.append(int(isa.SFPMOV(src=L1, dest=L2)))
+        w.append(int(isa.SFPSTORE(lreg=L2, format=isa.SfpuFormat.FP32, addr=drow + 8 * f + g)))
+        w.append(int(isa.SFPSTORE(lreg=L2, format=isa.SfpuFormat.FP32, addr=drow + 8 * f + g + 2)))
+    a.tt(isa.SETRWC(mask=0xF))
+    for ins in sfpu_lat.fix_sfpu_hazards(w): a.tt(ins)
+    a.tt(isa.STALLWAIT(stall=isa.Stall.MATH | isa.Stall.SYNC, wait=isa.Wait.SFPU))
+    self.dead.discard(_dst(u).name)
+
   def emit_row_reduce(self, a: RvAsm, u: UOp):
     """SFPU_ROW_SUM / SFPU_ROW_MAX: n 8x16 faces -> one face holding each row's sum (or max) over all n*16 columns, in
     every column. SFPLOAD at row g (+2) takes the even (odd) columns of rows g..g+3 as 4 rows x 8 lanes. In place is

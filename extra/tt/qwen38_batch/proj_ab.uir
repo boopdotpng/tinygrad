@@ -1,0 +1,86 @@
+%0 = param 4096 slot=2 dtype=bf16 tiles=[1 16]
+%1 = reshape %0 [1 4 32 32]
+%2 = permute %1 [1 0 2 3]
+%3 = special 4 name=gidx1
+%4 = special 1 name=gidx0
+%5 = add %3 %4
+%6 = mul %5 -1
+%7 = add 7 %6
+%8 = div %7 4
+%9 = range %8 slot=7
+%10 = mul %9 4
+%11 = add %5 %10
+%12 = index %2 %11
+%13 = buffer 1024 slot=3 dtype=f32 addrspace=LOCAL
+%14 = reshape %13 [1 1 1 32 32]
+%15 = cast 0.0 dtype=f32
+%16 = expand %15 [1 1 1 32 32]
+%17 = store %14 %16
+%18 = after %14 %17
+%19 = range 40 slot=1
+%20 = mod %19 1
+%21 = cmpeq %4 %20
+%22 = buffer 16384 slot=1 dtype=bf16 addrspace=LOCAL tiles=[16 16] depth=2
+%23 = reshape %22 [4 1 1 4 32 32]
+%24 = after %23 %19
+%25 = range 1 slot=2
+%26 = index %24 %3 %25
+%27 = buffer 4096 slot=0 dtype=bf16 addrspace=LOCAL tiles=[16 16]
+%28 = reshape %27 [1 4 32 32]
+%29 = after %28 %19
+%30 = param 163840 slot=0 dtype=bf16 tiles=[16 16]
+%31 = reshape %30 [1 40 4 32 32]
+%32 = permute %31 [1 0 2 3 4]
+%33 = index %32 %19
+%34 = store %29 %33
+%35 = after %28 %34
+%36 = store %26 %35
+%37 = end %36 %25
+%38 = if %21 %37
+%39 = range %8 slot=3
+%40 = range 1 slot=4
+%41 = range 1 slot=5
+%42 = index %18 %39 %40 %41
+%43 = after %18 %19
+%44 = index %43 %39 %40 %41
+%45 = buffer 1024 slot=0 dtype=f32 addrspace=REG
+%46 = reshape %45 [32 32]
+%47 = after %46 %19 %39 %40 %41
+%48 = expand %15 [32 32]
+%49 = store %47 %48
+%50 = after %46 %49
+%51 = barrier %38 1
+%52 = after %23 %51
+%53 = index %52 %3 %4
+%54 = range 4 slot=6
+%55 = index %53 %41 %54
+%56 = buffer 4096 slot=2 dtype=bf16 addrspace=LOCAL tiles=[32 32] depth=2
+%57 = reshape %56 [4 32 32]
+%58 = after %57 %19 %39 %40
+%59 = param 655360 slot=1 dtype=bf16 tiles=[32 32]
+%60 = reshape %59 [40 4 4 32 32]
+%61 = mul %39 4
+%62 = add %5 %61
+%63 = mul %40 4
+%64 = add %62 %63
+%65 = index %60 %19 %64
+%66 = store %58 %65
+%67 = after %57 %66
+%68 = index %67 %54
+%69 = reshape %68 [1 1024]
+%70 = after %50 %54
+%71 = wmma %55 %69 %70 arg=[[32 32 32] `dtypes.bf16` 1 `None` 4]
+%72 = store %50 %71
+%73 = end %72 %54
+%74 = after %50 %73
+%75 = add %44 %74
+%76 = store %42 %75
+%77 = end %76 %41 %40 %39
+%78 = after [] %38 %77
+%79 = end %78 %19
+%80 = after %18 %79
+%81 = index %80 %9 0
+%82 = cast %81 dtype=bf16
+%83 = store %12 %82
+%84 = end %83 %9
+%85 = sink %84

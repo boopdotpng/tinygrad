@@ -41,12 +41,16 @@ class ParamArg:
   val: PyConst|None = None
   # the memory the linker gives an ALLOC
   spec: BufferSpec|None = None
+  # tiled storage layout (e.g. (16, 16) faces, (32, 32) tiles, (1, 16) row-major) and multi-buffer CB depth
+  tiles: tuple[int, ...]|None = None
+  depth: int = 1
   def __repr__(self):
     fields = (("vmin_vmax", None), ("name", None), ("addrspace", AddrSpace.GLOBAL), ("device", None),
-              ("volatile", False), ("image", None), ("bind_on_realize", False), ("val", None), ("spec", None))
+              ("volatile", False), ("image", None), ("bind_on_realize", False), ("val", None), ("spec", None),
+              ("tiles", None), ("depth", 1))
     args = [repr(self.slot), repr(self.dtype)] + [f"{k}={v!r}" for k,default in fields if (v:=getattr(self, k)) != default]
     if self.buffer is not None:
-      args.append(f"buffer=UOp.new_buffer({self.device!r}, {self.buffer.nbytes // self.dtype.itemsize}, {self.dtype!r}, {self.slot}).buffer")
+      args.append(f"buffer=UOp.new_buffer({self.device!r}, {self.dtype.numel(self.buffer.nbytes)}, {self.dtype!r}, {self.slot}).buffer")
     return f"ParamArg({', '.join(args)})"
 
 @dataclass(frozen=True)
@@ -615,9 +619,16 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   @staticmethod
   def special(end:sint, name:str): return UOp(Ops.SPECIAL, src=(sint_to_uop(end),), arg=name)
   @staticmethod
-  def wmma(a:UOp, b:UOp, acc:UOp, dims:tuple[int, int, int], threads:int, tc_upcast_axes=None):
+  def wmma(a:UOp, b:UOp, acc:UOp, dims:tuple[int, int, int], threads:int, tc_upcast_axes=None, fidelity:int|None=None):
     # dtype_in is stored in the arg (not derived from src[0].dtype) because bitcast rewrites change src dtypes
-    return UOp(Ops.WMMA, src=(a, b, acc), arg=(dims, a.dtype, threads, tc_upcast_axes))
+    arg = (dims, a.dtype, threads, tc_upcast_axes) if fidelity is None else (dims, a.dtype, threads, tc_upcast_axes, fidelity)
+    return UOp(Ops.WMMA, src=(a, b, acc), arg=arg)
+  @staticmethod
+  def if_(cond:UOp, *effects:UOp) -> UOp:
+    assert cond.dtype == dtypes.bool, f"if_ condition must be bool, got {cond.dtype}"
+    assert len(effects) > 0, "if_ requires at least one effect"
+    body = effects[0] if len(effects) == 1 else UOp.group(*effects)
+    return UOp(Ops.IF, src=(cond, body))
   def _rop(self, op:Ops, axis:tuple[int, ...]):
     # NOTE: we don't allow reduce on 1s axis
     axis = tuple(sorted(axis))
@@ -799,32 +810,33 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return (UOp.range(len(device), 0, AxisType.DEVICE),) if isinstance(device, tuple) else ()
   @staticmethod
   def _buffer(size:int, dtype:DType, slot:int, addrspace=AddrSpace.GLOBAL, device=None, buffer:Buffer|MultiBuffer|None=None,
-              name:str|None=None) -> UOp:
+              name:str|None=None, tiles:tuple[int, ...]|None=None, depth:int=1) -> UOp:
     return UOp(Ops.BUFFER, src=(shape_to_shape_arg((size,)),)+UOp.device_range_src(device),
-               arg=ParamArg(slot, dtype, addrspace=addrspace, device=device, buffer=buffer, name=name))
+               arg=ParamArg(slot, dtype, addrspace=addrspace, device=device, buffer=buffer, name=name, tiles=tiles, depth=depth))
   @staticmethod
   def new_buffer(device:str|tuple[str, ...], size:int, dtype:DType, num=None):
     if dtype in dtypes.weaks: raise RuntimeError(f"cannot create storage for weak dtype {dtype}")
-    assert dtype.itemsize > 0, f"not a storage dtype: {dtype}"
+    assert dtype.storage, f"not a storage dtype: {dtype}"
     assert isinstance(size, int), f"new_buffer size must be a concrete int, got {size}"
     slot = next(UOp.unique_num) if num is None else num
     from tinygrad.device import Buffer, MultiBuffer
-    buf = MultiBuffer(device, size * dtype.itemsize) if isinstance(device, tuple) else Buffer(device, size * dtype.itemsize)
+    buf = MultiBuffer(device, dtype.nbytes(size)) if isinstance(device, tuple) else Buffer(device, dtype.nbytes(size))
     return UOp._buffer(size, dtype, slot, device=device, buffer=buf)
   @staticmethod
   def from_buffer(opaque:Buffer|MultiBuffer, dtype:DType, device:str|tuple[str, ...]|None=None):
     if dtype in dtypes.weaks: raise RuntimeError(f"cannot create storage for weak dtype {dtype}")
-    assert dtype.itemsize > 0, f"not a storage dtype: {dtype}"
-    assert opaque.nbytes % dtype.itemsize == 0, f"{opaque.nbytes} bytes is not divisible by {dtype.itemsize} for {dtype}"
+    assert dtype.storage, f"not a storage dtype: {dtype}"
+    n = dtype.numel(opaque.nbytes)
+    assert dtype.nbytes(n) == opaque.nbytes, f"{opaque.nbytes} bytes is not a whole number of {dtype} elements"
     # Both storage identity and interpretation are part of the UOp key.
-    return UOp._buffer(opaque.nbytes // dtype.itemsize, dtype, -id(opaque), device=device or opaque.device, buffer=opaque)
+    return UOp._buffer(n, dtype, -id(opaque), device=device or opaque.device, buffer=opaque)
   def empty_like(self, dtype:DTypeLike|None=None, device:str|tuple[str, ...]|None=None) -> UOp:
     device = canonicalize_device(self.device if device is None else device)
     axis = self.axis if isinstance(device, tuple) else None
     return UOp.empty(self.shape, dtype=self.commit_dtype() if dtype is None else dtype, device=device, axis=axis)
   @staticmethod
   def _frompy(x:list|tuple|bytes, dtype:DType) -> UOp:
-    if isinstance(x, bytes): ret, data = UOp.new_buffer("PYTHON", len(x)//dtype.itemsize, dtype), x
+    if isinstance(x, bytes): ret, data = UOp.new_buffer("PYTHON", dtype.numel(len(x)), dtype), x
     else:
       # bfloat16 and fp8 have no struct format, so pack a float32 buffer and cast
       bdtype = dtypes.float32 if dtype in [dtypes.bfloat16, *dtypes.fp8s] else dtype
@@ -920,7 +932,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def _buffer_view(self) -> tuple[UOp, int]:
     # Cache only the UOp and byte offset, never an allocated Buffer view.
     if (cv := self.contiguous_view()) is None: raise RuntimeError(f"non-contiguous view is not supported for {self.device} buffer")
-    return cv[0], cv[1]*cv[0].dtype.itemsize
+    return cv[0], cv[0].dtype.nbytes(cv[1])
 
   @property
   def buffer(self) -> Buffer|MultiBuffer:
@@ -934,9 +946,9 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       src, offset = self._buffer_view
       if isinstance(buf:=src.buffer, MultiBuffer):
         mbuf = MultiBuffer.__new__(MultiBuffer)
-        mbuf.bufs = [x.view(prod(self.max_shape) * self.dtype.itemsize, offset) for x in buf.bufs]
+        mbuf.bufs = [x.view(self.dtype.nbytes(prod(self.max_shape)), offset) for x in buf.bufs]
         return mbuf
-      return buf.view(prod(self.max_shape) * self.dtype.itemsize, offset)
+      return buf.view(self.dtype.nbytes(prod(self.max_shape)), offset)
     if self.op is Ops.MSELECT:
       ret = self.src[0].buffer
       assert isinstance(ret, MultiBuffer)
@@ -1181,14 +1193,15 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def alloc_like(self, slot:int|None=None, addrspace=AddrSpace.GLOBAL): return UOp.alloc(self.max_shard_shape, self.dtype, slot, addrspace)
 
   @staticmethod
-  def placeholder(shape:tuple[int, ...], dtype:DType, slot:int|None=None, addrspace=AddrSpace.GLOBAL, name:str|None=None):
+  def placeholder(shape:tuple[int, ...], dtype:DType, slot:int|None=None, addrspace=AddrSpace.GLOBAL, name:str|None=None,
+                  tiles:tuple[int, ...]|None=None, depth:int=1):
     dtype = strong_dtype(dtype)  # storage is never weak: a placeholder commits the width of what's put in it
     if slot is None: slot = next(UOp.unique_num)
-    if addrspace is AddrSpace.GLOBAL:
-      ret = UOp.param(slot, dtype, prod(shape), name=name)
+    if addrspace in (AddrSpace.GLOBAL, AddrSpace.HOST):
+      ret = UOp.param(slot, dtype, prod(shape), name=name, addrspace=addrspace, tiles=tiles)
     else:
-      assert addrspace in (AddrSpace.LOCAL, AddrSpace.REG)
-      ret = UOp._buffer(prod(shape), dtype, slot, addrspace=addrspace, name=name)
+      assert addrspace in (AddrSpace.LOCAL, AddrSpace.SCALAR, AddrSpace.REG)
+      ret = UOp._buffer(prod(shape), dtype, slot, addrspace=addrspace, name=name, tiles=tiles, depth=depth)
     if len(shape) > 1: ret = ret.reshape(shape)
     return ret
   def placeholder_like(self, slot:int):
@@ -1201,14 +1214,14 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
   @staticmethod
   def param(slot:int, dtype:DType, shape:tuple[sint, ...]|sint|None=None, device=None, vmin_vmax:tuple[PyConst, PyConst]|None=None,
-            name=None, addrspace=AddrSpace.GLOBAL, volatile:bool=False):
+            name=None, addrspace=AddrSpace.GLOBAL, volatile:bool=False, tiles:tuple[int, ...]|None=None):
     """create a PARAM: a single sint or 1-d shape gives a flat param of that size, a None shape gives a scalar param.
     src[0] stores the concrete max size for runtime-variable shapes, or the exact symbolic size expression for template shapes:
     a multi-dim shape is a RESHAPE on top of the flat param, a runtime-variable shape is a max-size param shrunk to the real shape"""
     if dtype in dtypes.weaks: raise RuntimeError(f"cannot create param for weak dtype {dtype}")
     shape = (shape,) if isinstance(shape, (int, UOp)) else shape or ()
     ret = UOp(Ops.PARAM, src=(shape_to_shape_arg((ssimplify(prod(_sshape(shape))),) if shape else ()),),
-              arg=ParamArg(slot, dtype, vmin_vmax, name, addrspace, device, volatile))
+              arg=ParamArg(slot, dtype, vmin_vmax, name, addrspace, device, volatile, tiles=tiles))
     return ret.view_as(shape)
   def param_like(self, slot:int, name:str|None=None):
     # Scalar arguments bind by slot; names and values stay at the call site, not in schedule cache keys.

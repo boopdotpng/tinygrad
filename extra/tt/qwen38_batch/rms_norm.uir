@@ -1,0 +1,75 @@
+%0 = buffer 8192 slot=2 dtype=f32 addrspace=LOCAL
+%1 = reshape %0 [1 16 16 32]
+%2 = special 1 name=gidx1
+%3 = special 16 name=gidx0
+%4 = index %1 %2 0 %3
+%5 = buffer 32 slot=0 dtype=f32 addrspace=REG
+%6 = cast 0.0 dtype=f32
+%7 = expand %6 32
+%8 = store %5 %7
+%9 = after %5 %8
+%10 = range 10 slot=0
+%11 = after %9 %10
+%12 = buffer 1024 slot=0 dtype=bf16 addrspace=LOCAL tiles=[16 16] depth=2
+%13 = reshape %12 [32 32]
+%14 = param 163840 slot=0 dtype=bf16 tiles=[16 16]
+%15 = reshape %14 [1 160 32 32]
+%16 = mul %3 10
+%17 = add %16 %10
+%18 = index %15 %2 %17
+%19 = store %13 %18
+%20 = after %13 %19
+%21 = cast %20 dtype=f32
+%22 = mul %21 %21
+%23 = permute %22 [1 0]
+%24 = reduce %23 op=add pop=1
+%25 = add %11 %24
+%26 = store %9 %25
+%27 = end %26 %10
+%28 = after %9 %27
+%29 = store %4 %28
+%30 = cmpeq %3 0
+%31 = buffer 512 slot=3 dtype=f32 addrspace=LOCAL
+%32 = reshape %31 [1 16 32]
+%33 = range 16 slot=2
+%34 = index %32 %2 %33
+%35 = barrier %29 16
+%36 = after %1 %35
+%37 = range 16 slot=1
+%38 = index %36 %2 0 %37
+%39 = reduce %38 %37 op=add
+%40 = mul %39 0.0001953125
+%41 = add %40 1e-06
+%42 = sqrt %41
+%43 = recip %42
+%44 = store %34 %43
+%45 = end %44 %33
+%46 = if %30 %45
+%47 = param 163840 slot=2 dtype=bf16 tiles=[16 16]
+%48 = reshape %47 [1 160 32 32]
+%49 = range 10 slot=3
+%50 = add %16 %49
+%51 = index %48 %2 %50
+%52 = index %15 %2 %50
+%53 = store %13 %52
+%54 = after %13 %53
+%55 = cast %54 dtype=f32
+%56 = barrier %46 1
+%57 = after %32 %56
+%58 = index %57 %2 %3
+%59 = reshape %58 [32 1]
+%60 = mul %55 %59
+%61 = buffer 32 slot=1 dtype=bf16 addrspace=LOCAL
+%62 = param 5120 slot=1 dtype=bf16 tiles=[1 16]
+%63 = reshape %62 [160 32]
+%64 = index %63 %50
+%65 = store %61 %64
+%66 = after %61 %65
+%67 = cast %66 dtype=f32
+%68 = reshape %67 [1 32]
+%69 = mul %60 %68
+%70 = cast %69 dtype=bf16
+%71 = store %51 %70
+%72 = end %71 %49
+%73 = after [] %29 %46 %72
+%74 = sink %73

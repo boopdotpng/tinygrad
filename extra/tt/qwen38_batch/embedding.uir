@@ -1,0 +1,25 @@
+%0 = buffer 16 slot=0 dtype=u32 addrspace=SCALAR
+%1 = param 512 slot=0 dtype=u32 addrspace=HOST
+%2 = reshape %1 [32 16]
+%3 = special 32 name=gidx0
+%4 = index %2 %3
+%5 = store %0 %4
+%6 = after %0 %5
+%7 = index %6 1
+%8 = cmpeq %7 0
+%9 = cmpeq %8 false
+%10 = param 163840 slot=2 dtype=bf16 tiles=[16 16]
+%11 = reshape %10 [1 32 5120]
+%12 = div %3 32
+%13 = mod %3 32
+%14 = index %11 %12 %13
+%15 = buffer 5120 slot=0 dtype=bf16 addrspace=LOCAL tiles=[1 16]
+%16 = param 1271398400 slot=1 dtype=bf16 tiles=[1 16]
+%17 = reshape %16 [248320 5120]
+%18 = index %6 3
+%19 = index %17 %18
+%20 = store %15 %19
+%21 = after %15 %20
+%22 = store %14 %21
+%23 = if %9 %22
+%24 = sink %23

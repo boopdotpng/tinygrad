@@ -50,7 +50,7 @@ class DTypeMetaClass(type):
 class AddrSpace(IntEnum):
   def __str__(self): return repr(self)
   def __repr__(self): return f"{self.__class__.__name__}.{self.name}"
-  GLOBAL = auto(); LOCAL = auto(); REG = auto(); ALU = auto(); TEMPLATE = auto()  # noqa: E702
+  GLOBAL = auto(); LOCAL = auto(); SCALAR = auto(); REG = auto(); HOST = auto(); ALU = auto(); TEMPLATE = auto()  # noqa: E702
 
 @dataclass(frozen=True, eq=False)
 class DType(metaclass=DTypeMetaClass):
@@ -60,6 +60,10 @@ class DType(metaclass=DTypeMetaClass):
   fmt: FmtStr|None
   @property
   def itemsize(self) -> int: return (self.bitsize + 7) // 8
+  @property
+  def storage(self) -> bool: return self.bitsize > 0
+  def nbytes(self, n): return n * self.itemsize
+  def numel(self, nbytes:int) -> int: return nbytes // self.itemsize   # the whole elements that fit
   @staticmethod
   def new(priority:int, bitsize:int, name:str, fmt:FmtStr|None): return DType(priority, bitsize, name, fmt)
   def __reduce__(self): return type(self), tuple(getattr(self, f.name) for f in fields(self))
@@ -88,6 +92,25 @@ class DType(metaclass=DTypeMetaClass):
     # int is the default
     return bool(val) if dtypes.is_bool(self) else int(val)
 
+
+@dataclass(frozen=True, eq=False, repr=False)
+class BlockDType(DType):
+  """a storage encoding where blocks of values share bits, so a single value has no size in bytes. an element is still one value,
+  but it only exists as `unpacked`: nothing computes on a block format, loading one gives `unpacked` and storing one encodes a block.
+  bytes are only defined for whole blocks, so a region of one starts and ends on a block. the block has its own element order"""
+  block: int        # values per block
+  block_bytes: int  # bytes per block
+  unpacked: DType
+  @property
+  def itemsize(self) -> int: raise TypeError(f"{self} is a block format, it has no per-element size: use nbytes()")
+  @property
+  def storage(self) -> bool: return True
+  def nbytes(self, n):
+    if isinstance(n, int): assert n % self.block == 0, f"{n} elements is not a whole number of {self.block}-element {self} blocks"
+    return n // self.block * self.block_bytes
+  def numel(self, nbytes:int) -> int:
+    assert nbytes % self.block_bytes == 0, f"{nbytes} bytes is not a whole number of {self.block_bytes} B {self} blocks"
+    return nbytes // self.block_bytes * self.block
 
 class DTypes:
   @staticmethod
@@ -140,6 +163,10 @@ class DTypes:
   bf16: Final[DType] = DType.new(13, 16, "bf16", None)
   f32: Final[DType] = DType.new(14, 32, "f32", 'f')
   f64: Final[DType] = DType.new(15, 64, "f64", 'd')
+  # tenstorrent block floats, storage only: 16 values share an 8-bit exponent, each keeps a sign+mantissa (8 or 4 bits). where the
+  # exponents sit (per 32x32 tile, or one table ahead of a whole region) is layout, not format
+  bfp8_b: Final[BlockDType] = BlockDType(-1, 0, "bfp8_b", None, 16, 17, bf16)
+  bfp4_b: Final[BlockDType] = BlockDType(-1, 0, "bfp4_b", None, 16, 9, bf16)
 
   # legacy dtype aliases
   float16 = half = f16; bfloat16 = bf16; float32 = float = f32; float64 = double = f64 # noqa: E702
@@ -201,7 +228,9 @@ def least_upper_dtype(*ds:DType) -> DType:
 def least_upper_float(dt:DType) -> DType:
   return dtypes.weakfloat if dt is dtypes.weakint else dt if dtypes.is_float(dt) else least_upper_dtype(dt, dtypes.default_float)
 
-DTYPES_DICT = {k: v for k, v in DTypes.__dict__.items() if isinstance(v, DType) and not k.startswith(("void", "weak", "_"))}
+# block formats are storage only, nothing computes in them
+DTYPES_DICT = {k: v for k, v in DTypes.__dict__.items() if isinstance(v, DType) and not isinstance(v, BlockDType)
+               and not k.startswith(("void", "weak", "_"))}
 
 @functools.cache
 def can_lossless_cast(dt0:DType, dt1:DType) -> bool:

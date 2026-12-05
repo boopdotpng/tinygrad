@@ -37,7 +37,7 @@ def get_call_outs_ins(call:UOp) -> tuple[tuple[int, ...], tuple[int, ...]]:
   return (), ()
 
 def get_call_name(call:UOp, bufs:Sequence[Buffer|UOp], var_vals:dict[str, int]|None=None) -> str:
-  def _uop_sz_to_str(uop:UOp) -> str: return size_to_str(sym_infer(prod(uop.shape) * uop.dtype.itemsize, var_vals or {}))
+  def _uop_sz_to_str(uop:UOp) -> str: return size_to_str(sym_infer(uop.dtype.nbytes(prod(uop.shape)), var_vals or {}))
   def _dev_str(buf:Buffer|UOp) -> str: return ', '.join(d[:7] for d in to_tuple(buf.device))
 
   ast, arg_uops = call.body, get_call_arg_uops(call)
@@ -51,7 +51,7 @@ def estimate_uop(call:UOp) -> Estimates:
   if call.arg.hcq is not None: return call.arg.hcq.estimates
   if (ast:=call.body).op is Ops.PROGRAM and (est:=ast.src[0].arg.estimates): return Estimates(*map(call.bind_symbols, (est.ops, est.lds, est.mem)))
   if ast.op is Ops.STORE or (ast.op is Ops.NATIVE and ast.arg.code == "encdec"):
-    return Estimates(lds=(nbytes:=prod(call.src[1].shape) * call.src[1].dtype.itemsize), mem=nbytes)
+    return Estimates(lds=(nbytes:=call.src[1].dtype.nbytes(prod(call.src[1].shape))), mem=nbytes)
   return Estimates()
 
 def get_enqueue_devs(call:UOp) -> tuple[str, ...]:

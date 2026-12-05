@@ -1,0 +1,95 @@
+%0 = param 557056 slot=2 dtype=bf16 tiles=[16 16]
+%1 = reshape %0 [1 544 32 32]
+%2 = permute %1 [1 0 2 3]
+%3 = special 8 name=gidx1
+%4 = mul %3 14
+%5 = special 14 name=gidx0
+%6 = add %4 %5
+%7 = mul %6 -1
+%8 = add 655 %7
+%9 = div %8 112
+%10 = range %9 slot=7
+%11 = mul %10 112
+%12 = add %6 %11
+%13 = index %2 %12
+%14 = buffer 10240 slot=3 dtype=f32 addrspace=LOCAL
+%15 = reshape %14 [5 2 1 32 32]
+%16 = cast 0.0 dtype=f32
+%17 = expand %16 [5 2 1 32 32]
+%18 = store %15 %17
+%19 = after %15 %18
+%20 = range 10 slot=1
+%21 = mod %20 14
+%22 = cmpeq %5 %21
+%23 = buffer 1835008 slot=1 dtype=bf16 addrspace=LOCAL tiles=[16 16] depth=2
+%24 = reshape %23 [8 14 1 16 32 32]
+%25 = after %24 %20
+%26 = range 14 slot=2
+%27 = index %25 %3 %26
+%28 = buffer 16384 slot=0 dtype=bf16 addrspace=LOCAL tiles=[16 16]
+%29 = reshape %28 [1 16 32 32]
+%30 = after %29 %20
+%31 = param 163840 slot=0 dtype=bf16 tiles=[16 16]
+%32 = reshape %31 [1 10 16 32 32]
+%33 = permute %32 [1 0 2 3 4]
+%34 = index %33 %20
+%35 = store %30 %34
+%36 = after %29 %35
+%37 = store %27 %36
+%38 = end %37 %26
+%39 = if %22 %38
+%40 = range %9 slot=3
+%41 = range 2 slot=4
+%42 = range 1 slot=5
+%43 = index %19 %40 %41 %42
+%44 = after %19 %20
+%45 = index %44 %40 %41 %42
+%46 = buffer 1024 slot=0 dtype=f32 addrspace=REG
+%47 = reshape %46 [32 32]
+%48 = after %47 %20 %40 %41 %42
+%49 = expand %16 [32 32]
+%50 = store %48 %49
+%51 = after %47 %50
+%52 = barrier %39 1
+%53 = after %24 %52
+%54 = index %53 %3 %5
+%55 = range 16 slot=6
+%56 = index %54 %42 %55
+%57 = buffer 16384 slot=2 dtype=bfp4_b addrspace=LOCAL tiles=[32 32] depth=2
+%58 = reshape %57 [16 32 32]
+%59 = after %58 %20 %40 %41
+%60 = param 178257920 slot=1 dtype=bfp4_b tiles=[32 32]
+%61 = reshape %60 [10 1088 16 32 32]
+%62 = mul %40 112
+%63 = add %6 %62
+%64 = mul %41 544
+%65 = add %63 %64
+%66 = index %61 %20 %65
+%67 = store %59 %66
+%68 = after %58 %67
+%69 = index %68 %55
+%70 = cast %69 dtype=bf16
+%71 = reshape %70 [1 1024]
+%72 = after %51 %55
+%73 = wmma %56 %71 %72 arg=[[32 32 32] `dtypes.bf16` 1 `None` 1]
+%74 = store %51 %73
+%75 = end %74 %55
+%76 = after %51 %75
+%77 = add %45 %76
+%78 = store %43 %77
+%79 = end %78 %42 %41 %40
+%80 = after [] %39 %79
+%81 = end %80 %20
+%82 = after %19 %81
+%83 = index %82 %10 0
+%84 = mul %83 -1.4426950408889634
+%85 = exp2 %84
+%86 = add %85 1.0
+%87 = recip %86
+%88 = mul %83 %87
+%89 = index %82 %10 1
+%90 = mul %88 %89
+%91 = cast %90 dtype=bf16
+%92 = store %13 %91
+%93 = end %92 %10
+%94 = sink %93

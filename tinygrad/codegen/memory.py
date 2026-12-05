@@ -37,7 +37,7 @@ def memory_plan_rewrite(linear:UOp) -> UOp:
 
   # suballocation: build sorted open/close events, then alloc/free in order
   block_size = 256
-  nbytes = {b: round_up(b.max_numel() * b.dtype.itemsize, block_size) for b in first_appearance}
+  nbytes = {b: round_up(b.dtype.nbytes(b.max_numel()), block_size) for b in first_appearance}
   events = sorted([(first_appearance[b], True, b) for b in first_appearance] +
                   [(last_appearance[b] + 1 + buf_hold.get(b, 0), False, b) for b in first_appearance], key=lambda x: (x[0], x[1]))
   total_memory = sum(nbytes.values()) * 2
@@ -47,7 +47,7 @@ def memory_plan_rewrite(linear:UOp) -> UOp:
   for _, is_open, buf in events:
     if is_open: offsets[buf] = peaks[_key(buf)][1].alloc(nbytes[buf])
     else: peaks[_key(buf)][1].free(offsets[buf])
-    peaks[_key(buf)] = (max(peaks[_key(buf)][0], offsets[buf] + buf.max_numel() * buf.dtype.itemsize), peaks[_key(buf)][1])
+    peaks[_key(buf)] = (max(peaks[_key(buf)][0], offsets[buf] + buf.dtype.nbytes(buf.max_numel())), peaks[_key(buf)][1])
   arena_sizes = {key: round_up(peak, block_size) for key, (peak, _) in peaks.items()}
 
   # build replace_map: each buffer becomes a SHRINK/BITCAST into a shared per-device-lane arena

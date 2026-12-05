@@ -32,10 +32,10 @@ class TestTTIsa(unittest.TestCase):
 
 class TestTTProgram(unittest.TestCase):
   def test_pack_program(self):
-    blob = pack_program({"brisc": b"\x13\0\0\0", "trisc1": b"\x13\0\0\0" * 3}, cb_mask=3)
-    self.assertEqual(struct.unpack_from("<6I", blob), (PROG_HDR, 0, 0, PROG_HDR + 16, 0, 3))
-    self.assertEqual(blob[PROG_HDR:PROG_HDR + 12], b"\x13\0\0\0" + RET) # the code returns to the firmware
-    self.assertEqual(blob[PROG_HDR + 28:PROG_HDR + 36], RET)
+    blob = pack_program({"brisc": b"\x13\0\0\0", "trisc1": b"\x13\0\0\0" * 3}, ctrl_bytes=64)
+    self.assertEqual(struct.unpack_from("<6I", blob), (PROG_HDR, 0, 0, PROG_HDR + 16, 0, 64))
+    self.assertEqual(blob[PROG_HDR:PROG_HDR + 16], b"\x13\0\0\0" + RET) # the code returns to the firmware
+    self.assertEqual(blob[PROG_HDR + 28:PROG_HDR + 40], RET)
     self.assertEqual(len(blob) % 64, 0)
     with self.assertRaises(AssertionError): pack_program({"gpu": b""})
     with self.assertRaises(RuntimeError): pack_program({"brisc": bytes(1 << 20)})
@@ -43,9 +43,9 @@ class TestTTProgram(unittest.TestCase):
   def test_asm(self):
     insts = [isa.addi(rd=5, rs1=0, imm=1), "trisc1", isa.SFPLOADI(imm=0xbf80), isa.addi(rd=6, rs1=0, imm=2), "brisc", isa.jalr(rd=0, rs1=1)]
     blob = TTRenderer(Target("TT", arch="p150a")).asm(UOp(Ops.PROGRAM), UOp(Ops.LINEAR, src=tuple(UOp.native(x).call() for x in insts)))
-    self.assertEqual(struct.unpack_from("<5I", blob), (PROG_HDR, 0, 0, PROG_HDR + 16, 0))
+    self.assertEqual(struct.unpack_from("<5I", blob), (PROG_HDR, 0, 0, PROG_HDR + 32, 0))
     self.assertEqual(struct.unpack_from("<2I", blob, PROG_HDR), (0x00100293, 0x00008067))
-    self.assertEqual(struct.unpack_from("<2I", blob, PROG_HDR + 16), (isa.inline(0x7100bf80), 0x00200313))
+    self.assertEqual(struct.unpack_from("<2I", blob, PROG_HDR + 32), (isa.inline(0x7100bf80), 0x00200313))
 
   def test_no_lowering(self):
     out, inp, i = UOp.param(0, dtypes.int, 4), UOp.param(1, dtypes.int, 4), UOp.range(4, 0)

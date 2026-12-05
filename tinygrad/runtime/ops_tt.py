@@ -1,24 +1,34 @@
 from __future__ import annotations
-import os, mmap, struct, time, errno
+import os, mmap, struct, time, errno, pathlib
 from dataclasses import replace
 from tinygrad.codegen.hcq2 import HWQueue, to_name, patch, pack_args, make_program, unwrap_view, get_time_ms
 from tinygrad.uop.ops import UOp, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
-from tinygrad.device import BufferStorage, BufferSpec, Buffer, Device, Allocator, Compiled, host_of
+from tinygrad.device import BufferStorage, BufferSpec, Buffer, Allocator, Compiled, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import round_up, getenv, fetch, pluralize, unwrap
-from tinygrad.renderer.tt import TTRenderer, MAX_ARGS
+from tinygrad.renderer.tt import TTRenderer, MAX_ARGS, isa
 from tinygrad.runtime.support.memory import MMIOInterface, TLSFAllocator
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices
 from tinygrad.codegen.hcq2 import get_call_kernel_args
 
-# the firmware is built from https://github.com/boopdotpng/blackhole-py/tree/hcq2-v1/fw, its hw.h has the L1 layout of every core
-FW = getenv("TT_FW", "https://github.com/boopdotpng/blackhole-py/releases/download/hcq2-v1")
-FW_SHA256 = {"dma_b7": "7892fe757cee462ee5a8823b6fe3e8efb41726830be4795daa45f64ada75dbfa",
-             "cp_b7": "b3e964e799a119b914a63b08aaa2dd528e677fc0af403b53fdce8087e3c8812f",
-             "worker_b7": "bb6629368299090bf51b2983eace0295434f1f3187368e8656edfdb4f6bbe99e",
-             "dma_b8": "5d9ccb066ce7b7403744ec8b7139cffe631916d3e96371efb87f698debfab8d0",
-             "cp_b8": "15f85a8f9ceb3e8c1fee218d17edf659cb5fa7238d542663230a709f52a4e781",
-             "worker_b8": "59c883e6d72d9e88f0f8753cefee611f557834ba992f8cc4eafb3573d79c51af"}
+# the firmware is blackhole-py's tinybh/fw (the TT lowering calls its kernel API at KAPI_BASE, so kernels need exactly this build), one
+# image per DRAM bank count (7: p100a, 8: p150) and, for the workers, Tensix column count. hw.h there has the L1 layout of every core.
+# TT_FW is a URL or a local directory of the .bin files.
+FW = getenv("TT_FW", "https://github.com/boopdotpng/blackhole-py/releases/download/hcq3-v1")
+FW_SHA256 = {"dma_brisc_b7": "603cb1e641da2fdeec2531c0bd932202797ac28c0864d93dc854dfa73356fb0f",
+             "dma_ncrisc_b7": "d54e43caae471f0be31db29444310e97e0622260c668395cc15607a5cf1b01c2",
+             "cp_b7": "a88014955abd37079bf29220b615177bc48057484dba3ee5785558f425ecc497",
+             "worker_c12_b7": "c7bcdf0d603270b17648d0c9d4ce4fb99201354c61de72e1f7bea00a4180c59f",
+             "worker_c14_b7": "87bc915adfaa00d1a105182634b63c6d0bfeddd7db6cb1c54c8dd0da509758cb",
+             "dma_brisc_b8": "f663b5f4b57ba9bf1b9c39997e687b87cb020c8b611ef459337844530b9bcc8b",
+             "dma_ncrisc_b8": "086e3a20eac110b13ea9ea66b6f9a4bc9c657261ab8eb990a6e1cfe814844a10",
+             "cp_b8": "5faf01a5328ee1d553fe0ec4d9fc45bf3424f79e2bc5da0e3356ab5d92e0394e",
+             "worker_c12_b8": "cc37537e970e7f07ac34ab64ef9c237e8b1329aed23c5059ddd9539759fe09ca",
+             "worker_c14_b8": "06da5acbe85109a5fddc8083750a5fe910d9fad117bf7c37b89e1509bf1f6bc5"}
+
+def firmware(name:str) -> bytes:
+  if not FW.startswith(("http://", "https://")): return pathlib.Path(FW, f"{name}.bin").read_bytes()
+  return fetch(f"{FW}/{name}.bin", subdir="fw", sha256=FW_SHA256[name]).read_bytes()
 
 # tt-kmd, ioctl.h
 PIN_PAGES, LOCK_CTL, UNPIN_PAGES, ALLOCATE_TLB, CONFIGURE_TLB, SET_POWER_STATE = 7, 8, 10, 11, 13, 15
@@ -27,41 +37,27 @@ BANKS = {"p100a": 7, "p150a": 8, "p150b": 8} # the dram banks of a card
 
 # a core is (x, y) in translated NoC coordinates, a rect of them (x0, y0, x1, y1)
 ARC, TELEMETRY_DATA, TELEMETRY_PTR, TAG_AICLK, TAG_TENSIX_COLS = (8, 0), 0x80030430, 0x80030434, 14, 34
-SOFT_RESET, RESET_ALL, RESET_BRISC = 0xffb121b0, 0x47800, 1 << 11
-LEADER_COORD, NUM_WORKERS, GRID_COLS, WORK_READY = 0x1c, 0x2c, 0x34, 0x5c # worker L1
-WPTR, CP_RECTS, READY, CP_RING, DMA_RING = 0x80, 0x88, 0xa0, 0x5000, 0x9000 # queue core L1, RPTR is the word after WPTR
+SOFT_RESET, RESET_ALL, RESET_BRISC, RESET_HOLD = 0xffb121b0, 0x47800, 1 << 11, 0x180bf
+# worker L1: its firmware from WORKER_FW_BASE behind a jump at 0 and the DRAM port table, the kernels' ring control from CTRL_BASE
+WORK_READY, WORKER_FW_BASE, DRAM_PORTS, CTRL_BASE = 0x34, 0x200, 0x1c8, 0x22000
+DRAM_PORT_COORDS = (913, 849, 785, 977, 1041, 1105, 1169, 1233, 1297, 1361, 1425, 1489, 914, 850, 786, 1106, 1042, 978, 1298, 1234, 1170, 1490,
+                    1426, 1362)
+# queue core L1 (CP and DMA core): the state block the host zeroes (doorbell WPTR, RPTR after it, READY), the firmware, the ring
+STATE, STATE_SIZE, WPTR, READY, CP_RING, DMA_RING = 0x80, 0x100, 0x80, 0xa0, 0x5000, 0x9000
+CP_BASE, DMA_BRISC_BASE, DMA_NCRISC_BASE = 0x200, 0x200, 0x4000
+CP_KERNELS = 0x18000 # the CP launches a program from its L1, here
 RING_DEPTH, RING_ENTRY = 64, 8 # in dwords: the address of a cmdbuf, its bytes
 
 PKT_SIZE, PKT_EXEC, PKT_WAIT, PKT_SIGNAL, PKT_TIMESTAMP, PKT_COPY = 64, 1, 3, 4, 5, 7
-FLAG_CLEAR_MCAST, MAX_COPY = 1, 1 << 30
+EXEC_FETCH = 1 << 2 # the CP reads the program from memory into its L1 at the packet's address first
+MAX_COPY, GRID_ROWS = 1 << 30, 10
 
 # dram is one address space of pages striped over the banks: bit 63, log2 of the page size from bit 56, the offset
 DRAM, DRAM_PAGE, DRAM_BANK_SIZE = 1 << 63 | 12 << 56, 4096, 0xff000000
 ARENA = 32 << 20 # of pinned host memory
 
-def coord(x:int, y:int) -> int: return y << 6 | x
-def pack_rect(x0:int, y0:int, x1:int, y1:int) -> int: return coord(x0, y0) << 12 | coord(x1, y1)
-def worker_rects(cols:int) -> list[tuple[int, int, int, int]]: # columns 8 and 9 aren't Tensix, the top two cores of the last are the CP and the DMA
-  return [(1, 2, 7, 11), (10, 2, cols + 1, 11), (cols + 2, 2, cols + 2, 9)]
-
-def launch_rects(cols:int, gx:int, gy:int) -> tuple[int, list[tuple[int, int, int, int]]]:
-  if gy > 1: # 2D (gx, gy) Tensix grid for multicast matmuls (<= 2 rects, avoiding DRAM cols 8..9 and CP/DMA at (cols+2, 10..11))
-    assert gy <= 10 and gx <= (cols if gy <= 8 else cols - 1), f"2D launch ({gx}, {gy}) does not fit {cols}x10 grid"
-    rects = [(1, 2, min(gx, 7), 1 + gy)]
-    if gx > 7: rects.append((10, 2, gx + 2, 1 + gy))
-    return gx * gy, rects
-  assert 1 <= gx <= cols * 10 - 2, f"1D launch {gx} exceeds {cols * 10 - 2} workers"
-  rects, rem = [], gx
-  for x0, y0, x1, y1 in worker_rects(cols):
-    if rem == 0: break
-    h = y1 - y0 + 1
-    if (full:=min(x1 - x0 + 1, rem // h)):
-      rects.append((x0, y0, x0 + full - 1, y1))
-      rem -= full * h
-    if rem and full < x1 - x0 + 1:
-      rects.append((x0 + full, y0, x0 + full, y0 + rem - 1))
-      rem = 0
-  return gx, rects
+def worker_rects(cols:int) -> list[tuple[int, int, int, int]]: # columns 8 and 9 aren't Tensix (a write to a rect passes over them),
+  return [(1, 2, cols + 1, 11), (cols + 2, 2, cols + 2, 9)]         # the top two cores of the last column are the CP and the DMA
 
 @uopfunc
 def tt_submit(cmdbuf:UOp, addr:UOp, ring:UOp, ptrs:UOp, put:UOp) -> UOp: # ptrs is [wptr, rptr], put the host's copy of wptr
@@ -92,13 +88,11 @@ class TTQueue(HWQueue): # the CP and the DMA core take the same 64 byte packets,
   def exec(self, call:UOp, prg:UOp):
     if len(args:=get_call_kernel_args(call, prg, self.devs)) > MAX_ARGS: raise RuntimeError(f"a TT program takes {MAX_ARGS} args, got {len(args)}")
     kernargs = UOp(Ops.LINEAR, src=tuple(pack_args([(8 * i, a) for i, a in enumerate(args)], 8 * MAX_ARGS)), arg="kernargs")
+    (n, gy, gz), _ = prg.arg.launch_dims(call)
+    assert gy == gz == 1 and isinstance(n, int), f"unsupported TT launch dims {(n, gy, gz)}: a launch is the first n workers"
     lib = patch(make_program(prg, len(image:=prg.src[3].arg), self.devs[0]), [], image)
-    (gx, gy, gz), _ = prg.arg.launch_dims(call)
-    assert gz == 1 and isinstance(gx, int) and isinstance(gy, int), f"unsupported TT launch dims {(gx, gy, gz)}"
-    nworkers, rects = launch_rects(Device.target_for(self.devs[0]).get("cols", 14), gx, gy)
-    # the CP caches the program in the L1 of the workers by its key
-    self.pkt(PKT_EXEC, FLAG_CLEAR_MCAST, lib.getaddr(self.devs), len(image), int.from_bytes(prg.key[:4], "little") or 1,
-             kernargs.getaddr(self.devs), nworkers, 8 * MAX_ARGS << 8 | len(rects), *(pack_rect(*r) for r in rects))
+    # the CP fetches the program into its L1, and the first n workers, column-major over the whole grid, run it
+    self.pkt(PKT_EXEC, EXEC_FETCH, CP_KERNELS, len(image), kernargs.getaddr(self.devs), n << 8 | GRID_ROWS, 8 * MAX_ARGS, lib.getaddr(self.devs))
 
   def submit(self, cmdbuf:UOp) -> UOp:
     base, off = unwrap_view(cmdbuf)
@@ -197,25 +191,37 @@ class KMDIface:
     raise RuntimeError(f"the ARC has no telemetry tag {tag}")
 
   def boot(self):
-    self.cp, self.dma, rects = (self.cols + 2, 10), (self.cols + 2, 11), worker_rects(self.cols)
-    workers = [(x, y) for x0, y0, x1, y1 in rects for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)]
-    dma, cp, worker = (bytearray(fetch(f"{FW}/{n}.bin", subdir="fw", sha256=FW_SHA256[n]).read_bytes())
-                       for n in (f"{name}_b{self.banks}" for name in ("dma", "cp", "worker")))
-    struct.pack_into(f"<{1 + len(rects)}I", cp, CP_RECTS, len(rects), *(pack_rect(*r) for r in rects))
-    struct.pack_into("<I", worker, LEADER_COORD, coord(*self.cp))
-    struct.pack_into("<I", worker, NUM_WORKERS, len(workers))
-    struct.pack_into("<I", worker, GRID_COLS, self.cols)
-
-    # an image is the L1 of a core from 0, where the jump to its firmware is
+    right = self.cols + 2
+    self.cp, self.dma, rects = (right, 10), (right, 11), worker_rects(self.cols)
+    self.workers = [(x, y) for x in range(1, right + 1) if x not in (8, 9) for y in range(2, 12) if (x, y) not in (self.cp, self.dma)]
+    b = self.banks
     self.reset()
-    for core, image in ((self.dma, dma), (self.cp, cp), *((r, worker) for r in rects)): self.at(core, 0)[:len(image)] = image
-    for core in (self.dma, self.cp, *rects): self.write32(core, SOFT_RESET, RESET_ALL & ~RESET_BRISC)
-    st = time.perf_counter()
-    for core, addr in ((self.dma, READY), (self.cp, READY), *((w, WORK_READY) for w in workers)):
-      while self.read32(core, addr) != 1:
-        if time.perf_counter() - st > 5: raise RuntimeError(f"TT core {core} did not boot")
+    # the DMA core runs its BRISC and NCRISC images, the CP one, each behind a jump at 0
+    queues = ((self.dma, ((DMA_BRISC_BASE, f"dma_brisc_b{b}"), (DMA_NCRISC_BASE, f"dma_ncrisc_b{b}"))), (self.cp, ((CP_BASE, f"cp_b{b}"),)))
+    for core, images in queues:
+      self.at(core, STATE)[:STATE_SIZE] = bytes(STATE_SIZE)
+      for base, name in images:
+        image = firmware(name)
+        self.at(core, base)[:len(image)] = image
+      self.write32(core, 0, isa.jal(imm=images[0][0]))
+      self.write32(core, SOFT_RESET, RESET_ALL & ~RESET_BRISC)
+      self.wait_for(core, READY)
+    worker = bytearray(WORKER_FW_BASE)
+    struct.pack_into("<I", worker, 0, isa.jal(imm=WORKER_FW_BASE))
+    struct.pack_into(f"<{len(DRAM_PORT_COORDS)}H", worker, DRAM_PORTS, *DRAM_PORT_COORDS)
+    worker += firmware(f"worker_c{self.cols}_b{b}")
+    for r in rects:
+      self.at(r, 0)[:len(worker)] = worker
+      self.at(r, CTRL_BASE)[:4096] = bytes(4096) # the kernels' ring control, which the firmware zeroes after each kernel
+    for r in rects: self.write32(r, SOFT_RESET, RESET_ALL & ~RESET_BRISC)
+    for w in self.workers: self.wait_for(w, WORK_READY)
 
-  def reset(self): self.write32((1, 2, self.cols + 2, 11), SOFT_RESET, RESET_ALL | 1 << 15 | 1 << 16) # every risc held, the Tensix sources too
+  def wait_for(self, core:tuple[int, int], addr:int, timeout:float=5.0):
+    st = time.perf_counter()
+    while self.read32(core, addr) != 1:
+      if time.perf_counter() - st > timeout: raise RuntimeError(f"TT core {core} did not boot")
+
+  def reset(self): self.write32((1, 2, self.cols + 2, 11), SOFT_RESET, RESET_ALL | RESET_HOLD) # every risc held, the Tensix sources too
 
   def device_fini(self):
     self.reset()

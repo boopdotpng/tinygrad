@@ -5,6 +5,47 @@ from tinygrad.uop.ops import Ops, UOp, resolve, AxisType
 from tinygrad.codegen.late.coalesce import image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
 
+def tt_matmul_optimizations(tk:Scheduler) -> Scheduler:
+  # Global dimensions are numbered in reverse allocation order. Reserve the two service cores in the last column.
+  cols = int(tk.ren.target.get("cols",14))
+  w = next((u for u in tk.ast.toposort() if u.op is Ops.WMMA),None)
+  if w is None: return tk
+  left,right = (set(v.ranges) for v in w.src[:2])
+  output = set(tk.rngs)-tk.reduce_ranges
+  batch = [r for r in tk.rngs if r in left & right & output and r.axis_type is AxisType.WEAK]
+  ms,ns = ([r for r in tk.rngs if r in axes & output and r.axis_type is AxisType.WEAK] for axes in (left-right,right-left))
+  workers = cols*10-2
+  if len(batch)==len(ns)==1 and prod(int(r.vmax)+1 for r in ms)<=2:
+    # Flatten split and N blocks onto the dense worker IDs, including the eight workers of the last column.
+    # A partial final wave computes a valid block and suppresses its store.
+    b,nr = batch[0],ns[0]
+    width = int(nr.vmax)+1
+    group = 4 if width%4==0 else 1
+    blocks = width//group
+    jobs = blocks*(int(b.vmax)+1)
+    if jobs >= workers:
+      from tinygrad.codegen.simplify import pm_flatten_range
+      core = UOp.range(workers,next(tk.opt_range),AxisType.GLOBAL)
+      wave = UOp.range((jobs+workers-1)//workers,next(tk.opt_range),AxisType.WEAK)
+      job = wave*workers+core
+      column = (job%blocks)*group
+      if group>1: column = column+UOp.range(group,next(tk.opt_range),AxisType.WEAK)
+      stores = {u:u.replace(src=(u.src[0].replace(src=(u.src[0].src[0],u.src[0].src[1].valid(job<jobs))),*u.src[1:]))
+                for u in tk.ast.toposort() if u.op is Ops.STORE}
+      tk.ast = tk.ast.substitute(stores).substitute({b:(job%jobs)//blocks,nr:column},extra_pm=pm_flatten_range)
+      return tk
+  for operand,limit in ((0,8),(1,cols)):
+    axes = w.src[operand].ranges.keys() - w.src[1-operand].ranges.keys()
+    if operand == 0:
+      # Partial GEMMs also have a batch/split axis. Use it for rows when M supplies too few independent faces.
+      axes |= (w.src[0].ranges.keys() & w.src[1].ranges.keys()) - tk.reduce_ranges
+    candidates = [r for r in tk.rngs if r in axes and r.axis_type is AxisType.WEAK and r not in tk.reduce_ranges]
+    if candidates:
+      g,r = max(((next((g for g in range(min(limit,int(r.vmax)+1),1,-1) if (int(r.vmax)+1)%g == 0),1),r)
+                 for r in candidates),key=lambda p:p[0])
+      if g > 1: tk.apply_opt(Opt(OptOps.SPLIT,tk.rngs.index(r),(g,AxisType.GLOBAL,True)))
+  return tk
+
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # first try the tensor cores
   """ Attempts to apply a tensor core optimization to the kernel. If one exists and applies properly, return true, otherwise return false.
@@ -32,6 +73,7 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
       try: rngs = tk.apply_opt(Opt(OptOps.TC, axis, (TC_SELECT.value, TC_OPT.value, USE_TC.value)))
       except KernelOptError: continue
       def split(idx, size, atype): rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
+      if tk.ren.target.device == "TT" and not tk.ren.devectorize: return tt_matmul_optimizations(tk)
       if TC_MIN_GLOBALS: # attempt to upcast M, local N, upcast N, skipping upcast N if we'd end up with too few globals
         if (size:=next(filter(lambda sz: rngs[1].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None: split(1, size, AxisType.UPCAST)
         if tk.ren.has_local and (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None:

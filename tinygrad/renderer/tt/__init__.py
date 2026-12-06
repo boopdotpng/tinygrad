@@ -2,7 +2,7 @@ import struct
 from dataclasses import dataclass
 from tinygrad.dtype import DType, dtypes
 from tinygrad.helpers import DEBUG
-from tinygrad.renderer import Compiler
+from tinygrad.renderer import Compiler, tc
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
 from tinygrad.renderer.x86 import ISARenderer
 
@@ -42,6 +42,7 @@ class TTCompiler(Compiler): # TT programs are assembled by the renderer; this on
 
 class TTRenderer(ISARenderer):
   device = "TT"
+  tensor_cores = tc.tt_bh
   devectorize = False
   has_local = False
   global_max = (138, 10, 1)

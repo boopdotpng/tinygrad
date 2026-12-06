@@ -291,6 +291,32 @@ class TestTTProgram(unittest.TestCase):
     self.assertEqual([u.body.arg.code.name for u in stream if isinstance(u.body.arg.code, Role)], list(ROLES))
     self.assertTrue(all(u.op is Ops.CALL and u.body.op is Ops.NATIVE for u in stream))
 
+  def test_async_dma_ids(self):
+    from tinygrad.dtype import dtypes
+    from tinygrad.renderer.tt.lower import stage_kernel
+    from tinygrad.renderer.tt.rv32 import RVOps, _imm_val
+    from tinygrad.runtime.autogen.tt import hw
+    from tinygrad.uop.ops import AxisType
+    x,y = (UOp.special(n,f"gidx{i}").cast(dtypes.int32) for i,n in enumerate((8,4)))
+    outer = UOp.range(11,2,AxisType.LOOP,dtype=dtypes.int32)
+    lane = UOp.range(256,3,AxisType.UPCAST,dtype=dtypes.int32)
+    idx = outer*256+lane
+    out,a,b,c = (UOp.param(i,dtypes.float32,32*11*256) for i in range(4))
+    dst = (x*4+y)*(11*256)+idx
+    st = out.index(dst).store(a.index(x*(11*256)+idx).load()+b.index(y*(11*256)+idx).load()+c.index(dst).load())
+    roles,_ = stage_kernel(st.end(lane).end(outer).sink())
+    def args(role,entry):
+      return [u.src_without_body[1:] for u in roles[role].toposort() if u.op is Ops.CALL and u.body.arg.code is RVOps.CALL_KAPI
+              and _imm_val(u.src_without_body[0]) == entry]
+    for role in ("brisc","ncrisc"):
+      tids = {dma[4] for dma in args(role,hw.KAPI_DMA)}
+      tid, = tids
+      r, = tid.ranges
+      self.assertEqual([_imm_val(tid.substitute({r:r.const_like(i)}).simplify()) for i in range(9)], [4,5,6,7,4,5,6,7,4])
+      waits = [arg[0].simplify() for arg in args(role,hw.KAPI_DMA_WAIT)]
+      self.assertTrue(all(w.vmin >= 4 and w.vmax <= 7 for w in waits))
+      if role == "ncrisc": self.assertEqual({_imm_val(w) for w in waits if not w.ranges},{4,5,6,7})
+
   def test_contiguous_dma_batch(self):
     import itertools
     from tinygrad.dtype import dtypes

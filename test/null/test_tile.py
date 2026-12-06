@@ -138,11 +138,47 @@ class TestTiledStorage(unittest.TestCase):
       np.testing.assert_allclose(_read_tiled(p_x.softmax(-1).realize()), ref_xsm, atol=1e-4)
       np.testing.assert_allclose(_read_tiled((p_x @ p_w).realize()), x @ w, atol=1e-4, rtol=1e-4)
 
+  def test_native_tt_wmma(self):
+    from tinygrad.codegen import full_rewrite_to_sink
+    from tinygrad.renderer.tt.lower import stage_kernel
+    from tinygrad.renderer.tt.rv32 import RVOps, _imm_val
+    from tinygrad.runtime.autogen.tt import hw, tensix
+    from tinygrad.renderer.tt.isa import TensixInsn
+    with patch.object(Device.get_class("NULL"), "tile_shape", (16,16)), Context(DEV="NULL"):
+      for dt in (dtypes.bfloat16,dtypes.float16,dtypes.float32):
+        with self.subTest(dtype=dt):
+          a,b = [Tensor.empty(512,512,dtype=dt).realize() for _ in range(2)]
+          result = a@b
+          if dt is dtypes.bfloat16: result = (result+Tensor.empty(512,dtype=dt).realize()).silu()
+          sink, = [c.body for c in result.schedule_linear().src if c.body.op is Ops.SINK]
+          sink = full_rewrite_to_sink(sink,TTRenderer(Target("TT")))
+          self.assertEqual({u.arg for u in sink.toposort() if u.op is Ops.SPECIAL},{"gidx0","gidx1"})
+          roles,_ = stage_kernel(sink)
+          def words(role):
+            return [u.body.arg.code for u in roles[role].toposort() if u.op is Ops.CALL and isinstance(u.body.arg.code,TensixInsn)]
+          ops = tensix.TensixOp
+          reads = [w for w in words("trisc0") if w.op is ops.UNPACR and w.field("set_dvalid")]
+          self.assertEqual({w.field("unpacker") for w in reads},{0,1})
+          math = words("trisc1")
+          block = [w for w in math if w.op is ops.MVMUL]
+          self.assertGreaterEqual(len({w.field("dst") for w in block}),6)
+          self.assertEqual([w.field("addr_mod") for w in block].count(4),1)  # only the last face advances the phase
+          self.assertEqual(block[-1].field("addr_mod"),4)
+          self.assertLess(next(i for i,w in enumerate(math) if w.op is ops.ZEROACC),math.index(block[0]))
+          self.assertTrue(any(w.op is ops.REPLAY and w.field("length")==len(block) for w in math))
+          self.assertIn(ops.MOP,[w.op for w in math])
+          self.assertIn(ops.PACR,[w.op for w in words("trisc2")])
+          if dt is dtypes.bfloat16: self.assertTrue(any(w.op in (ops.SFPMAD,ops.SFPMUL) for w in math))
+          kapi = [u.src_without_body for u in roles["brisc"].toposort() if u.op is Ops.CALL and u.body.arg.code is RVOps.CALL_KAPI]
+          fills = [args for args in kapi if _imm_val(args[0])==hw.KAPI_STREAM_FILL]
+          self.assertEqual({_imm_val(args[4]) & 0xffffff for args in fills},{128*dt.itemsize,256*dt.itemsize})
+          if dt is not dtypes.bfloat16: self.assertFalse(any(_imm_val(args[0])==hw.KAPI_DMA for args in kapi))
+
   def test_tt_wmma(self):
     NullDev = Device.get_class("NULL")
     from tinygrad.renderer import tc
     ren = TTRenderer(Target("TT", arch="p150a"))
-    ren.tensor_cores = tc.tt_bh  # exercise candidate selection independently of native WMMA firmware support
+    self.assertEqual(ren.tensor_cores, tc.tt_bh)
     def opt_sink(fn, allow_tf32=0):
       with patch.object(NullDev, "tile_shape", (16, 16)), Context(ALLOW_TF32=allow_tf32):
         lin = fn().schedule_linear()
@@ -167,7 +203,7 @@ class TestTiledStorage(unittest.TestCase):
       (lambda: Tensor.empty(77, 300, dtype=dtypes.half, device="NULL").realize() @
                Tensor.empty(300, 200, dtype=dtypes.half, device="NULL").realize(), dtypes.half, 0, True),
       (lambda: Tensor.empty(77, 300, dtype=dtypes.float, device="NULL").realize() @
-               Tensor.empty(300, 200, dtype=dtypes.float, device="NULL").realize(), dtypes.float, 0, False),
+               Tensor.empty(300, 200, dtype=dtypes.float, device="NULL").realize(), dtypes.float, 0, True),
       (lambda: Tensor.empty(77, 300, dtype=dtypes.float, device="NULL").realize() @
                Tensor.empty(300, 200, dtype=dtypes.float, device="NULL").realize(), dtypes.float, 1, True),
     ]:

@@ -23,6 +23,8 @@ MOP_CFG_BASE = 0xFFB80000
 SEM_UNP_FREE, SEM_MATH_PACK, SEM_UNP_DONE = 0, 1, 2
 RING_DEPTH = 4  # 4-slot byte rings: keeps 3-4 async batched DMA transactions in flight
 
+def _async_tid(batch:UOp) -> UOp: return (batch & (RING_DEPTH-1)) + 4  # firmware reserves tids 0..3
+
 def _dep_tok(dep:UOp|None) -> tuple[UOp, ...]: return (UOp(Ops.NOOP, src=(dep,)),) if dep is not None else ()
 
 def _tt_word(w:UOp, dep:UOp|None=None) -> UOp:
@@ -354,6 +356,8 @@ class TileLayout:
   spill_base: int
   uid: itertools.count
 
+  store_gate: UOp|None = None
+
   @property
   def loads(self): return self.in_accs.keys()
   @property
@@ -444,12 +448,14 @@ class TileLayout:
 
 class TTOps(FastEnum):
   DMA_LOAD = auto(); DMA_BCAST = auto(); DMA_STAGE = auto(); UNPACK_DST = auto()
+  UNPACK_SRCA = auto(); UNPACK_SRCB = auto(); FPU_MVMUL = auto()
   SFPU_EXEC = auto(); PACK = auto(); DMA_STORE = auto()
   RING_WAIT = auto(); RING_SPACE = auto(); RING_PUBLISH = auto(); RING_RELEASE = auto()
   SEM_WAIT = auto(); SEM_POST = auto(); SEM_GET = auto()
   SETUP = auto(); TILE_DRAIN = auto(); BATCH_DRAIN = auto(); DMA_READ_WAIT = auto(); DMA_ACK_WAIT = auto(); FENCE = auto()
 
 _OWNER = {TTOps.DMA_LOAD:"brisc", TTOps.DMA_BCAST:"brisc", TTOps.DMA_STAGE:"brisc", TTOps.UNPACK_DST:"trisc0",
+          TTOps.UNPACK_SRCA:"trisc0",TTOps.UNPACK_SRCB:"trisc0",TTOps.FPU_MVMUL:"trisc1",
           TTOps.SFPU_EXEC:"trisc1", TTOps.PACK:"trisc2", TTOps.DMA_STORE:"ncrisc"}
 
 def tile_graph(layout:TileLayout, guards:tuple[UOp,...]=(), *, enclosed:bool=False) -> UOp:
@@ -506,6 +512,14 @@ class Selection:
   @property
   def half(self): return (self.flat*_cc(self.layout.batch)+self.tile) & _cc(1)
 
+def _stream_fill(ext:UOp, off:UOp, dst:UOp, size:int, rows:int, stride:int, along_x:bool, members:int, state:int, dep:UOp) -> UOp:
+  coord = _lw_abs(hw.CORE_NOC)
+  # Worker x coordinates skip columns 8 and 9. Firmware NoC rectangles forward across the gap.
+  leader = (coord & ~63) + 1 if along_x else (coord & 63) + 2*64
+  end = leader + (members-1 + (2 if members > 7 else 0) if along_x else (members-1)*64)
+  return _kapi(hw.KAPI_STREAM_FILL,(ext,off,dst,_cc(size | rows<<24),_cc(state),(leader<<12)|end,leader,
+                                    _cc(members<<24 | RING_DEPTH<<16 | stride)),dep)
+
 def _dma_load(ctx:Selection, x:UOp) -> UOp:
   l, br_dep, br_flat, br_smap = ctx.layout, ctx.dep, ctx.flat, ctx.smap
   ld = ctx.layout.ring_inputs[x.src_without_body[0]]
@@ -515,7 +529,7 @@ def _dma_load(ctx:Selection, x:UOp) -> UOp:
   l1_dst = rg.address + slot_idx * _cc(rg.slot_bytes)
   _,param,byte_off = x.src_without_body
   ext_ptr = S0 + _cc(8 * param.arg.slot) if ld.op is Ops.LOAD else S0
-  tid = (br_flat & _cc(RING_DEPTH - 1)) + _cc(1)  # async tid 1..4
+  tid = _async_tid(br_flat)
   # Issue async NoC0 DRAM read (contiguous or 2D strided row-gather into packed L1 tile)
   if acc.strided_rows == 0: br_dep = l.stage_lanes(ld, l1_dst, br_dep, br_smap)
   elif acc.strided_rows == 1:
@@ -525,6 +539,11 @@ def _dma_load(ctx:Selection, x:UOp) -> UOp:
     sr = UOp.range(_cc(acc.strided_rows).after(br_dep), next(l.uid), AxisType.LOOP)
     br_dep = _kapi(hw.KAPI_DMA, (byte_off + sr * _cc(rstr_b), ext_ptr, l1_dst + sr * _cc(chk_b), _cc(chk_b), tid, _cc(0), _cc(0)), sr).end(sr)
   return br_dep
+
+def _unpack_matrix(ctx:Selection,x:UOp) -> UOp:
+  from tinygrad.renderer.tt.wmma import unpack_src
+  addr,mem,count,transpose = x.src_without_body
+  return unpack_src(int(x.body.arg.code is TTOps.UNPACK_SRCB),addr,int(count.vmax),mem.dtype,bool(transpose.vmax),ctx.dep)
 
 def _unpack(ctx:Selection, x:UOp) -> UOp:
   l, t0_dep = ctx.layout, ctx.dep
@@ -644,7 +663,9 @@ def _dma_store(ctx:Selection,x:UOp) -> UOp:
   nc_l1 = layout.out_ring.address + nc_slot * _cc(layout.out_ring.slot_bytes)
   param,nc_off = x.src_without_body
   nc_ext = S0 + _cc(8 * param.arg.slot)
-  nc_tid = (flat & _cc(RING_DEPTH - 1)) + _cc(1)
+  nc_tid = _async_tid(flat)
+  gate = None
+  if layout.store_gate is not None: dep = gate = UOp(Ops.IF,src=(layout.store_gate.substitute(smap).after(dep),))
   # Async NoC1 write (contiguous or 2D strided row-scatter)! Wait only for writes to leave L1 (`writes=1`) before freeing ring slot
   if layout.out_acc.strided_rows == 0: dep = layout.stage_lanes(layout.st, nc_l1, dep, smap, write=True)
   elif layout.out_acc.strided_rows == 1:
@@ -654,6 +675,7 @@ def _dma_store(ctx:Selection,x:UOp) -> UOp:
     chk_b, rstr_b = layout.out_acc.chunk_elems * elem_bytes, layout.out_acc.row_stride_elems * elem_bytes
     sr = UOp.range(_cc(layout.out_acc.strided_rows).after(dep), next(layout.uid), AxisType.LOOP)
     dep = _kapi(hw.KAPI_DMA, (nc_off + sr * _cc(rstr_b), nc_ext, nc_l1 + sr * _cc(chk_b), _cc(chk_b), nc_tid, _cc(1), _cc(1)), sr).end(sr)
+  if gate is not None: dep = UOp(Ops.ENDIF,src=(gate,dep))
   dep = _kapi(hw.KAPI_DMA_WAIT, (nc_tid, _cc(1), _cc(1)), dep)
   return dep
 
@@ -688,11 +710,14 @@ _SYNC = PatternMatcher([(_pattern(op), _ring_sync) for op in (TTOps.RING_SPACE,T
 _ISEL = {
   "brisc":PatternMatcher([(_pattern(op),_dma_load) for op in (TTOps.DMA_LOAD,TTOps.DMA_BCAST,TTOps.DMA_STAGE)] + [
     (_pattern(TTOps.SETUP),lambda ctx,x: _kapi(hw.KAPI_NOC_INIT,(_cc(0),),ctx.dep)),
-    (_pattern(TTOps.DMA_READ_WAIT),lambda ctx,x: _kapi(hw.KAPI_DMA_WAIT,((ctx.flat & _cc(RING_DEPTH-1))+1,_cc(0),_cc(0)),ctx.dep))]),
-  "trisc0":PatternMatcher([(_pattern(TTOps.UNPACK_DST),_unpack),
+    (_pattern(TTOps.DMA_READ_WAIT),lambda ctx,x: _kapi(hw.KAPI_DMA_WAIT,(_async_tid(ctx.flat),_cc(0),_cc(0)),ctx.dep))]),
+  "trisc0":PatternMatcher([(_pattern(TTOps.UNPACK_SRCA),_unpack_matrix),(_pattern(TTOps.UNPACK_SRCB),_unpack_matrix),
+                           (_pattern(TTOps.UNPACK_DST),_unpack),
                            (_pattern(TTOps.SETUP),lambda ctx,x: _unpack_setup(ctx)),
                            (_pattern(TTOps.TILE_DRAIN),lambda ctx,x: _drain(ctx,tensix.Wait.UNPACK0))]),
-  "trisc1":PatternMatcher([(_pattern(TTOps.SFPU_EXEC),_math),
+  "trisc1":PatternMatcher([(_pattern(TTOps.FPU_MVMUL),lambda ctx,x: _tt_seq([ins(tensix.MOP,template=1),
+                                                                                 ins(tensix.CLEARDVALID,release=3)],ctx.dep)),
+                           (_pattern(TTOps.SFPU_EXEC),_math),
                            (_pattern(TTOps.SETUP),lambda ctx,x: _math_setup(ctx.layout,ctx.dep,x.src_without_body[0])),
                            (_pattern(TTOps.TILE_DRAIN),lambda ctx,x: _drain(ctx,tensix.Wait.MATH|tensix.Wait.SFPU))]),
   "trisc2":PatternMatcher([(_pattern(TTOps.PACK),_pack),
@@ -704,11 +729,18 @@ _ISEL = {
 
 def _sync(op:TTOps,*args:int): return UOp.ins(op,tuple(map(_cc,args)),dtypes.void)
 
-def project(graph:UOp, l:TileLayout, role:str, start:UOp|None, enclosing:dict[UOp,UOp]|None=None) -> UOp|None:
+def project(graph:UOp, l:TileLayout, role:str, start:UOp|None, enclosing:dict[UOp,UOp]|None=None, batch_index:UOp|None=None) -> UOp|None:
   """Project operations and crossing edges onto a role, coalescing Dst handoffs per tile and ring handoffs per batch."""
   ops = {x:_OWNER[x.body.arg.code] for x in graph.toposort() if x.op is Ops.CALL and x.body.arg.code in _OWNER}
   body = [x for x,owner in ops.items() if owner == role]
   if not body: return start
+  if any(x.body.arg.code is TTOps.FPU_MVMUL for x in ops):
+    # These crossing edges are the two hardware dvalid banks. UNPACR hands each bank to math and CLEARDVALID releases it.
+    assert start is not None
+    for x in body:
+      args = () if x.body.arg.code is TTOps.FPU_MVMUL else x.src_without_body
+      start = UOp.ins(x.body.arg.code,(UOp(Ops.NOOP,src=(start,_cc(0),_cc(0))),*args),dtypes.void)
+    return start
   before:list[UOp] = []
   after:list[UOp] = []
   tile_before:list[UOp] = []
@@ -763,6 +795,7 @@ def project(graph:UOp, l:TileLayout, role:str, start:UOp|None, enclosing:dict[UO
     indices.update(enclosing)
     ctx.smap.update(enclosing)
     for r,nr in enclosing.items(): ctx.flat = ctx.flat*(int(r.vmax)+1)+nr
+    if batch_index is not None: ctx.flat = batch_index
     if role == "trisc1": ctx.dep = _math_setup(l,ctx.dep,body[0].src_without_body[1],False)
     if role == "trisc0": ctx.dep = _unpack_setup(ctx,False)
     if role == "trisc2": ctx.dep = _pack_setup(l,ctx.dep)
@@ -806,7 +839,7 @@ def project(graph:UOp, l:TileLayout, role:str, start:UOp|None, enclosing:dict[UO
   if enclosing is not None:
     if role == "brisc": publish(ctx.flat)
     elif after: emit([*after,_sync(TTOps.FENCE)])
-    if role == "ncrisc": emit([UOp.ins(TTOps.DMA_ACK_WAIT,((ctx.flat & (RING_DEPTH-1))+1,),dtypes.void)])
+    if role == "ncrisc": emit([UOp.ins(TTOps.DMA_ACK_WAIT,(_async_tid(ctx.flat),),dtypes.void)])
     return ctx.dep
   lag = min(l.total_batches,RING_DEPTH)-1
   if role == "brisc":
@@ -822,7 +855,7 @@ def project(graph:UOp, l:TileLayout, role:str, start:UOp|None, enclosing:dict[UO
     count = lag if l.total_batches >= RING_DEPTH else l.total_batches
     for n in range(l.total_batches-count,l.total_batches): publish(_cc(n))
   if role == "ncrisc":
-    for tid in range(1,min(l.total_batches,RING_DEPTH)+1): emit([_sync(TTOps.DMA_ACK_WAIT,tid)])
+    for slot in range(min(l.total_batches,RING_DEPTH)): emit([UOp.ins(TTOps.DMA_ACK_WAIT,(_async_tid(_cc(slot)),),dtypes.void)])
   return ctx.dep
 
 def _select_tile_op(ctx, x:UOp):
@@ -837,6 +870,13 @@ def select_role(role:str, graph:UOp, layout:TileLayout) -> UOp:
   return graph_rewrite(graph,_SELECT,ctx=(layout,patterns),name=f"{role} tile isel",bottom_up=True)
 
 _SELECT = PatternMatcher([(_pattern(op),_select_tile_op) for op in TTOps])
+
+def start_enclosed_role(role:str) -> UOp:
+  dep = UOp(Ops.NOOP)
+  if role in ("brisc","ncrisc"): return _kapi(hw.KAPI_NOC_INIT,(_cc(int(role=="ncrisc")),))
+  if role == "trisc0": return _tt_word(ins(tensix.SEMINIT,max=1,sems=(1<<SEM_UNP_FREE)|(1<<SEM_UNP_DONE)),dep)
+  if role == "trisc1": return _tt_word(ins(tensix.SEMINIT,max=1,sems=1<<SEM_MATH_PACK),dep)
+  return dep
 
 def _accumulator_kernel(sink:UOp) -> tuple[dict[str,UOp],int]:
   from tinygrad.codegen.late.linearizer import linearize
@@ -893,10 +933,7 @@ def _accumulator_kernel(sink:UOp) -> tuple[dict[str,UOp],int]:
   if rings.data + 128 > hw.L1_SIZE: raise MemoryError("TT rings and DMA scratch exceed worker L1")
   streams = {}
   for role in ROLES:
-    dep = UOp(Ops.NOOP)
-    if role in ("brisc","ncrisc"): dep = _kapi(hw.KAPI_NOC_INIT,(_cc(int(role=="ncrisc")),))
-    if role == "trisc0": dep = _tt_word(ins(tensix.SEMINIT,max=1,sems=(1<<SEM_UNP_FREE)|(1<<SEM_UNP_DONE)),dep)
-    if role == "trisc1": dep = _tt_word(ins(tensix.SEMINIT,max=1,sems=1<<SEM_MATH_PACK),dep)
+    dep = start_enclosed_role(role)
     stack:dict[UOp,UOp] = {}
     active = False
     for l,graph in stages:
@@ -925,6 +962,10 @@ def stage_kernel(sink:UOp) -> tuple[dict[str, UOp], int]:
   """Project a tiled kernel into its active firmware roles."""
   sink = graph_rewrite(sink,_MASKED_LOAD,name="TT masked load operands")
   stores = [u for u in sink.toposort() if u.op is Ops.STORE]
+  from tinygrad.renderer.tt.wmma import MatrixProduct, matrix_kernel
+  if products:=[u for u in sink.toposort() if u.op is Ops.CALL and isinstance(u.body.arg.code,MatrixProduct)]:
+    assert len(stores) == len(products) == 1
+    return matrix_kernel(stores[0],products[0])
   if any(u.op in (Ops.WMMA, Ops.REDUCE) for u in sink.toposort()):
     raise NotImplementedError("expected scalarized reductions before TT tile selection")
   if stores and all(u.dtype not in dtypes.floats and u.op is not Ops.CALL for u in sink.toposort()):

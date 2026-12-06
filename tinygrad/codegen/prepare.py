@@ -101,7 +101,16 @@ pm_mops = PatternMatcher([
 
 def split_reduceop(reduce:UOp, x:UOp):
   if prod(reduce.shape) == 0: return None
-  if not SPLIT_REDUCEOP or not all_int(x.shape) or prod(x.shape[:reduce.arg[1]])<getenv("REDUCEOP_SPLIT_THRESHOLD", 32768): return None
+  if not SPLIT_REDUCEOP or not all_int(x.shape): return None
+  # Keep partial GEMMs in (split, M, N) order so each worker still sees complete tiled MVMUL fragments.
+  if isinstance(x.device,str) and x.device.split(":")[0] == "TT" and reduce.arg == (Ops.ADD,1) and x.ndim == 3:
+    k,m,n = x.shape
+    value = x
+    while value.op in GroupOp.Movement|{Ops.CAST}: value = value.src[0]
+    if m <= 16 and n >= 16 and k >= 1024 and value.op is Ops.MUL:
+      if parts:=next((p for p in (16,8,4,2) if k%(16*p)==0 and k//p>=128),None):
+        return x.unflatten(0,(parts,-1))._rop(Ops.ADD,(1,)).contiguous()._rop(Ops.ADD,(0,))
+  if prod(x.shape[:reduce.arg[1]])<getenv("REDUCEOP_SPLIT_THRESHOLD", 32768): return None
   # if there are few globals, make some reduces into globals by splitting into two kernels
   # cap output buffer to 2**22: heuristic number of global outputs to achieve max occupancy with enough locals+upcasts for gemm
   #   ~2**10 should be enough if GROUP is used

@@ -332,6 +332,13 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
     loaded, stored = [{u.src[0].buf_uop for u in sink.backward_slice if u.op is op} for op in (Ops.LOAD, Ops.STORE)]
     sink = graph_rewrite(sink, pm_simplify_add_image, name="add images", ctx=({}, ren, loaded & stored), bottom_up=True)
   else:
+    if sink.op_in_backward_slice_with_self(Ops.WMMA):
+      from tinygrad.renderer.tt.wmma import lower_fragments
+      # An automatic TC candidate may have masked or strided operands after movement simplification.
+      # Reschedule those reductions with the normal TT tiler so their original index domains are preserved.
+      if (lowered:=lower_fragments(sink,automatic=bool(USE_TC) and optimize and not ast.arg.applied_opts and ast.arg.opts_to_apply is None)) is None:
+        with Context(TC=0): return full_rewrite_to_sink(ast,ren,optimize)
+      sink = lowered
     sink = graph_rewrite(sink, pm_reduce_simplify, name="collapse index reductions")
     slots = itertools.count(max([u.arg.slot+1 for u in sink.toposort() if u.op in {Ops.ALLOC, Ops.BUFFER}], default=0))
     sink = graph_rewrite(sink, mop_cleanup+pm_reduce_local, ctx=slots, name="remove reduces")

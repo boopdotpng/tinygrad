@@ -9,6 +9,7 @@ from tinygrad.helpers import prod, dedup, VIZ, MAX_KERNEL_BUFFERS, SPEC, get_sin
 from tinygrad.codegen.simplify import pm_flatten_range, pm_reduce_simplify
 from tinygrad.codegen.indexing import run_rangeify, apply_movement_op
 from tinygrad.codegen.prepare import pm_mops
+from tinygrad.codegen.tile import dev_tile_shape, tiled_dims, untile
 
 # creation can recurse a lot
 import sys
@@ -228,7 +229,24 @@ def remove_noop_afters(x:UOp) -> UOp|None:
   if len(src) != len(x.src): return src[0] if len(src) == 1 else x.replace(src=src)
   return None
 
-pm_add_buffers = pm_mops+pm_flatten_stage+PatternMatcher([
+def tile_stage_to_store(ctx:itertools.count, x:UOp):
+  if x.arg.addrspace != AddrSpace.GLOBAL or x.src[0].op is Ops.AFTER: return None
+  if (ts := dev_tile_shape(x.arg.device)) is None or (td := tiled_dims(x.shape, ts)) is None: return None
+  _, pshape = td
+  dtype = x.commit_dtype()
+  idxs = x.src[1:]
+  rngs = sorted([r for i in idxs for r in i.ranges if r.axis_type is not AxisType.DEVICE], key=lambda r: r.arg)
+  buf = UOp.alloc(pshape, dtype, slot=next(ctx), device=x.arg.device)
+  if len(x.shape) == 1:
+    tidxs = idxs if len(pshape) == 1 else (idxs[0] // (ts[0]*ts[1]), (idxs[0] % (ts[0]*ts[1])) // ts[1], idxs[0] % ts[1])
+  else:
+    *bs, h, w = idxs
+    r, tc = pshape[-2], pshape[-1]
+    tidxs = (*bs, h // r, w // tc, h % r, w % tc)
+  do_store = buf.index(*tidxs).store(x.src[0].cast(dtype)).end(*rngs)
+  return untile(buf.after(do_store), tuple(int(s) for s in x.shape), ts).cast(x.dtype)
+
+pm_add_buffers = pm_mops+PatternMatcher([(UPat(Ops.STAGE, name="x"), tile_stage_to_store)])+pm_flatten_stage+PatternMatcher([
   (UPat(Ops.STAGE, src=(UPat(), UPat(name="idx")), name="x"), stage_to_store),
 
   # INDEX of a buffer through the weak cast added above: index the buffer directly and cast the loaded value instead.

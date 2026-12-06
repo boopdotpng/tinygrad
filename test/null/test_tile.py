@@ -1,0 +1,207 @@
+import unittest
+from unittest.mock import patch
+import numpy as np
+from tinygrad import Device, Tensor, TinyJit, dtypes
+from tinygrad.codegen.opt.postrange import apply_opts
+from tinygrad.codegen.simplify import pm_flatten_range, pm_simplify_ranges, pm_split_ranges, pm_load_collapse
+from tinygrad.codegen.tile import tiled_dims
+from tinygrad.helpers import Context, Target
+from tinygrad.renderer.tt import TTRenderer
+from tinygrad.runtime import ops_python
+from tinygrad.uop.ops import Ops, graph_rewrite
+from tinygrad.uop.symbolic import sym
+
+def _read_tiled(t:Tensor, ts:tuple[int, int]=(8, 16)) -> np.ndarray:
+  shape = t.shape
+  td = tiled_dims(shape, ts)
+  raw = np.frombuffer(t.uop.storage_base.buffer.as_memoryview(), dtype=np.float32)
+  if td is None: return raw.reshape(shape).copy()
+  padded, pshape = td
+  arr = raw.reshape(pshape)
+  if len(shape) == 1: return arr.reshape(padded)[:shape[0]].copy()
+  nb = len(shape) - 2
+  perm = (*range(nb), nb, nb + 2, nb + 1, nb + 3)
+  return arr.transpose(perm).reshape(padded)[(..., slice(0, shape[-2]), slice(0, shape[-1]))].copy()
+
+class TestTiledStorage(unittest.TestCase):
+  def test_kernel_structure_null(self):
+    NullDev = Device.get_class("NULL")
+    with patch.object(NullDev, "tile_shape", (8, 16)):
+      a = Tensor.empty(77, 1000, device="NULL").realize()
+      b = Tensor.empty(77, 1000, device="NULL").realize()
+      self.assertEqual(a.uop.storage_base.max_numel(), 10 * 63 * 8 * 16)
+
+      # Elementwise add on odd shape [77, 1000]: zero masks, zero div/mod, identical to [80, 1008]
+      lin = (a + b).schedule_linear()
+      sinks = [c.src[0] for c in lin.src if c.src[0].op is Ops.SINK]
+      self.assertEqual(len(sinks), 1)
+      self.assertEqual(sum(1 for u in sinks[0].toposort() if u.op is Ops.WHERE), 0)
+      self.assertEqual(sum(1 for u in sinks[0].toposort() if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD)), 0)
+
+      # Matmul [77, 300] @ [300, 200]: zero M/N masks, only K-tail mask (300 < 304)
+      x = Tensor.empty(77, 300, device="NULL").realize()
+      w = Tensor.empty(300, 200, device="NULL").realize()
+      lin = (x @ w).schedule_linear()
+      sinks = [c.src[0] for c in lin.src if c.src[0].op is Ops.SINK]
+      self.assertEqual(len(sinks), 1)
+      cmps = [u for u in sinks[0].toposort() if u.op is Ops.CMPLT]
+      self.assertEqual(len(cmps), 1)
+      self.assertEqual(cmps[0].src[1].arg, 300)
+
+      # Softmax [77, 1000]: final normalize kernel has zero masks and zero div/mod
+      lin = a.softmax(-1).schedule_linear()
+      sinks = [c.src[0] for c in lin.src if c.src[0].op is Ops.SINK]
+      self.assertEqual(len(sinks), 3)
+      self.assertEqual(sum(1 for u in sinks[-1].toposort() if u.op is Ops.WHERE), 0)
+      self.assertEqual(sum(1 for u in sinks[-1].toposort() if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD)), 0)
+
+      # Decode [2, 4, 1, 77]: H=1 uses r=1 (zero 8x row bloat)
+      d = Tensor.empty(2, 4, 1, 77, device="NULL").realize()
+      self.assertEqual(d.uop.storage_base.max_numel(), 2 * 4 * 1 * 5 * 1 * 16)
+
+  def test_execution_and_nan_padding(self):
+    rng = np.random.default_rng(42)
+    CpuDev = Device.get_class("CPU")
+
+    def check(fn, *arrs, atol=1e-4, rtol=1e-4):
+      ref = fn(*[Tensor(a, device="CPU").realize() for a in arrs]).numpy()
+      with patch.object(CpuDev, "tile_shape", (8, 16)):
+        out = fn(*[Tensor(a, device="CPU").realize() for a in arrs]).realize()
+        got = _read_tiled(out)
+      np.testing.assert_allclose(got, ref, atol=atol, rtol=rtol)
+
+    a = rng.standard_normal((77, 1000)).astype(np.float32)
+    b = rng.standard_normal((77, 1000)).astype(np.float32)
+    bias = rng.standard_normal((1000,)).astype(np.float32)
+    x = rng.standard_normal((77, 300)).astype(np.float32)
+    w = rng.standard_normal((300, 200)).astype(np.float32)
+    wt = rng.standard_normal((200, 300)).astype(np.float32)
+    xt = rng.standard_normal((300, 77)).astype(np.float32)
+    b200 = rng.standard_normal((200,)).astype(np.float32)
+    q = rng.standard_normal((2, 4, 77, 64)).astype(np.float32)
+    k = rng.standard_normal((2, 4, 64, 77)).astype(np.float32)
+    q1 = rng.standard_normal((2, 4, 1, 64)).astype(np.float32)
+    img = rng.standard_normal((4, 3, 13, 15)).astype(np.float32)
+    kern = rng.standard_normal((8, 3, 5, 5)).astype(np.float32)
+
+    check(lambda a, b: a + b, a, b)
+    check(lambda a, bias: a + bias, a, bias)
+    check(lambda a: a.sum(-1), a)
+    check(lambda a: a.sum(0), a)
+    check(lambda a: a.max(-1), a)
+    check(lambda a: a.softmax(-1), a)
+    check(lambda x, w: x @ w, x, w)
+    check(lambda x, wt, b: (x @ wt.T + b).relu(), x, wt, b200)
+    check(lambda xt, w: xt.T @ w, xt, w)
+    check(lambda x, w, wt: (x @ w).relu() @ wt, x, w, wt)
+    check(lambda q, k: (q @ k).softmax(-1), q, k)
+    check(lambda q1, k: (q1 @ k).softmax(-1), q1, k)
+    check(lambda a: a[3:50, 5:700].T.contiguous() + 1.0, a)
+    check(lambda img, kern: img.conv2d(kern), img, kern)
+
+    with patch.object(CpuDev, "tile_shape", (8, 16)):
+      # Cross-device .numpy() untile copy on 1D & 2D
+      v1 = rng.standard_normal((77,)).astype(np.float32)
+      np.testing.assert_allclose((Tensor(v1, device="CPU").realize() + 1.0).numpy(), v1 + 1.0, atol=1e-5)
+      np.testing.assert_allclose((Tensor(x[:13, :25], device="CPU").realize() * 2.0).numpy(), x[:13, :25] * 2.0, atol=1e-5)
+
+      # Full assign + partial slice assign
+      buf = Tensor(a.copy(), device="CPU").realize()
+      buf.assign(buf + 1.0).realize()
+      np.testing.assert_allclose(_read_tiled(buf), a + 1.0, atol=1e-5)
+      buf[:10, :20].assign(Tensor(np.zeros((10, 20), np.float32), device="CPU")).realize()
+      ref_a = a + 1.0; ref_a[:10, :20] = 0.0
+      np.testing.assert_allclose(_read_tiled(buf), ref_a, atol=1e-5)
+
+      # TinyJit works unmodified on tiled buffers
+      @TinyJit
+      def step(p, q): return (p @ q).softmax(-1).realize()
+      for _ in range(4):
+        pi = rng.standard_normal((77, 300)).astype(np.float32)
+        qi = rng.standard_normal((300, 200)).astype(np.float32)
+        got = _read_tiled(step(Tensor(pi, device="CPU").realize(), Tensor(qi, device="CPU").realize()))
+        ref_mm = pi @ qi
+        ref_sm = np.exp(ref_mm - ref_mm.max(-1, keepdims=True)); ref_sm /= ref_sm.sum(-1, keepdims=True)
+        np.testing.assert_allclose(got, ref_sm, atol=1e-4, rtol=1e-4)
+
+      # Poison physical tile padding with NaN: add/sum/max/softmax/matmul must never leak NaN
+      p_x = Tensor(x, device="CPU").realize()
+      raw = np.frombuffer(p_x.uop.storage_base.buffer.as_memoryview(), dtype=np.float32).reshape(10, 19, 8, 16)
+      raw[9, :, 5:, :] = np.nan; raw[:, 18, :, 12:] = np.nan
+      p_w = Tensor(w, device="CPU").realize()
+      raw_w = np.frombuffer(p_w.uop.storage_base.buffer.as_memoryview(), dtype=np.float32).reshape(38, 13, 8, 16)
+      raw_w[37, :, 4:, :] = np.nan; raw_w[:, 12, :, 8:] = np.nan
+      np.testing.assert_allclose(_read_tiled((p_x + p_x).realize()), x + x, atol=1e-5)
+      np.testing.assert_allclose(_read_tiled(p_x.sum(-1).realize()), x.sum(-1), atol=1e-4)
+      np.testing.assert_allclose(_read_tiled(p_x.max(-1).realize()), x.max(-1), atol=1e-5)
+      ref_xsm = np.exp(x - x.max(-1, keepdims=True)); ref_xsm /= ref_xsm.sum(-1, keepdims=True)
+      np.testing.assert_allclose(_read_tiled(p_x.softmax(-1).realize()), ref_xsm, atol=1e-4)
+      np.testing.assert_allclose(_read_tiled((p_x @ p_w).realize()), x @ w, atol=1e-4, rtol=1e-4)
+
+  def test_tt_wmma(self):
+    NullDev = Device.get_class("NULL")
+    ren = TTRenderer(Target("TT", arch="p150a"))
+    def opt_sink(fn, allow_tf32=0):
+      with patch.object(NullDev, "tile_shape", (16, 16)), Context(ALLOW_TF32=allow_tf32):
+        lin = fn().schedule_linear()
+        sinks = [c.src[0] for c in lin.src if c.src[0].op is Ops.SINK]
+        self.assertEqual(len(sinks), 1)
+        ast = graph_rewrite(sinks[0], pm_load_collapse)
+        ast = graph_rewrite(ast, pm_split_ranges+pm_flatten_range, init_ctx=dict)
+        ast = graph_rewrite(ast, sym+pm_flatten_range)
+        ast = graph_rewrite(ast, pm_flatten_range+pm_simplify_ranges, init_ctx=dict)
+        return apply_opts(ast, ren)
+
+    for fn, dt, tf32, expect in [
+      (lambda: Tensor.empty(77, 300, dtype=dtypes.bfloat16, device="NULL").realize() @
+               Tensor.empty(300, 200, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
+      (lambda: Tensor.empty(77, 300, dtype=dtypes.bfloat16, device="NULL").realize() @
+               Tensor.empty(200, 300, dtype=dtypes.bfloat16, device="NULL").realize().T +
+               Tensor.empty(200, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
+      (lambda: Tensor.empty(300, 77, dtype=dtypes.bfloat16, device="NULL").realize().T @
+               Tensor.empty(300, 200, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
+      (lambda: Tensor.empty(4, 77, 300, dtype=dtypes.bfloat16, device="NULL").realize() @
+               Tensor.empty(4, 300, 200, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
+      (lambda: Tensor.empty(77, 300, dtype=dtypes.half, device="NULL").realize() @
+               Tensor.empty(300, 200, dtype=dtypes.half, device="NULL").realize(), dtypes.half, 0, True),
+      (lambda: Tensor.empty(77, 300, dtype=dtypes.float, device="NULL").realize() @
+               Tensor.empty(300, 200, dtype=dtypes.float, device="NULL").realize(), dtypes.float, 0, False),
+      (lambda: Tensor.empty(77, 300, dtype=dtypes.float, device="NULL").realize() @
+               Tensor.empty(300, 200, dtype=dtypes.float, device="NULL").realize(), dtypes.float, 1, True),
+    ]:
+      opt = opt_sink(fn, allow_tf32=tf32)
+      wmmas = [u for u in opt.toposort() if u.op is Ops.WMMA]
+      self.assertEqual(len(wmmas), 1 if expect else 0)
+      if expect:
+        self.assertEqual(wmmas[0].arg[:3], ((16, 8, 16), dt, 1))
+        self.assertEqual(sum(1 for u in opt.toposort() if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD)), 0)
+
+    # End-to-end execution of tiled WMMA on PYTHON::TT including NaN-poisoned K-tail padding
+    PyDev = Device.get_class("PYTHON")
+    rng = np.random.default_rng(7)
+    a_np = rng.standard_normal((23, 35)).astype(np.float16)
+    b_np = rng.standard_normal((35, 29)).astype(np.float16)
+    w_np = rng.standard_normal((29, 35)).astype(np.float16)
+    bias_np = rng.standard_normal((29,)).astype(np.float16)
+    orig_wmma, calls = ops_python.wmma, [0]
+    def counted(*a, **kw):
+      calls[0] += 1
+      return orig_wmma(*a, **kw)
+    with patch.object(PyDev, "tile_shape", (16, 16)), patch.object(ops_python, "wmma", counted), Context(DEV="PYTHON::TT"):
+      a_t = Tensor(a_np, device="PYTHON").realize()
+      b_t = Tensor(b_np, device="PYTHON").realize()
+      raw_a = np.frombuffer(a_t.uop.storage_base.buffer.as_memoryview(), dtype=np.float16).reshape(2, 3, 16, 16)
+      raw_a[1, :, 7:, :] = np.nan; raw_a[:, 2, :, 3:] = np.nan
+      raw_b = np.frombuffer(b_t.uop.storage_base.buffer.as_memoryview(), dtype=np.float16).reshape(3, 2, 16, 16)
+      raw_b[2, :, 3:, :] = np.nan; raw_b[:, 1, :, 13:] = np.nan
+      got = (a_t @ b_t).numpy()
+      self.assertEqual(calls[0], 24)
+      np.testing.assert_allclose(got.astype(np.float32), a_np.astype(np.float32) @ b_np.astype(np.float32), atol=2e-2)
+      calls[0] = 0
+      got_wt = (a_t @ Tensor(w_np, device="PYTHON").realize().T + Tensor(bias_np, device="PYTHON").realize()).numpy()
+      self.assertEqual(calls[0], 24)
+      np.testing.assert_allclose(got_wt.astype(np.float32),
+        a_np.astype(np.float32) @ w_np.astype(np.float32).T + bias_np.astype(np.float32), atol=2e-2)
+
+if __name__ == "__main__":
+  unittest.main()

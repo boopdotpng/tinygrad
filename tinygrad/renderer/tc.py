@@ -140,6 +140,16 @@ pm_validate_wmma_cdna = PatternMatcher([
     if x.max_numel() == 4 and x.src[0].dtype == dtypes.bfloat16 and x.src[0].max_numel() == 4 else None),
 ]) + pm_wmma_fp8(dtypes.uint64)
 
+# ***** Tenstorrent Blackhole *****
+
+# Tensix MVMUL: D[8, 16] += A[8, 16] @ B[16, 16] on one core (threads=1), row-major fragments
+tt_bh = [TensorCore(dtype_in=di, dtype_out=do,
+  frag_a=((), ("k0", "k1", "k2", "k3", "m0", "m1", "m2")),
+  frag_b=((), ("n0", "n1", "n2", "n3", "k0", "k1", "k2", "k3")),
+  frag_c=((), ("n0", "n1", "n2", "n3", "m0", "m1", "m2")))
+  for di,do in [(dtypes.half, dtypes.float), (dtypes.bfloat16, dtypes.float),
+                (dtypes.half, dtypes.half), (dtypes.bfloat16, dtypes.bfloat16), (dtypes.float, dtypes.float)]]
+
 # ***** Apple Metal *****
 
 # (8,8,8)

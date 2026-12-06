@@ -36,6 +36,9 @@ class CreationMixin(MovementMixin):
         if new_shape[axis] % len(dev) != 0: raise RuntimeError(f"can't split {new_shape} on axis {axis} over {dev}")
         local = tuple(s//len(dev) if i == axis else s for i,s in enumerate(new_shape))
         return cls._wrap_uop(cls.empty(*local, device=dev, dtype=dt)._uop.unshard(axis))
+    from tinygrad.codegen.tile import dev_tile_shape, tiled_dims, untile
+    if (ts := dev_tile_shape(dev)) is not None and (td := tiled_dims(new_shape, ts)) is not None:
+      return cls._wrap_uop(untile(UOp.alloc(td[1], dt, device=dev, bind_on_realize=True), new_shape, ts))
     return cls._wrap_uop(UOp.alloc(new_shape, dt, device=dev, bind_on_realize=True))
 
   def empty_like(self, dtype: DTypeLike|None=None, device: str|tuple[str, ...]|None=None) -> Self:

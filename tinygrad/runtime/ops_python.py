@@ -171,6 +171,7 @@ class PythonRenderer(Renderer):
       {"AMD":"gfx1100", "AMD_RDNA4":"gfx1201", "AMD_MFMA":"gfx950", "CUDA":"sm_80", "CUDA_SM75":"sm_75", "CUDA_SM89":"sm_89"}.get(emu, emu))
     target = replace(target, renderer="PYTHON")
     if target.arch == "METAL": self.target, self.tensor_cores = replace(target, device="METAL"), tc.metal
+    elif target.arch == "TT": self.target, self.tensor_cores, self.has_local = replace(target, device="TT"), tc.tt_bh, False
     elif target.arch.startswith("gfx"):
       self.target = replace(target, device="AMD")
       self.tensor_cores = tc.get_amd(target.arch)

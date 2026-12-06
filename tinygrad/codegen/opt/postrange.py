@@ -164,11 +164,16 @@ class Scheduler:
     if not (reduceops := self.reduceops): raise KernelOptError("no reduce ops for TensorCore")
     reduceop = reduceops[0]
     if reduceop.arg[0] is Ops.ADD:
-      mul = reduceop.src[0] if reduceop.src[0].op is not Ops.CAST else reduceop.src[0].src[0]
+      def peel_where(u:UOp):
+        gate = None
+        while u.op is Ops.WHERE and (u.src[2].op is Ops.CONST or (u.src[2].op is Ops.CAST and u.src[2].src[0].op is Ops.CONST)) and u.src[2].val == 0:
+          gate, u = (u.src[0] if gate is None else gate & u.src[0]), u.src[1]
+        return gate, u if u.op is not Ops.CAST else u.src[0]
+      _, mul = peel_where(reduceop.src[0])
       if mul.op is not Ops.MUL: return None
       in0, in1 = mul.src
       for tc in self.ren.tensor_cores if tc_select == -1 else [self.ren.tensor_cores[tc_select]]:
-        if self.ren.target.device in ("CUDA", "NV") and tc.dtype_in == dtypes.float and not ALLOW_TF32: continue
+        if self.ren.target.device in ("CUDA", "NV", "TT") and tc.dtype_in == dtypes.float and not ALLOW_TF32: continue
         if tc.dtype_in == in0.dtype and tc.dtype_in == in1.dtype and tc.dtype_out == reduceop.dtype:
           # tensor cores have three ranges. X, Y, and REDUCE
           in0_ranges = sorted([u for u in in0.ranges if u not in in1.ranges], key=lambda x: x.arg, reverse=True)
@@ -204,8 +209,7 @@ class Scheduler:
 
           if use_tensor_cores != 2:
             reduceop = get_single_element([x for x in self.reduceops if axes[2] in x.src[1:]])
-            gate, mul = (r0.src[0], r0.src[1]) if (r0:=reduceop.src[0]).op is Ops.WHERE else (None, r0)
-            if mul.op is Ops.CAST: mul = mul.src[0]
+            gate, mul = peel_where(reduceop.src[0])
             ins = mul.src if gate is None else tuple(gate.where(x, UOp.const(0, x.dtype)) for x in mul.src)
             srcs = [x.substitute({ne[a]: ne[b] for a,b in rl.items()}, walk=True) for x,rl in zip(ins, tc.relabel())]
 

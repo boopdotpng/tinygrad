@@ -7,6 +7,7 @@ from tinygrad.helpers import prod, getenv, all_int, DEBUG, SPLIT_REDUCEOP, OPENP
 from tinygrad.codegen.indexing import apply_movement_op
 from tinygrad.codegen.allreduce import create_allreduce_function
 from tinygrad.codegen.multi import multi_pm
+from tinygrad.codegen.tile import dev_tile_shape, tiled_dims, untile, tile_val, is_tiled_buf, unwrap_tiled_view, tile_pass_pre, tile_pass_post, _can_compute
 
 def forward_call_outputs(sink:UOp) -> UOp:
   placed:dict[UOp, UOp] = {}
@@ -162,6 +163,10 @@ def expand_bitcast(bc:UOp) -> UOp|None:
 def copy_to_anon_store(x:UOp, copy:UOp):
   # copies are always cross device: pad to the max shape so the copy reads a whole buffer (SDMA can't do offset copies)
   x = x.pad_to(x.max_shape)
+  if _can_compute(x.device) and (ts := dev_tile_shape(copy.device)) is not None and (td := tiled_dims(x.max_shape, ts)) is not None:
+    buf = UOp.alloc((prod(td[1]),), copy.dtype, device=copy.device)
+    buf = buf.replace(src=buf.src[:1]+copy.src[1:]).reshape(td[1])
+    return untile(buf.after(buf.store(tile_val(x, ts))), x.max_shape, ts).shrink_to(copy.shape)
   # the buffer takes the DEVICE range from the copy (no-op for single device copies)
   buf = UOp.alloc((x.max_numel(),), copy.dtype, device=copy.device)
   buf = buf.replace(src=buf.src[:1]+copy.src[1:]).reshape(x.max_shape)
@@ -171,6 +176,9 @@ def stage_to_anon_store(x:UOp, stg:UOp):
   if stg.arg is not None and stg.arg.addrspace is not AddrSpace.GLOBAL: return None
   if (device:=stg.arg.device if stg.arg is not None and stg.arg.device is not None else x.device) is None:
     raise RuntimeError("global storage needs a device, stage a value with a device or give the STAGE one")
+  if len(stg.src) == 1 and (ts := dev_tile_shape(device)) is not None and (td := tiled_dims(stg.max_shape, ts)) is not None:
+    buf = UOp.alloc(td[1], stg.dtype, device=device)
+    return untile(buf.after(buf.store(tile_val(x.pad_to(stg.max_shape), ts))), stg.max_shape, ts).shrink_to(stg.shape)
   # the buffer created here is inside the call and is not persisted, like the buffers created for copies
   buf = UOp.alloc(stg.max_shape, stg.dtype, device=device)
   view = buf.shrink_to(stg.shape)
@@ -180,6 +188,9 @@ def stage_to_anon_store(x:UOp, stg:UOp):
 def materialize_cross_device_src(dest:UOp, src:UOp):
   # cross-device copies must read a whole buffer (SDMA can't do offset copies)
   if src.device is None or dest.device == src.device or src.has_buffer_identity(after_ok=True): return None
+  if (info := unwrap_tiled_view(src, after_ok=True)) is not None:
+    buf, shape, ts = info
+    return dest.store(untile(buf.copy_to_device(dest.device), shape, ts))
   return dest.store(src.contiguous())
 
 pm_inline_calls = PatternMatcher([
@@ -223,7 +234,7 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
 
   # a STAGE of an already materialized value (or of a COPY, which materializes itself) is a no-op
   (UPat(Ops.STAGE, src=(UPat.var("x"),)),
-   lambda x: x if x.has_buffer_identity(after_ok=True) or x.op is Ops.COPY else None),
+   lambda x: x if x.has_buffer_identity(after_ok=True) or is_tiled_buf(x, after_ok=True) or x.op is Ops.COPY else None),
 
   # a GLOBAL STAGE stores each value slice at its leading range coordinates in a fresh call-local buffer
   (UPat(Ops.STAGE, src=(UPat.var("x"),), allow_any_len=True, name="stg"), stage_to_anon_store),
@@ -269,5 +280,7 @@ def prepare_rangeify(sink:UOp) -> UOp:
   tsink = graph_rewrite(forward_call_outputs(sink), multi_pm, name="multi_pm")
   tsink = graph_rewrite(tsink, pm_mops+pm_inline_calls+pm_disk_copy, name="inline calls")
   if OPENPILOT_HACKS: tsink = graph_rewrite(tsink, pm_fold_moved_after, init_ctx=dict, name="fold moved afters")
+  tsink = tile_pass_pre(tsink)
   tsink = graph_rewrite(tsink, pm_mops+earliest_rewrites, bottom_up=True, name="earliest rewrites")
+  tsink = tile_pass_post(tsink)
   return tsink

@@ -267,10 +267,7 @@ pm_implicit_barriers = PatternMatcher([
   (UPat((Ops.END, Ops.BACKEDGE), name="end"), add_war_barrier),
 ])
 
-def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
-  if DEBUG >= 5: print(render_uir(ast))
-  if SPEC: type_verify(ast, spec_tensor)
-
+def prepare_kernel_ast(ast:UOp, optimize:bool=True, *, collapse_loads:bool=True) -> UOp:
   # resolve UNSHARDs (multi-device UNSHARDs are already resolved by the scheduler; this handles in-kernel shards, e.g. fragments)
   sink = graph_rewrite(ast, multi_pm, name="multi_pm")
 
@@ -280,7 +277,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   # first we optimize
   if optimize:
     # collapse loads reduce (indexing by a tensor)
-    sink = graph_rewrite(sink, pm_load_collapse, name="load collapse")
+    if collapse_loads: sink = graph_rewrite(sink, pm_load_collapse, name="load collapse")
 
     # split ranges
     sink = graph_rewrite(sink, pm_split_ranges+pm_flatten_range, init_ctx=dict, name="split ranges")
@@ -291,6 +288,14 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
     # optimize (schedule) the AST
     sink = graph_rewrite(sink, pm_flatten_range+pm_simplify_ranges, init_ctx=dict, name="simplify ranges")
 
+  return sink
+
+def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
+  if DEBUG >= 5: print(render_uir(ast))
+  if SPEC: type_verify(ast, spec_tensor)
+
+  sink = prepare_kernel_ast(ast, optimize)
+  if optimize:
     # do postrange optimization, BEAM or hand_coded_optimizations
     sink = apply_opts(sink, ren, beam=ast.arg.beam)
 

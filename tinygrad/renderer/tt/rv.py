@@ -156,8 +156,10 @@ class RvAsm:
   def tt(self, w: int): self.words.append(isa.inline(int(w)))
   def label(self, name: str): self.labels[name] = self._last_label = len(self.words)
   def j(self, target: str): self.fixups.append((len(self.words), target, lambda off: isa.jal(rd=0, imm=off))); self.words.append(0)
-  def call(self, target: str): self.fixups.append((len(self.words), target, lambda off: isa.jal(rd=RA, imm=off))); self.words.append(0)
-  def ret(self): self.emit(isa.jalr(rd=ZERO, rs1=RA, imm=0))
+  def call(self, target: str, link: int = RA):
+    self.fixups.append((len(self.words), target, lambda off: isa.jal(rd=link, imm=off)))
+    self.words.append(0)
+  def ret(self, link: int = RA): self.emit(isa.jalr(rd=ZERO, rs1=link, imm=0))
   def require_helper(self, name: str, emit_fn: Callable[[RvAsm], None]) -> str:
     if name not in self.helpers: self.helpers[name] = emit_fn
     return name
@@ -300,6 +302,7 @@ def l1_ptr(a: RvAsm, ring: Ring, off: Scalar, rd: int, consumer: bool = False) -
 
 def emit_role(ops: list[UOp], layout: Layout, lower_op: Callable[[RvAsm, UOp], None], *,
               prologue: Callable[[RvAsm], None] | None = None,
+              epilogue: Callable[[RvAsm], None] | None = None,
               clobbers: Callable[[UOp], tuple[int, ...]] | None = None,
               lower_seq: Callable[[RvAsm, list, int], int] | None = None,
               mmio_base: int | None = None,
@@ -393,6 +396,7 @@ def emit_role(ops: list[UOp], layout: Layout, lower_op: Callable[[RvAsm, UOp], N
     elif is_tt(u) and code(u) in _RING_KIND: _emit_ring(a, u)
     else: lower_op(a, u)
 
+  if epilogue is not None: epilogue(a)
   if frame: a.emit(isa.addi(rd=SP, rs1=SP, imm=frame))
   if a.helpers:
     l_ret = a.new_label("ret_stub")

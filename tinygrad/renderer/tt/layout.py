@@ -55,23 +55,37 @@ def storage_dtype(d):
   the form a compare makes in Dst (SFPU_LT) and a select tests (SFPU_WHERE: != 0)."""
   from tinygrad.dtype import dtypes as tdt
   if d == tdt.bool: return tdt.bfloat16
-  return d if d in (tdt.float32, tdt.bfloat16, tdt.half, tdt.int32, tdt.uint32) else None
+  if d in (tdt.int8, tdt.int16): return tdt.int32
+  if d in (tdt.uint8, tdt.uint16): return tdt.uint32
+  return d if d in (tdt.float32, tdt.bfloat16, tdt.half, tdt.int32, tdt.uint32, tdt.int64, tdt.uint64) else None
 
 def as_tuple(lay: Layout, pitch: int, d) -> tuple[int, int, int, int]:
   """The ParamArg.layout of a buffer of dtype d in T(r) tiles with row pitch P."""
   sd = storage_dtype(d)
   assert sd is not None, f"no TT storage for {d}"
-  return (lay.rows, lay.cols, pitch, sd.itemsize)
+  # A 16-word hardware row holds eight 64-bit logical elements. Each element occupies adjacent low and high words.
+  return (lay.rows, lay.cols // 2 if sd.itemsize == 8 else lay.cols, pitch, sd.itemsize)
 
 def default_layout(shape: tuple[int, ...], d) -> tuple[int, int, int, int] | None:
-  """A realized buffer's layout from its shape: [rows, last dim] in T(8) tiles. A single row (a vector, a decode
-  activation) is dense instead: rows of 16 values, so a T(8) tile is 128 consecutive elements, no 8-row padding."""
+  """A realized buffer's layout from its shape: [rows, pitch] in T(8) (or T(16) when rows is a multiple of 16 and pitch >= 16).
+  A single row (a vector, a decode activation) is dense instead: rows of 16 values, so a T(8) tile is 128 consecutive elements,
+  no 8-row padding. For 3D+ tensors with a tiny trailing dim (< 16, e.g. Conv2d weights [Cout, Cin, Kh, Kw]), coalesce trailing
+  dims (keeping dim 0 as rows) until pitch >= 16 so rows aren't mostly padding and contractions don't cross row padding."""
   if storage_dtype(d) is None: return None
-  rows = math.prod(shape[:-1]) if shape else 1
-  pitch = shape[-1] if shape and rows > 1 else 16
-  return as_tuple(DEFAULT, max(pitch, 1), d)
+  if not shape: return as_tuple(DEFAULT, 1, d)
+  rows = math.prod(shape[:-1])
+  if rows <= 1:
+    return as_tuple(DEFAULT, 16, d)
+  pitch = shape[-1]
+  if len(shape) > 2 and pitch < 16:
+    for dim in reversed(shape[1:-1]):
+      if pitch >= 16: break
+      pitch *= dim
+    rows = math.prod(shape) // max(pitch, 1)
+  lay = Layout(16) if rows >= 16 and rows % 16 == 0 and pitch >= 16 else DEFAULT
+  return as_tuple(lay, max(pitch, 1), d)
 
 def of_tuple(t: tuple[int, int, int, int]) -> tuple[Layout, int]:
   """(the tile layout, the row pitch) of a ParamArg.layout."""
-  return Layout(t[0], t[1]), t[2]
+  return Layout(t[0], t[1] * 2 if t[3] == 8 else t[1]), t[2]
 

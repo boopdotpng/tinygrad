@@ -10,7 +10,7 @@ from tinygrad.codegen import create_linear
 from tinygrad.codegen.memory import memory_plan_rewrite, _collect_bufs
 from tinygrad.nn.state import get_parameters
 from tinygrad.uop.movement import mop_cleanup
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 def prune_exports(exports:list[tuple[UOp, dict[UOp, UOp]]], needed:set[UOp], var_vals:dict[str, int]) -> list[tuple[UOp, dict[UOp, UOp]]]:
   linears = [l.substitute({e: x.unbound() if x.is_variable else x for e,x in externs.items()}, walk=True) for l,externs in exports]
@@ -62,7 +62,7 @@ class CapturedJit(Generic[ReturnType]):
     # aliased inputs
     if (aliased:=tuple(u for u in input_uops if u in self._jit_bufs)) not in self._copies:
       if any(u.on_disk() for u in aliased): raise JitError("cannot make an independent copy of a written DISK input")
-      staging = {u: UOp.new_buffer(u.device, u.max_numel(), u.dtype) for u in aliased}
+      staging = {u: UOp.new_buffer(u.device, u.max_numel(), u.dtype, layout=getattr(u.arg, "layout", None)) for u in aliased}
       self._copies[aliased] = (link_linear(compile_linear(UOp(Ops.LINEAR, src=tuple(s.store_call(u) for u,s in staging.items())))), staging)
 
     copies, staging = self._copies[aliased]
@@ -88,7 +88,8 @@ def _prepare_jit_inputs(args, kwargs):
   # collect buffer UOps (including MultiBuffer)
   input_buf_uops: list[UOp] = [b for u in input_uops if u.base.realized is not None for b in _collect_bufs(u.base)]
   if len(set(input_buf_uops)) != len(input_buf_uops): raise JitError("duplicate inputs to JIT")
-  inputs = [(*(u.substitute({u.base:UOp(Ops.NOOP)}, extra_pm=mop_cleanup).unbind_all()), u.dtype, u.device) for u in input_uops]
+  inputs = [(*(u.substitute({u.base:UOp(Ops.NOOP, arg=getattr(u.base.arg, "layout", None))}, extra_pm=mop_cleanup).unbind_all()), u.dtype, u.device)
+            for u in input_uops]
   _var_vals = merge_dicts([x[1] for x in inputs] + [dict(v.unbind() for v in (args + tuple(kwargs.values())) if isinstance(v, UOp))])
   var_vals = {k.expr:v for k,v in _var_vals.items()}
   expected_input_info = [(x[0], tuple(sorted(x[1].keys(), key=lambda v: v.expr)), x[2], x[3]) for x in inputs]
@@ -152,7 +153,8 @@ class _TinyJit(Generic[ReturnType]):
       live = {u for tref in list(all_tensors) if (t:=tref()) is not None for u in t.uop.toposort() if u.op is Ops.BUFFER}
       held = tuple(u for u in storage if u in live or u.buffer.is_allocated())
       table = {u: UOp.alloc((u.max_numel(),), u.dtype, device=u.device) for u in storage}
-      table |= {u: UOp.param(i, u.dtype, u.max_numel(), u.device) for i,u in enumerate(input_buf_uops)}
+      table = {u: a.replace(arg=replace(a.arg, layout=lay)) if (lay:=getattr(u.arg, "layout", None)) is not None else a for u,a in table.items()}
+      table |= {u: u.param_like(i) for i,u in enumerate(input_buf_uops)}
       table |= {u: u.as_extern(len(input_buf_uops)+i) for i,u in enumerate(held)}
       linears = [l.substitute({e: x.unbound() if x.is_variable else table[x] for e,x in externs.items()}, walk=True) for l,externs in exports]
       linear = UOp(Ops.LINEAR, src=tuple(flatten(l.src for l in linears)))

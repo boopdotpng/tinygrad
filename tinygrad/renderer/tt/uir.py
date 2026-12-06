@@ -17,7 +17,7 @@ from __future__ import annotations
 import itertools, math
 from dataclasses import dataclass
 from tinygrad.dtype import AddrSpace, DType as TDType, dtypes as tdt
-from tinygrad.uop.ops import AxisType, KernelInfo, Ops, UOp, graph_rewrite
+from tinygrad.uop.ops import AxisType, KernelInfo, Ops, UOp, UPat, PatternMatcher, graph_rewrite
 from tinygrad.uop.symbolic import symbolic
 from tinygrad.uop.uir import render_uir
 from .dtype import DType, dtypes
@@ -374,19 +374,59 @@ class Kernel:
 
 # ---- tinygrad's kernels ----
 
+# Embedding backward sums gradient rows whose token matches the destination row. The reader can test the
+# integer token once per block and supply zeros for a miss. Duplicate IDs remain separate reduction iterations.
+def gate_indexed_row(cond: UOp, buf: UOp, idx: UOp):
+  if not any(x.op is Ops.INDEX and x.dtype in (tdt.int32, tdt.uint32) for x in cond.src): return None
+  if not any((x.src[0] if x.op is Ops.CAST else x).op is Ops.RANGE for x in cond.src): return None
+  return buf.index(idx.get_idx().valid(idx.get_valid() & cond))
+
+pm_gate_indexed_row = PatternMatcher([
+  (UPat(Ops.CMPEQ, name="cond").where(UPat(Ops.PARAM, name="buf").index(UPat.var("idx")), 0), gate_indexed_row),
+])
+
 def from_tinygrad(ast: UOp) -> UOp:
   """A kernel tinygrad scheduled (a SINK from rangeify), cut where the TT backend takes it: tinygrad's passes up to its
   optimizations (movement ops gone, a one-hot gather collapsed into an indexed load, ranges split and simplified,
   symbolic), stopping where apply_opts would run, so TT's own optimizations go there, and before the expander (which
   would turn tile ranges into vectors and REDUCEs into accumulators). Ranges are still whole logical dims."""
   import tinygrad.codegen as cg
-  s = graph_rewrite(ast, cg.multi_pm, name="multi_pm")
-  s = graph_rewrite(s, cg.pm_mops + cg.pm_expand_value_bitcast, name="early movement ops", bottom_up=True)
-  s = graph_rewrite(s, cg.pm_load_collapse, name="load collapse")
-  s = graph_rewrite(s, cg.pm_split_ranges + cg.pm_flatten_range, init_ctx=dict, name="split ranges")
-  s = graph_rewrite(s, cg.sym + cg.pm_flatten_range, name="initial symbolic")
-  s = graph_rewrite(s, cg.pm_flatten_range + cg.pm_simplify_ranges, init_ctx=dict, name="simplify ranges")
-  return graph_rewrite(s, cg.sym + cg.pm_move_where_on_load + cg.pm_flatten_range + cg.pm_reduce_unparented, name="tt cut symbolic")
+  s = cg.prepare_kernel_ast(ast)
+  # Address generation runs on RV32IM. Keep the one-hot reduction when collapsing it moves FP arithmetic into an address.
+  if any(u.op is Ops.INDEX and any(tdt.is_float(v.dtype) and v.op not in (Ops.INDEX, Ops.CONST)
+                                   for v in u.src[1].toposort()) for u in s.toposort()):
+    s = cg.prepare_kernel_ast(ast, collapse_loads=False)
+  pm = cg.sym + cg.pm_move_where_on_load + cg.pm_flatten_range + cg.pm_reduce_unparented + pm_gate_indexed_row
+  return graph_rewrite(s, pm, name="tt cut symbolic")
+
+def split_long_words(k: UOp) -> UOp:
+  """Lower a logical 64-bit integer to adjacent words before tiling. Reuse the core's carry, comparison and shift rules."""
+  from functools import cache
+  from tinygrad.codegen.decomp.dtype import l2i, l2i_define, l2i_dt
+  from tinygrad.codegen.decomp.op import threefry2x32
+  from tinygrad.uop import GroupOp
+  from tinygrad.uop.weak import commit_weak_consts
+
+  @cache
+  def lower(u: UOp):
+    if u.op is Ops.PARAM and u.dtype in l2i_dt: return l2i_define(u)
+    if u.op is Ops.INDEX and u.dtype in l2i_dt:
+      buf, idx = (lower(v) for v in u.src)
+      return tuple(buf.index(idx * 2 + w) for w in (0, 1))
+    if u.op is Ops.STORE and u.src[0].dtype in l2i_dt:
+      return UOp.group(*(ix.store(v) for ix, v in zip(lower(u.src[0]), lower(u.src[1].cast(u.src[0].dtype)), strict=True)))
+    if u.op is Ops.THREEFRY: return lower(threefry2x32(*u.src))
+    if u.dtype in l2i_dt and u.op is Ops.CAST and u.src[0].op is Ops.CONST:
+      return tuple(UOp.const(int(u.src[0].arg) >> (w*32), l2i_dt[u.dtype]) for w in (0, 1))
+    if u.op in GroupOp.Elementwise and (u.dtype in l2i_dt or any(s.dtype in l2i_dt for s in u.src)):
+      dt = next((s.dtype for s in u.src if s.dtype in l2i_dt), u.dtype)
+      children = commit_weak_consts(u, dt).src if u.op is not Ops.CAST else u.src
+      words = [w for s in children for w in (lower(s) if s.dtype in l2i_dt else (lower(s),))]
+      if u.op in (Ops.CAST, Ops.BITCAST) and u.dtype in l2i_dt and u.src[0].dtype in l2i_dt:
+        return tuple(w.bitcast(l2i_dt[u.dtype]) for w in words)
+      return l2i(u.op, u.dtype if u.op is Ops.CAST else l2i_dt[dt], *words)
+    return u.replace(src=tuple(lower(s) for s in u.src))
+  return lower(k).simplify()
 
 def tinygrad_calls(*outs) -> list[tuple[UOp, tuple[UOp, ...]]]:
   """The kernels tinygrad schedules to compute these Tensors, each cut with from_tinygrad, with the buffers it's called

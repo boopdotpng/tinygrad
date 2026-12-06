@@ -101,6 +101,12 @@ pm_mops = PatternMatcher([
 def split_reduceop(reduce:UOp, x:UOp):
   if prod(reduce.shape) == 0: return None
   if not SPLIT_REDUCEOP or not all_int(x.shape) or prod(x.shape[:reduce.arg[1]])<getenv("REDUCEOP_SPLIT_THRESHOLD", 32768): return None
+  # Keep a one-hot lookup intact for pm_load_collapse. Splitting its vocabulary axis would materialize partial sums.
+  body = x.base
+  if reduce.arg == (Ops.ADD, 1) and body.op is Ops.WHERE and body.src[2].base.op is Ops.CONST and body.src[2].base.arg == 0:
+    cmp = body.src[0].base
+    if cmp.op is Ops.CMPEQ and any(s.device is None and dtypes.is_int(s.dtype) and s.base.shape == (x.shape[0],)
+                                   for s in cmp.src): return None
   # if there are few globals, make some reduces into globals by splitting into two kernels
   # cap output buffer to 2**22: heuristic number of global outputs to achieve max occupancy with enough locals+upcasts for gemm
   #   ~2**10 should be enough if GROUP is used

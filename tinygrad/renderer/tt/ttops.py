@@ -49,6 +49,11 @@ class TTOps(FastEnum):
   DRAM_TO_L1 = auto()     # (offset, nbytes, gate, misaligned, slot bytes[, slot]) -> the tile in an L1 ring slot. gate: a
                           # scalar, zeros instead where it's 0 (a gated load); misaligned: the offset may not be 64-byte
                           # aligned (read through the scratch area and copied into the slot)
+  GATHER_OPEN = auto()    # (slot bytes) -> reserve an L1 ring slot for per-element general gather on BRISC
+  GATHER_ELEM = auto()    # (open_slot, elem_idx, gate, i, j, P, r, esz) -> fetch/cache element into slot[i*16+j]
+  GATHER_CLOSE = auto()   # (open_slot) -> publish the gathered L1 ring slot to TRISC0
+  BRISC_DMA_WAIT = auto() # (tid, writes) -> wait for async BRISC DMA on tid
+  STREAM_FILL = auto()    # (off, size, rows, stride, mode, gate, slot_bytes[, slot, state_addr]) -> KAPI_STREAM_FILL strided/mcast read
   READ_SCALAR = auto()    # (offset) -> the 32-bit value at that byte offset of src0's argument, in a BRISC register
   L1_TO_DRAM = auto()     # (tile in L1, offset, nbytes); after the split the tile is the RING_WAIT slot
   # rings: L1 circular buffers between two cores, added by the split
@@ -58,24 +63,52 @@ class TTOps(FastEnum):
   RING_WAIT = auto()      # consumer: wait for a filled slot -> the slot
   RING_POP = auto()       # consumer: free the slot
   # TRISC0: unpack L1 -> Dst (32-bit formats) or SrcA (16-bit and block formats)
-  UNPACK = auto()         # (tile in L1, faces, d) -> Dst register d
+  UNPACK = auto()         # (tile in L1, [FP32 broadcast mode,] faces, d) -> Dst register d
   UNPACK_SRCA = auto()    # (tile in L1, faces[, transpose, row, valid]) -> SrcA from `row`; transpose: each 16x16 face lands
                           # transposed (only unpacker 0 can: a matmul's [N, K] weight as SrcA's K x N); valid 0: SrcA isn't
                           # handed to math yet (the first 8-row half of a T(8) weight face)
   UNPACK_SRCB = auto()    # (tile in L1, datums, byte offset in it) -> SrcB rows from 0 (16 datums a row): an operand to broadcast
+  UNPACK_MM_BLOCK = auto()# (x_tile, w_tile, Mt, Nt, kb, x_t16, w_t16, w_tr, x_slot, w_slot) -> unpack kb slices of Mt x Nt matmul
   # TRISC1: FPU and SFPU on Dst
   SRCA_TO_DST = auto()    # (SrcA, faces, d) -> Dst register d
   MVMUL = auto()          # (acc, SrcA, SrcB, phases): acc += SrcB[8 x K16] @ SrcA[K16 x 16] in acc's own register (one face),
                           # in `phases` fidelity phases (1 LoFi, 2 HiFi2, 3 HiFi3, 4 HiFi4: each adds more of the operands' bits)
+  MVMUL_BLOCK = auto()    # (acc, unpack_mm, Mt, Nt, kb, phases, out_t16): kb slices of Mt x Nt MVMULs into acc's Mt*Nt Dst faces
+  FPU_ZERO = auto()       # (faces, d) -> Dst register d zeroed via ZEROACC (matrix unit, no SFPU stall)
   SRCB_TO_DST = auto()    # (SrcB, broadcast, faces, d) -> Dst register d: SrcB row 0 down every 8 rows (isa.Broadcast.ROW),
                           # column 0 of each row across it (COLUMN), or both (SCALAR)
   SFPU_FILL = auto()      # (faces, d) -> Dst register d filled with src0's constant
   SFPU_ADD = auto(); SFPU_SUB = auto(); SFPU_MUL = auto(); SFPU_MAX = auto()   # (Dst, Dst or CONST, faces, d, last)
-  SFPU_NEG = auto(); SFPU_EXP = auto(); SFPU_RECIP = auto(); SFPU_SQRT = auto(); SFPU_RSQRT = auto()   # (Dst, faces, d, last)
-  SFPU_ACC_ADD = auto(); SFPU_ACC_MAX = auto()   # (acc, Dst or CONST, faces, last): acc += v in acc's own register (a reduction loop)
-  SFPU_ROW_SUM = auto(); SFPU_ROW_MAX = auto()   # (Dst, faces, d, last) -> one face: each row's sum / max over all its columns, in every column
+  SFPU_DIVMOD = auto()    # integer quotient or remainder, floor or truncate according to src0
+  SFPU_SHL = auto()
+  SFPU_SHR = auto()
+  SFPU_AND = auto()
+  SFPU_OR = auto()
+  SFPU_XOR = auto()
+  SFPU_TRUNC = auto()
+  SFPU_NARROW = auto()
+  SFPU_I32_TO_FLOAT = auto()
+  SFPU_FLOAT_TO_I32 = auto()
+  # (Dst, faces, d, last)
+  SFPU_NEG = auto()
+  SFPU_LOG2 = auto()
+  SFPU_RECIP = auto()
+  SFPU_SQRT = auto()
+  SFPU_RSQRT = auto()
+  # (acc, Dst or CONST, faces, last)
+  SFPU_ACC_ADD = auto()
+  SFPU_ACC_MAX = auto()
+  SFPU_ACC_MUL = auto()
+  SFPU_ACC_MAD = auto()   # (acc, a, b, faces, last): acc += a * b via SFPMAD
+  # (Dst, faces, d, last) -> one face
+  SFPU_ROW_SUM = auto()
+  SFPU_ROW_MAX = auto()
+  SFPU_ROW_PROD = auto()
   SFPU_LT = auto()        # (Dst or CONST, Dst or CONST, faces, d, last) -> 1.0 where a < b, else 0.0
+  SFPU_EQ = auto()
+  SFPU_EQ_ZERO = auto()    # (Dst, faces, d, last) -> bool tile
   SFPU_WHERE = auto()     # (Dst, Dst or CONST, Dst or CONST, faces, d, last) -> t where c != 0, else f
+  SFPU_SCALAR = auto()    # (RV32 scalar, faces, d) -> broadcast register bits
   SFPU_COL_INDEX = auto() # (faces, d) -> each value's column in its tile (0.0 .. 15.0)
   SFPU_ROW_INDEX = auto() # (faces, d) -> each value's row in its tile (0.0 .. 8 * faces - 1)
   # TRISC2: pack Dst -> L1
@@ -89,20 +122,25 @@ class TTOps(FastEnum):
   RELEASE_SRCA = auto()   # math is done with SrcA
   RELEASE_SRCB = auto()   # math is done with SrcB
 
-SFPU_BINARY = (TTOps.SFPU_ADD, TTOps.SFPU_SUB, TTOps.SFPU_MUL, TTOps.SFPU_MAX)
-SFPU_UNARY = (TTOps.SFPU_NEG, TTOps.SFPU_EXP, TTOps.SFPU_RECIP, TTOps.SFPU_SQRT, TTOps.SFPU_RSQRT)
-SFPU_ACC = (TTOps.SFPU_ACC_ADD, TTOps.SFPU_ACC_MAX)
-SFPU_ROW = (TTOps.SFPU_ROW_SUM, TTOps.SFPU_ROW_MAX)
-SFPU_SELECT = (TTOps.SFPU_LT, TTOps.SFPU_WHERE)   # compares and selects: lanewise, fused into SFPU runs
-TO_DST = (TTOps.UNPACK, TTOps.SRCA_TO_DST, TTOps.SRCB_TO_DST, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ROW, *SFPU_SELECT,
-          TTOps.SFPU_COL_INDEX, TTOps.SFPU_ROW_INDEX)   # make a value in Dst
+SFPU_BINARY = (TTOps.SFPU_SHL, TTOps.SFPU_SHR, TTOps.SFPU_AND, TTOps.SFPU_OR, TTOps.SFPU_XOR,
+               TTOps.SFPU_ADD, TTOps.SFPU_SUB, TTOps.SFPU_MUL, TTOps.SFPU_MAX)
+SFPU_UNARY = (TTOps.SFPU_NARROW, TTOps.SFPU_TRUNC, TTOps.SFPU_I32_TO_FLOAT, TTOps.SFPU_FLOAT_TO_I32,
+              TTOps.SFPU_LOG2, TTOps.SFPU_NEG, TTOps.SFPU_RECIP, TTOps.SFPU_SQRT, TTOps.SFPU_RSQRT)
+SFPU_ACC = (TTOps.SFPU_ACC_ADD, TTOps.SFPU_ACC_MAX, TTOps.SFPU_ACC_MUL, TTOps.SFPU_ACC_MAD)
+SFPU_ROW = (TTOps.SFPU_ROW_SUM, TTOps.SFPU_ROW_MAX, TTOps.SFPU_ROW_PROD)
+SFPU_SELECT = (TTOps.SFPU_DIVMOD, TTOps.SFPU_EQ, TTOps.SFPU_EQ_ZERO, TTOps.SFPU_LT, TTOps.SFPU_WHERE)
+TO_DST = (TTOps.UNPACK, TTOps.SRCA_TO_DST, TTOps.SRCB_TO_DST, TTOps.FPU_ZERO, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ROW, *SFPU_SELECT,
+          TTOps.SFPU_SCALAR, TTOps.SFPU_COL_INDEX, TTOps.SFPU_ROW_INDEX)   # make a value in Dst
 FPU_MOVES = (TTOps.SRCA_TO_DST, TTOps.SRCB_TO_DST)   # Src -> Dst on the matrix unit
-FPU = (*FPU_MOVES, TTOps.MVMUL)                       # everything on the matrix unit
-MATH = (*FPU_MOVES, TTOps.MVMUL, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ACC, *SFPU_ROW, *SFPU_SELECT, TTOps.SFPU_COL_INDEX, TTOps.SFPU_ROW_INDEX)
+FPU = (*FPU_MOVES, TTOps.MVMUL, TTOps.MVMUL_BLOCK, TTOps.FPU_ZERO)   # everything on the matrix unit
+MATH = (*FPU_MOVES, TTOps.MVMUL, TTOps.MVMUL_BLOCK, TTOps.FPU_ZERO, TTOps.SFPU_FILL, *SFPU_BINARY, *SFPU_UNARY, *SFPU_ACC, *SFPU_ROW, *SFPU_SELECT,
+        TTOps.SFPU_SCALAR, TTOps.SFPU_COL_INDEX, TTOps.SFPU_ROW_INDEX)
 
 SCALAR_TT = (TTOps.READ_SCALAR,)   # instructions whose value is a scalar register (on their core)
-CORE: dict[TTOps, Role] = {TTOps.DRAM_TO_L1: "brisc", TTOps.READ_SCALAR: "brisc", TTOps.L1_TO_DRAM: "ncrisc", TTOps.UNPACK: "trisc0",
-                           TTOps.UNPACK_SRCA: "trisc0", TTOps.UNPACK_SRCB: "trisc0", TTOps.PACK: "trisc2", **{op: "trisc1" for op in MATH}}
+CORE: dict[TTOps, Role] = {TTOps.DRAM_TO_L1: "brisc", TTOps.GATHER_OPEN: "brisc", TTOps.GATHER_ELEM: "brisc", TTOps.GATHER_CLOSE: "brisc",
+                           TTOps.BRISC_DMA_WAIT: "brisc", TTOps.STREAM_FILL: "brisc", TTOps.READ_SCALAR: "brisc", TTOps.L1_TO_DRAM: "ncrisc",
+                           TTOps.UNPACK: "trisc0", TTOps.UNPACK_SRCA: "trisc0", TTOps.UNPACK_SRCB: "trisc0", TTOps.UNPACK_MM_BLOCK: "trisc0",
+                           TTOps.PACK: "trisc2", **{op: "trisc1" for op in MATH}}
 
 class Ring(NamedTuple):
   """A RING's operands: `depth` slots of `unit` bytes at L1 `addr`, its byte counters at `ctrl` (the producer's at +0,

@@ -14,6 +14,7 @@ class Layout:
   ctrl_end: int = fw.CTRL_BASE
   l1_end: int = fw.CTRL_BASE
   args: dict = field(default_factory=dict)               # PARAM slot -> uir.Arg
+  written_slots: set[int] = field(default_factory=set)   # PARAM slots written by this kernel (do not cache across reads)
 
   @property
   def ctrl_bytes(self) -> int: return self.ctrl_end - fw.CTRL_BASE
@@ -62,20 +63,27 @@ def alloc_dst(worker: list[UOp]) -> UOp:
       continue
     ops = [new.get(o, o) for o in operands(u)]
     if code(u) in TO_DST: ops.append(dst_reg(base[u], 1 if code(u) in SFPU_ROW else int(value(operands(u)[-1]))))
-    if code(u) in MATH and code(u) not in FPU and code(u) not in (TTOps.SFPU_FILL, TTOps.SFPU_COL_INDEX, TTOps.SFPU_ROW_INDEX):
+    if code(u) in MATH and code(u) not in FPU and code(u) not in (TTOps.SFPU_FILL, TTOps.SFPU_SCALAR, TTOps.SFPU_COL_INDEX, TTOps.SFPU_ROW_INDEX):
       ops.append(imm(sum(1 << i for i, o in enumerate(operands(u)) if last.get(o) == p)))
     new[u] = tt(code(u), src0(u), *ops, after=tuple(new[a] for a in after(u)))
   return new[worker[-1]]
+
+class RingCapacityError(MemoryError): pass
 
 class Rings:
   """L1 for the rings, as the split makes them: the counters (32 B a ring) in the hot control window, so they sit in one
   4 KiB GP_L1 window (one-instruction lw / sw), and the slots after the window."""
   def __init__(self): self.ctrl, self.data = fw.CTRL_BASE, fw.CTRL_BASE + fw.CTRL_MAX
-  def new(self, nbytes: int, depth: int = 2) -> UOp:
+  def new(self, nbytes: int, depth: int = 4) -> UOp:
     r = Ring(self.data, self.ctrl, _align(nbytes, 64), depth)
     self.ctrl, self.data = self.ctrl + 32, self.data + r.ring
-    if self.ctrl - fw.CTRL_BASE > fw.CTRL_MAX: raise MemoryError(f"ring counters exceed CTRL_MAX ({fw.CTRL_MAX} B)")
-    if self.data > fw.L1_SIZE: raise MemoryError(f"rings end at {self.data:#x}, past worker L1 ({fw.L1_SIZE:#x})")
+    if self.ctrl - fw.CTRL_BASE > fw.CTRL_MAX: raise RingCapacityError(f"ring counters exceed CTRL_MAX ({fw.CTRL_MAX} B)")
+    if self.data > fw.L1_SIZE: raise RingCapacityError(f"rings end at {self.data:#x}, past worker L1 ({fw.L1_SIZE:#x})")
     return ring(r)
+  def new_ctrl(self, nbytes: int) -> int:
+    addr = self.ctrl
+    self.ctrl += _align(nbytes, 16)
+    if self.ctrl - fw.CTRL_BASE > fw.CTRL_MAX: raise RingCapacityError(f"control region exceeds CTRL_MAX ({fw.CTRL_MAX} B)")
+    return addr
   def layout(self, args: dict) -> Layout:
     return Layout(ctrl_end=_align(self.ctrl, 64), l1_end=self.data, args=args)

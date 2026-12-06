@@ -1,6 +1,6 @@
 import struct
 from dataclasses import replace
-from tinygrad.dtype import AddrSpace
+from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, ProgramInfo
 from tinygrad.helpers import panic
 from tinygrad.renderer.x86 import ISARenderer
@@ -27,6 +27,10 @@ def pack_program(code:dict[str, bytes], ctrl_bytes:int=0) -> bytes:
 class TTRenderer(ISARenderer):
   device = "TT"
 
+  def supported_dtypes(self) -> set[DType]:
+    from tinygrad.renderer.tt.layout import storage_dtype
+    return {d for d in super().supported_dtypes() if storage_dtype(d) is not None}
+
   def lower_kernel(self, ast:UOp) -> UOp|None:
     """the scheduled kernel through the TT compiler: cut, tiled for every worker against its buffers' layouts (each PARAM's, from
     the schedule's layout pass), lowered to the five RISCs' images"""
@@ -40,16 +44,48 @@ class TTRenderer(ISARenderer):
       if p.addrspace is AddrSpace.ALU: return uir.Arg(f"b{p.arg.slot}", p.arg.slot, bh_dtypes.u32, (), None)
       if p.arg.layout is None: raise NotImplementedError(f"b{p.arg.slot}: a {p.dtype} buffer with no TT layout (no storage format for it)")
       lay, pitch = of_tuple(p.arg.layout)
+      if p.arg.layout[3] == 8: pitch *= 2
       n = p.src[0].arg if p.src else 1
       return uir.Arg(f"b{p.arg.slot}", p.arg.slot, lower.storage(p.dtype), (-(-n // pitch), pitch), lay)
-    args = [arg(p) for p in params]
-    workers = 10 * int(self.target.get("cols", 14)) - 2   # every worker: the CP and the DMA core end the last column
     k = uir.from_tinygrad(ast)
+    if any(u.dtype in (dtypes.int64, dtypes.uint64) for u in k.toposort()): k = uir.split_long_words(k)
+    args = [arg(p) for p in sorted((x for x in k.toposort() if x.op is Ops.PARAM), key=lambda p: p.arg.slot)]
+    cols = int(self.target.get("cols", 14))
+    workers = 10 * cols - 2   # every worker: the CP and the DMA core end the last column
     out = next((tile.buffer_param(u.src[0]) for u in k.toposort() if u.op is Ops.STORE), None)
-    images, layout, _, _ = lower.lower(tile.tile(k, workers, args[out.arg.slot].shape[-1] if out is not None else None), args)
+    pitch = args[out.arg.slot].shape[-1] if out is not None else None
+    # For clean matmuls, try blocked Dst (Mt x Nt) + K-blocking (kb) + optional column multicast first.
+    attempts: list[tuple[int, int, int, int, tuple[int, int] | None, int]] = []
+    for Mt, Nt, kb, mgrid, nw in tile.matmul_plan(k, args, cols):
+      attempts.append((2, 8 * Mt, Nt, kb, mgrid, nw))
+    # For contiguous elementwise kernels where all buffers share the same tile height (T(8) or T(16)), burst multiple
+    # contiguous column tiles per DMA/unpack/SFPU/pack (up to 8 faces = 2-4 KiB per transfer) while keeping all cores busy.
+    buf_args = [a for a in args if a.layout is not None]
+    th = buf_args[0].layout.rows if buf_args and all(a.layout.rows == buf_args[0].layout.rows for a in buf_args) and buf_args[0].layout.rows in (8, 16) else 8
+    has_red = any(u.op is Ops.REDUCE for u in k.toposort())
+    col_w = 1
+    if not has_red and pitch is not None and out is not None and pitch >= 32:
+      out_rows = args[out.arg.slot].shape[0]
+      max_w = 8 // (th // 8)
+      for w in (8, 4, 2):
+        if w <= max_w and pitch % (16 * w) == 0 and (out_rows // th) * (pitch // (16 * w)) >= workers:
+          col_w = w; break
+    if th != 8 or col_w != 1: attempts.append((2, th, col_w, 1, None, workers))
+    attempts += [(2, 8, 1, 1, None, workers), (1, 8, 1, 1, None, workers), (0, 8, 1, 1, None, workers)]
+    launched = workers
+    for dims, tr_rows, cw, kt, mgrid, nw in attempts:
+      try:
+        try: images, layout, _, _ = lower.lower(tile.tile(k, nw, pitch, tile_rows=tr_rows, vector_dims=dims, col_tiles=cw, k_tiles=kt, mcast_grid=mgrid), args)
+        except lower.alloc.RingCapacityError:
+          # Duplicating a store under per-tile branches can exhaust the control window. Share its pipeline with a lane select.
+          images, layout, _, _ = lower.lower(tile.tile(k, nw, pitch, tile_rows=tr_rows, vector_dims=dims, col_tiles=cw, k_tiles=kt, mcast_grid=mgrid, split_selects=False), args)
+        launched = nw
+        break
+      except (tile.UnsupportedTile, ValueError, NotImplementedError):
+        if (dims, tr_rows, cw, kt, mgrid) == (0, 8, 1, 1, None): raise
     info = ProgramInfo.from_sink(ast, self.target)
     outs = tuple(sorted({u.src[0].buf_uop.arg.slot for u in ast.toposort() if u.op is Ops.STORE}))
-    info = replace(info, global_size=(workers, 1, 1), outs=outs, ins=tuple(s for s in info.globals if s not in outs))
+    info = replace(info, global_size=(launched, 1, 1), outs=outs, ins=tuple(s for s in info.globals if s not in outs))
     image = pack_program(images, layout.ctrl_bytes)
     return UOp(Ops.PROGRAM, src=(ast, UOp(Ops.LINEAR), UOp(Ops.SOURCE, arg=""), UOp(Ops.BINARY, arg=image)), arg=info)
   # TODO: lower uops to the RV32 and Tensix instructions of the five RISCs

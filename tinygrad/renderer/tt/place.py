@@ -91,16 +91,24 @@ def accesses(k: UOp, out_pitch: int | None = None) -> list[Access]:
       ks = [x for x in red.src[1:] if x in a] if red is not None else []
       if red is not None and has(col):
         role = "B"
-        if a[col] == 1: pitch, why = min(a[x] for x in ks), "B operand [K x N]"
+        if a[col] == 1:
+          # Never propose P=1 (e.g. Conv2d kw also has stride 1): pick the smallest K stride that steps past col.
+          ks_gt = [a[x] for x in ks if a[x] >= _extent(col)] or [a[x] for x in ks if a[x] > 1]
+          pitch, why = (min(ks_gt), "B operand [K x N]") if ks_gt else (None, "B operand [K x N], stride-1 K")
         else: pitch, why = a[col], "B operand stored [N x K]"
       elif red is not None:
         role = "A"
-        pitch, why = (a[row], "A operand [M x K]") if has(row) else (n, "A operand, one row")
+        if has(row): pitch, why = a[row], "A operand [M x K]"
+        else:
+          steps = [s for v, s in a.items() if v is not None and v not in ks and s >= 16]
+          pitch, why = (min(steps), "A operand, stepped") if steps else (min(n, 16) if n > 16 else n, "A operand, one row")
       elif has(col) and a[col] == 1 and has(row): pitch, why = a[row], "tile rows"
       elif has(col) and a[col] == 1:
         # no tile rows, but a loop stepping the index by whole rows (e.g. a gather's token): one row of tiles per step
         steps = [s for v, s in a.items() if v is not None and v is not col and s >= _extent(col)]
-        pitch, why = (min(steps), "one row per step") if steps else (n, "one row")
+        if steps: pitch, why = min(steps), "one row per step"
+        elif n > 16: pitch, why = 16, "dense 1d"
+        else: pitch, why = max(n, 1), "one row"
       elif has(col): pitch, why = a[col], "seen transposed"
       elif has(row): pitch, why = a[row], "column vector"
       elif all(v is None for v in a): pitch, why = max(n, 1), "scalar"
@@ -128,40 +136,98 @@ def assign(calls: list[tuple[UOp, tuple[UOp, ...]]], given: dict[UOp, Place] | N
   elementwise kernel, a matmul's output) has no say."""
   places: dict[UOp, Place] = dict(given or {})
   proposals: dict[UOp, list[tuple[int, int, Access]]] = {}   # buffer -> (priority, kernel, access)
+  all_acc: dict[UOp, list[Access]] = {}
   sizes: dict[UOp, int] = {}
 
   def propose(i: int, k: UOp, out_pitch: int | None, stores: bool):
     for acc in accesses(k, out_pitch):
-      if acc.store and not stores: continue
-      b = calls[i][1][acc.slot].buf_uop
+      b = calls[i][1][acc.slot].storage_base
       sizes[b] = _size(next(u for u in k.toposort() if u.op is Ops.PARAM and u.arg.slot == acc.slot))
+      all_acc.setdefault(b, []).append(acc)
+      if acc.store and not stores: continue
       # a pitch is a positive row length: a reversed (flip) or broadcast access proposes nothing
-      if acc.pitch is not None and acc.pitch > 0: proposals.setdefault(b, []).append((0 if acc.role else 1 if acc.store else 2, i, acc))
-  def decide(b: UOp) -> int: return min(proposals[b], key=lambda x: (x[0], x[1]))[2].pitch
+      if acc.pitch is not None and acc.pitch > 0:
+        prio = 0 if acc.role else (3 if acc.why == "dense 1d" else (1 if acc.store else 2))
+        proposals.setdefault(b, []).append((prio, i, acc))
+
+  def choose_layout(b: UOp, pitch: int) -> Layout:
+    """Use T(16) for contraction B (weight) operands when rows >= 16 and pitch >= 16 (halves SrcA DMA & unpacks)."""
+    s = sizes[b]
+    rows = -(-s // pitch)
+    is_b = any(acc.role == "B" for acc in all_acc.get(b, ()))
+    if is_b and rows >= 16 and pitch >= 16 and (rows % 16 == 0 or rows >= 64): return T(16)
+    return T(8)
+
+  def decide(b: UOp) -> Place:
+    """Cost-scored pitch selection: reward aligned accesses (contractions > stores > loads), penalize misfits and
+    padding bloat (preventing P=1/2/3 or [1, N] from blowing up DRAM 8x-16x on large buffers)."""
+    s = sizes[b]
+    ps = proposals[b]
+    # Deduplicate candidate pitches, keeping best (prio, idx) as tie-breaker
+    cand_prio: dict[int, tuple[int, int]] = {}
+    for prio, idx, acc in ps:
+      p = acc.pitch
+      if p is not None and p > 0 and (p not in cand_prio or (prio, idx) < cand_prio[p]): cand_prio[p] = (prio, idx)
+    if s > 16 and 16 not in cand_prio: cand_prio[16] = (4, len(calls))
+    accs = all_acc.get(b, ())
+    def score(p: int) -> tuple[float, int, int]:
+      rows = -(-s // p)
+      stored = (-(-rows // 8) * 8) * (-(-p // 16) * 16)
+      bloat = stored / max(s, 1)
+      sc = 0.0
+      for acc in accs:
+        w = 10.0 if acc.role else (4.0 if acc.store else 3.0)
+        if acc.pitch == p: sc += w * 2.0
+        elif fits(acc.strides, p): sc += w
+        else: sc -= w * 3.0
+      # Penalize padding bloat heavily on large buffers (> 4K elements), while allowing small [R, 1] row-reduction vectors.
+      if s > 4096 and bloat > 1.25: sc -= (bloat - 1.0) * 20.0
+      elif bloat > 1.5: sc -= (bloat - 1.0) * 2.0
+      # Prefer pitches that are multiples of 16 on large buffers (no partial edge columns / padding crossings).
+      if s > 4096 and p >= 16 and p % 16 == 0: sc += 2.0
+      prio, idx = cand_prio[p]
+      return (-sc, prio, idx)
+    best_p = min(cand_prio, key=score)
+    return Place(best_p, s, choose_layout(b, best_p))
+
   def out_of(i: int) -> UOp | None:
     k, args = calls[i]
     o = _out(k)
-    return args[tile.buffer_param(o).arg.slot].buf_uop if o is not None and tile.buffer_param(o) is not None else None
+    return args[p.arg.slot].storage_base if o is not None and (p := tile.buffer_param(o)) is not None else None
   def is_row_reduction(k: UOp) -> bool: return any(r.op is Ops.REDUCE and not tile.is_contraction(r) for r in k.toposort())
 
-  # contraction operands first: their kernels' frames don't depend on their output's layout
+  # Record sizes for all buffers first
+  for i, (k, args) in enumerate(calls):
+    for p in k.toposort():
+      if p.op is Ops.PARAM and p.arg.slot < len(args): sizes[args[p.arg.slot].storage_base] = _size(p)
+
+  # 1. Contraction operands first: their kernels' frames don't depend on their output's layout
   for i, (k, _) in enumerate(calls):
     if any(r.op is Ops.REDUCE and tile.is_contraction(r) for r in k.toposort()): propose(i, k, None, stores=False)
   for b in list(proposals):
-    if b not in places and any(p == 0 for p, _, _ in proposals[b]): places[b] = Place(decide(b), sizes[b], T(8))
-  # then last to first: a kernel's output from its readers (a row reduction's from itself), then its inputs from its frame
+    if b not in places and any(p == 0 for p, _, _ in proposals[b]): places[b] = decide(b)
+  # 2. Last to first: a kernel's output from its readers (a row reduction's from itself), then its inputs from its frame
   for i in reversed(range(len(calls))):
-    k, _ = calls[i]
+    k, args = calls[i]
     if (ob := out_of(i)) is not None and ob not in places:
       if is_row_reduction(k): propose(i, k, None, stores=True)
-      if ob in proposals: places[ob] = Place(decide(ob), sizes[ob], T(8))
+      if ob in proposals and any(p < 3 for p, _, _ in proposals[ob]): places[ob] = decide(ob)
     propose(i, k, places[ob].pitch if ob is not None and ob in places else None, stores=ob is not None and ob not in places)
-    if ob is not None and ob not in places and ob in proposals: places[ob] = Place(decide(ob), sizes[ob], T(8))
-  # what no kernel writes (a copy's destination) from its readers; what nothing proposes for is one dense row
+    if ob is not None and ob not in places:
+      # Flat 1D kernel with only a "dense 1d" proposal on its output: inherit a matching placed input's pitch (e.g. 2D add).
+      if ob not in proposals or all(p >= 3 for p, _, _ in proposals[ob]):
+        s_ob = sizes.get(ob, 1)
+        for a in args:
+          ib = a.storage_base
+          if ib is not ob and ib in places and (ip := places[ib].pitch) >= 16 and s_ob % ip == 0:
+            proposals.setdefault(ob, []).append((1, i, Access(0, None, True, "", ip, "inherited from input")))
+            break
+      if ob in proposals: places[ob] = decide(ob)
+  # 3. What no kernel writes (a copy's destination) from its readers; what nothing proposes for is dense T(8) (P=16 for 1D)
   for b in proposals:
-    if b not in places: places[b] = Place(decide(b), sizes[b], T(8))
+    if b not in places: places[b] = decide(b)
   for b, s in sizes.items():
-    if b not in places: places[b] = Place(max(s, 1), s, T(8))
+    if b not in places: places[b] = Place(16 if s > 16 else max(s, 1), s, T(8))
   notes = [f"{b}: {acc.why} wants P={pitch}, placed {places[b]}" for b, ps in proposals.items() for _, _, acc in ps
            if (pitch := acc.pitch) != places[b].pitch and not fits(acc.strides, places[b].pitch)]
   return Placement(places, set(given or ()), notes)
@@ -171,11 +237,11 @@ def kernel_args(k: UOp, args: tuple[UOp, ...], pl: Placement) -> list[Arg]:
   from .lower import storage
   out = []
   for p in sorted({u.arg.slot: u for u in k.toposort() if u.op is Ops.PARAM}.values(), key=lambda p: p.arg.slot):
-    pc = pl.places[args[p.arg.slot].buf_uop]
+    pc = pl.places[args[p.arg.slot].storage_base]
     out.append(Arg(f"b{p.arg.slot}", p.arg.slot, storage(p.dtype), pc.shape, pc.layout))
   return out
 
 def out_pitch(k: UOp, args: tuple[UOp, ...], pl: Placement) -> int | None:
   """The row pitch of the buffer the kernel stores to: what tile.tile steps the kernel's tile rows by."""
   o = _out(k)
-  return pl.places[args[tile.buffer_param(o).arg.slot].buf_uop].pitch if o is not None and tile.buffer_param(o) is not None else None
+  return pl.places[args[p.arg.slot].storage_base].pitch if o is not None and (p := tile.buffer_param(o)) is not None else None

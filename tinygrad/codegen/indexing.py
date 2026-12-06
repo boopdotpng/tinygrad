@@ -51,6 +51,11 @@ def realize_matmul_inputs(ctx:IndexingContext, r:UOp) -> None:
     return u.op in GroupOp.ALU or (u.op is Ops.STACK and any(computed(s) for s in u.src))
   for f in body.src:
     while f.op in GroupOp.Movement: f = f.src[0]
+    u = f
+    while u.op is Ops.CAST: u = u.src[0]
+    if u.op in GroupOp.Movement:
+      f = u
+      while f.op in GroupOp.Movement: f = f.src[0]
     if computed(f):
       ctx.realize_map[f] = None
       ctx.non_removable[f] = None

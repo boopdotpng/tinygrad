@@ -12,7 +12,7 @@ from .ttops import Ring, TTOps, code, dst_base, is_imm, is_tt, operands, ring_of
 FMT_MAP = {
   dtypes.fp32: cfg.DataFormat.FLOAT32, dtypes.fp16: cfg.DataFormat.FLOAT16, dtypes.bf16: cfg.DataFormat.FLOAT16_B,
   dtypes.bfp8: cfg.DataFormat.BFP8_B, dtypes.bfp4: cfg.DataFormat.BFP4_B, dtypes.e4m3: cfg.DataFormat.LF8,
-  dtypes.i32: cfg.DataFormat.INT32, dtypes.u32: cfg.DataFormat.FLOAT32,
+  dtypes.i32: cfg.DataFormat.FLOAT32, dtypes.u32: cfg.DataFormat.FLOAT32,
 }
 EDGE_GPR = 7   # TRISC2 GPR holding a runtime pack edge mask (6 is the pack L1 address)
 RMW_OPS = (isa.RMWCIB0, isa.RMWCIB1, isa.RMWCIB2, isa.RMWCIB3)
@@ -155,25 +155,57 @@ def emit_sync_op(a: RvAsm, u: UOp):
 
 # ---- TRISC0: Unpacker ----
 
-UNPACKS = (TTOps.UNPACK, TTOps.UNPACK_SRCA, TTOps.UNPACK_SRCB)
+UNPACKS = (TTOps.UNPACK, TTOps.UNPACK_SRCA, TTOps.UNPACK_SRCB, TTOps.UNPACK_MM_BLOCK)
 
 class UnpackEmitter:
   """UNPACK (L1 -> Dst, 32-bit formats) and UNPACK_SRCA (L1 -> SrcA, converted to bf16 / kept 16-bit or block) on
-  unpacker 0; UNPACK_SRCB (L1 -> SrcB, likewise) on unpacker 1."""
+  unpacker 0; UNPACK_SRCB (L1 -> SrcB, likewise) on unpacker 1; UNPACK_MM_BLOCK unpacks kb slices of an Mt x Nt matmul
+  with Unpacker 0 and Unpacker 1 overlapping and SrcA/SrcB double-banked."""
   def __init__(self, layout: Layout):
     self.layout = layout
     self.st = StateTracker(fix_stall=(isa.Stall.SYNC, isa.Wait.UNPACK0 | isa.Wait.UNPACK1))
 
+  def _mm_sig(self, u: UOp) -> tuple:
+    o = operands(u)
+    Mt, Nt, kb, x_t16, w_t16, w_tr, x_slot, w_slot = (int(value(x)) for x in o[2:10])
+    return Mt, Nt, kb, x_t16, w_t16, w_tr, self.layout.args[x_slot].dtype, self.layout.args[w_slot].dtype
+
+  def _mm_cfg(self, sig: tuple):
+    Mt, Nt, kb, x_t16, w_t16, w_tr, x_fmt, w_fmt = sig
+    def mk_cfg(unit: int, fmt: DType, x: int, y: int, z: int, tr: int):
+      up = cfg.UNPACK[unit]
+      fmt_in = FMT_MAP[fmt]
+      fmt_out = cfg.DataFormat.TF32 if fmt is dtypes.fp32 else FMT_MAP[fmt]
+      out_sz = 4 if fmt is dtypes.fp32 else (1 if fmt in (dtypes.bfp8, dtypes.bfp4, dtypes.e4m3) else 2)
+      sets = [
+        up.in_fmt(fmt_in), up.out_fmt(fmt_out), up.y_dim(y), up.z_dim(z), up.x_dim(x),
+        up.transpose(tr), up.lf8_e4m3(int(fmt is dtypes.e4m3)), up.override_fmt(1),
+        up.row_stride(16 * out_sz), up.face_stride(x * out_sz),
+        up.context_in_fmt[0](fmt_in), up.context_out_fmt[0](fmt_out),
+        *(f(1) for f in up.disable_zero_compress),
+        up.unpack_to_dst[0](0),
+      ]
+      if unit == 0: sets += [up.add_dst_addr_cntr(1), up.tile_x_dim[0](x), up.dst_addr[0](64), cfg.MATH.srca_fmt(fmt_out)]
+      else: sets.append(cfg.MATH.srcb_fmt(fmt_out))
+      return sets
+    w_bfp = w_fmt in (dtypes.bfp8, dtypes.bfp4)
+    if w_t16 and not w_bfp: w_x, w_y, w_z = 256, (kb if w_tr else 1), Nt
+    elif w_t16 and w_bfp: w_x, w_y, w_z = 256, 1, 1
+    else: w_x, w_y, w_z = 128, Nt, 2
+    x_x, x_y, x_z = (256 if x_t16 else 128), kb, ((Mt // 2) if x_t16 else Mt)
+    return mk_cfg(0, w_fmt, w_x, w_y, w_z, w_tr), mk_cfg(1, x_fmt, x_x, x_y, x_z, 0), (w_x, w_bfp, x_x, x_z)
+
   def _sig(self, u: UOp) -> tuple:
-    """(unpacker, to Dst, format, datums, Dst face, transpose, SrcA row, sets SrcA valid)"""
+    """(unpacker, to Dst, format, datums, Dst face, transpose, SrcA row, sets SrcA valid, broadcast mode)"""
     to_dst, srcb, o = code(u) is TTOps.UNPACK, code(u) is TTOps.UNPACK_SRCB, operands(u)
-    n = int(value(o[1]))
+    n = int(value(o[-2] if to_dst else o[1]))
     tr, row, dvalid = ((int(value(o[i])) if len(o) > i and is_imm(o[i]) else d) for i, d in ((2, 0), (3, 0), (4, 1))) \
       if code(u) is TTOps.UNPACK_SRCA else (0, 0, 1)
-    return int(srcb), to_dst, self.layout.fmt(u), n if srcb else n * 128, dst_base(u) if to_dst else -1, tr, row, dvalid
+    bc = isa.Broadcast(int(value(o[1]))) if to_dst and len(o) >= 4 else isa.Broadcast.NONE
+    return int(srcb), to_dst, self.layout.fmt(u), n if srcb else n * 128, dst_base(u) if to_dst else -1, tr, row, dvalid, bc
 
   def _load_cfg(self, u: UOp):
-    unit, to_dst, fmt, total_datums, dst_base, transpose, row, dvalid = self._sig(u)
+    unit, to_dst, fmt, total_datums, dst_base, transpose, row, dvalid, bc = self._sig(u)
     up = cfg.UNPACK[unit]
     fmt_in = FMT_MAP[fmt]
     # to Dst: FP32; to SrcA / SrcB: an FP32 source as TF32 (Src registers hold 19 bits), else as stored
@@ -182,6 +214,7 @@ class UnpackEmitter:
     elem_sz = 4 if to_dst or fmt is dtypes.fp32 else (1 if fmt in (dtypes.bfp8, dtypes.bfp4, dtypes.e4m3) else 2)
     # BFP: one UNPACR per 16x16 face (each has its exponent row group); fp32 -> Dst: 256-datum pieces, or 128 for an odd count
     piece = 256 if bfp or (to_dst and total_datums % 256 == 0) else 128 if to_dst else total_datums
+    if bc is isa.Broadcast.ROW: piece = 16
     faces = total_datums // piece
     x = piece
     dst_addr_val = (64 + dst_base * 8 * 16) if to_dst else 64 + row * 16   # SrcA row r: (address / 16) - 4
@@ -197,33 +230,144 @@ class UnpackEmitter:
       cfg_sets += [up.add_dst_addr_cntr(1), up.tile_x_dim[0](x), up.dst_addr[0](dst_addr_val)]
       if not to_dst: cfg_sets.append(cfg.MATH.srca_fmt(fmt_out))
     else: cfg_sets.append(cfg.MATH.srcb_fmt(fmt_out))
-    return unit, to_dst, bfp, faces, x, cfg_sets, dvalid
+    return unit, to_dst, bfp, faces, x, cfg_sets, dvalid, bc
 
   @staticmethod
   def _wait(unit: int) -> isa.Wait: return isa.Wait.UNPACK1 if unit else isa.Wait.UNPACK0
 
   def hoist_loop(self, a: RvAsm, body: list[UOp]):
+    unps = [u for u in body if is_tt(u) and code(u) in UNPACKS]
+    if unps and all(code(u) is TTOps.UNPACK_MM_BLOCK for u in unps):
+      if len({self._mm_sig(u) for u in unps}) == 1:
+        w_cfg, x_cfg, _ = self._mm_cfg(self._mm_sig(unps[0]))
+        self.st.set_cfg(a, *w_cfg, pre_stall=(isa.Stall.SYNC, isa.Wait.UNPACK0))
+        self.st.set_thd(a, cfg.THREAD.srca_override_addr(1))
+        self.st.set_cfg(a, *x_cfg, pre_stall=(isa.Stall.SYNC, isa.Wait.UNPACK1))
+      self.st.loop_enter()
+      return
     for unit in (0, 1):
-      loads = [u for u in body if is_tt(u) and code(u) in UNPACKS and self._sig(u)[0] == unit]
+      loads = [u for u in unps if code(u) is not TTOps.UNPACK_MM_BLOCK and self._sig(u)[0] == unit]
       if loads and len({self._sig(u) for u in loads}) == 1:
-        _, to_dst, _, _, _, cfg_sets, _ = self._load_cfg(loads[0])
+        _, to_dst, _, _, _, cfg_sets, _, _ = self._load_cfg(loads[0])
         self.st.set_cfg(a, *cfg_sets, pre_stall=(isa.Stall.SYNC, self._wait(unit)))
         if unit == 0: self.st.set_thd(a, cfg.THREAD.srca_override_addr(int(not to_dst)))
     self.st.loop_enter()
 
+  def emit_mm_block(self, a: RvAsm, u: UOp):
+    o = operands(u)
+    rx, rw = ring_of(o[0]), ring_of(o[1])
+    sig = self._mm_sig(u)
+    Mt, Nt, kb, x_t16, w_t16, w_tr, x_fmt, w_fmt = sig
+    w_cfg, x_cfg, (w_x, w_bfp, x_x, x_z) = self._mm_cfg(sig)
+    self.st.set_cfg(a, *w_cfg, pre_stall=(isa.Stall.SYNC, isa.Wait.UNPACK0))
+    self.st.set_thd(a, cfg.THREAD.srca_override_addr(1))
+    self.st.set_cfg(a, *x_cfg, pre_stall=(isa.Stall.SYNC, isa.Wait.UNPACK1))
+    w_tb = (w_fmt.tile_bytes * (256 if w_t16 else 128) // 1024) if w_bfp else ((256 if w_t16 else 128) * w_fmt.itemsize)
+    x_tb = x_x * x_fmt.itemsize
+    def issue_x(asm):
+      asm.tt(isa.SETADCXX(counters=2, x_end=x_x - 1, x_start=0))
+      asm.tt(isa.SETADCZW(counters=2, mask=0xF))
+      asm.tt(isa.STALLWAIT(stall=isa.Stall.UNPACK, wait=isa.Wait.TRISC_CFG | isa.Wait.SRCB_CLR))
+      for m in range(x_z):
+        asm.tt(isa.UNPACR(unpacker=1, steps=0x11, per_ctx=1, set_dvalid=int(m + 1 == x_z), last=1))
+    for kk in range(kb):
+      # Unpack w[kk, 0..Nt-1] -> SrcA (Unpacker 0)
+      if w_t16 and not w_bfp:
+        def issue_w(asm):
+          asm.tt(isa.SETADCXX(counters=1, x_end=255, x_start=0))
+          asm.tt(isa.SETADCZW(counters=1, mask=0xF))
+          asm.tt(isa.STALLWAIT(stall=isa.Stall.UNPACK, wait=isa.Wait.TRISC_CFG | isa.Wait.SRCA_CLR))
+          for n in range(Nt):
+            asm.tt(isa.UNPACR(unpacker=0, steps=0x11, per_ctx=1, set_dvalid=int(n + 1 == Nt), last=1))
+        w_off = kk * (w_tb if w_tr else Nt * w_tb)
+        _transfer(a, rw, w_off, is_prod=False, cfg_word=cfg.UNPACK[0].base_addr[0].word, gpr=4,
+                  wait_cond=isa.Wait.UNPACK0, name=f"mm_w_t16_{Nt}", issue=issue_w)
+      elif w_t16 and w_bfp:
+        for n in range(Nt):
+          def issue_wb(asm, first=(n == 0), last=(n + 1 == Nt)):
+            asm.tt(isa.SETADCXX(counters=1, x_end=255, x_start=0))
+            if first: asm.tt(isa.SETADCZW(counters=1, mask=0xF))
+            wcond = isa.Wait.TRISC_CFG | (isa.Wait.SRCA_CLR if first else 0)
+            asm.tt(isa.STALLWAIT(stall=isa.Stall.UNPACK, wait=wcond))
+            asm.tt(isa.UNPACR(unpacker=0, steps=0x10, per_ctx=1, set_dvalid=int(last), last=1))
+          w_off = ((n * kb + kk) if w_tr else (kk * Nt + n)) * w_tb
+          _transfer(a, rw, w_off, is_prod=False, cfg_word=cfg.UNPACK[0].base_addr[0].word, gpr=4,
+                    wait_cond=isa.Wait.UNPACK0, name=f"mm_w_bfp_{int(n==0)}_{int(n+1==Nt)}", issue=issue_wb)
+      else:
+        for n in range(Nt):
+          def issue_w8(asm, first=(n == 0), last=(n + 1 == Nt)):
+            asm.tt(isa.SETADCXX(counters=1, x_end=127, x_start=0))
+            if first: asm.tt(isa.SETADCZW(counters=1, mask=0xF))
+            else: asm.tt(isa.SETADC(counters=1, channel=0, dim=2, value=0))
+            wcond = isa.Wait.TRISC_CFG | (isa.Wait.SRCA_CLR if first else 0)
+            asm.tt(isa.STALLWAIT(stall=isa.Stall.UNPACK, wait=wcond))
+            asm.tt(isa.UNPACR(unpacker=0, steps=0x11, per_ctx=1, set_dvalid=0, last=1))
+            asm.tt(isa.UNPACR(unpacker=0, steps=0x11, per_ctx=1, set_dvalid=int(last), last=1))
+          w_off = (2 * kk * Nt + n) * w_tb
+          _transfer(a, rw, w_off, is_prod=False, cfg_word=cfg.UNPACK[0].base_addr[0].word, gpr=4,
+                    wait_cond=isa.Wait.UNPACK0, name=f"mm_w_t8_{int(n==0)}_{int(n+1==Nt)}", issue=issue_w8)
+      # Unpack x[0..Mt-1, kk] -> SrcB (Unpacker 1, overlaps with Unpacker 0!)
+      _transfer(a, rx, kk * x_tb, is_prod=False, cfg_word=cfg.UNPACK[1].base_addr[0].word, gpr=5,
+                wait_cond=isa.Wait.UNPACK1, name=f"mm_x_{x_x}_{x_z}", issue=issue_x)
+
   def emit(self, a: RvAsm, u: UOp):
     if code(u) in SYNC: emit_sync_op(a, u); return
+    if code(u) is TTOps.UNPACK_MM_BLOCK: self.emit_mm_block(a, u); return
     assert code(u) in UNPACKS, f"TRISC0 cannot emit {code(u)}"
-    unit, to_dst, bfp, faces, x, cfg_sets, dvalid = self._load_cfg(u)
+    unit, to_dst, bfp, faces, x, cfg_sets, dvalid, bc = self._load_cfg(u)
     self.st.set_cfg(a, *cfg_sets, pre_stall=(isa.Stall.SYNC, self._wait(unit)))
     if unit == 0: self.st.set_thd(a, cfg.THREAD.srca_override_addr(int(not to_dst)))
-    step = 0x11 if (bfp or to_dst) else 0
+    # Keep the L1 row fixed and advance only the Dst row for a repeated FP32 row.
+    step = 0x10 if bc is isa.Broadcast.ROW else 0x11 if (bfp or to_dst) else 0
     def unpack(asm):
       asm.tt(isa.SETADCXX(counters=1 << unit, x_end=x - 1, x_start=0))
       asm.tt(isa.SETADCZW(counters=1 << unit, mask=0xF))
       asm.tt(isa.STALLWAIT(stall=isa.Stall.UNPACK, wait=isa.Wait.TRISC_CFG))
       for j in range(faces):
         asm.tt(isa.UNPACR(unpacker=unit, steps=step, per_ctx=1, set_dvalid=int(dvalid and not to_dst and j + 1 == faces), last=1))
+    o = operands(u)
+    if bc in (isa.Broadcast.COLUMN, isa.Broadcast.SCALAR):
+      rows = faces * x // 16
+      col_v = base(o[2]) if len(o) == 5 else 0
+      l1_ptr(a, ring_of(o[0]), 0, T0, consumer=True)
+      if isinstance(col_v, int) and col_v == 0:
+        def expand(asm):
+          # Broadcast the first word of each row (COLUMN) or the first word of the slot (SCALAR).
+          asm.li(T2, rows)
+          loop = asm.new_label("broadcast_col")
+          if bc is isa.Broadcast.SCALAR: asm.emit(isa.lw(rd=T1, rs1=T0, imm=0))
+          asm.label(loop)
+          if bc is isa.Broadcast.COLUMN: asm.emit(isa.lw(rd=T1, rs1=T0, imm=0))
+          for col in range(0 if bc is isa.Broadcast.SCALAR else 1, 16): asm.emit(isa.sw(rs1=T0, rs2=T1, imm=4 * col))
+          asm.emit(isa.addi(rd=T0, rs1=T0, imm=64))
+          asm.emit(isa.addi(rd=T2, rs1=T2, imm=-1))
+          asm.branch(isa.bne, T2, 0, loop)
+        a.call(a.require_helper(f"broadcast_{int(bc)}_{rows}", expand))
+      else:
+        if isinstance(col_v, int): a.li(T2, 4 * col_v)
+        else: a.emit(isa.slli(rd=T2, rs1=a.reg(col_v, T2), shamt=2))
+        if bc is isa.Broadcast.SCALAR:
+          a.emit(isa.add(rd=T1, rs1=T0, rs2=T2))
+          a.emit(isa.lw(rd=T1, rs1=T1, imm=0))
+          def expand_sc(asm):
+            asm.li(T2, rows)
+            loop = asm.new_label("broadcast_sc")
+            asm.label(loop)
+            for col in range(16): asm.emit(isa.sw(rs1=T0, rs2=T1, imm=4 * col))
+            asm.emit(isa.addi(rd=T0, rs1=T0, imm=64))
+            asm.emit(isa.addi(rd=T2, rs1=T2, imm=-1))
+            asm.branch(isa.bne, T2, 0, loop)
+          a.call(a.require_helper(f"broadcast_sc_reg_{rows}", expand_sc))
+        else:
+          chunk = min(rows, 8)
+          def expand_col_off(asm):
+            for _ in range(chunk):
+              asm.emit(isa.add(rd=T1, rs1=T0, rs2=T2))
+              asm.emit(isa.lw(rd=T1, rs1=T1, imm=0))
+              for col in range(16): asm.emit(isa.sw(rs1=T0, rs2=T1, imm=4 * col))
+              asm.emit(isa.addi(rd=T0, rs1=T0, imm=64))
+          h = a.require_helper(f"broadcast_col_off_{chunk}", expand_col_off)
+          for _ in range(rows // chunk): a.call(h)
     off = base(operands(u)[2]) if unit else 0
     _transfer(a, ring_of(operands(u)[0]), off, is_prod=False, cfg_word=cfg.UNPACK[unit].base_addr[0].word, gpr=4 + unit,
               wait_cond=self._wait(unit), name=f"unpack_{unit}_{x}_{faces}_{step}_{int(to_dst)}_{dvalid}", issue=unpack)
@@ -243,14 +387,50 @@ class FpuEmitter:
       a.tt(isa.SETRWC(mask=0xF))
       self.st.misc["rwc_init"] = True
 
+  def _set_mm_addr_mods(self, a: RvAsm):
+    def mod(slot: int, srca_i=0, srca_c=0, srcb_i=0, srcb_c=0, fid_i=0, fid_c=0):
+      am = cfg.ADDR_MOD[slot]
+      return (am.srca_incr(srca_i), am.srca_cr(0), am.srca_clear(srca_c),
+              am.srcb_incr(srcb_i), am.srcb_cr(0), am.srcb_clear(srcb_c),
+              am.dst_incr(0), am.dst_cr(0), am.dst_clear(0), am.dst_c_to_cr(0),
+              am.fidelity_incr(fid_i), am.fidelity_clear(fid_c))
+    self.st.set_thd(a, *mod(1, fid_i=1), *mod(2, srcb_i=8, fid_c=1),
+                    *mod(3, srca_i=16, srcb_c=1, fid_c=1), *mod(4, srca_c=1, srcb_c=1, fid_c=1))
+
   def hoist_loop(self, a: RvAsm, body: list[UOp]):
     self.emit_prologue(a)
+    if any(is_tt(u) and code(u) is TTOps.MVMUL_BLOCK for u in body): self._set_mm_addr_mods(a)
     self.st.loop_enter({"rwc_init": True})
 
   def emit(self, a: RvAsm, u: UOp):
     self.emit_prologue(a)
     if code(u) in SYNC: emit_sync_op(a, u); return
     a.tt(isa.SETRWC(mask=0xF))   # Src / Dst row counters and the fidelity phase to 0
+    if code(u) is TTOps.FPU_ZERO:
+      b, n = dst_base(u), int(value(operands(u)[0]))
+      if b % 2 == 0 and n % 2 == 0:
+        for i in range(0, n, 2): a.tt(isa.ZEROACC(mode=1, fp32=1, addr_mod=0, where=(b + i) // 2))
+      else:
+        for r in range(b * 8, (b + n) * 8): a.tt(isa.ZEROACC(mode=0, fp32=1, addr_mod=0, where=r))
+      return
+    if code(u) is TTOps.MVMUL_BLOCK:
+      o = operands(u)
+      acc_base = dst_base(o[0])
+      Mt, Nt, kb, phases, out_t16 = (int(value(x)) for x in o[2:7])
+      self._set_mm_addr_mods(a)
+      def face(m: int, n: int) -> int: return ((m // 2) * (2 * Nt) + n * 2 + (m % 2)) if out_t16 else (m * Nt + n)
+      for _ in range(kb):
+        a.tt(isa.STALLWAIT(stall=isa.Stall.MATH, wait=isa.Wait.SRCA_VLD | isa.Wait.SRCB_VLD))
+        for n in range(Nt):
+          for m in range(Mt):
+            dst_r = (acc_base + face(m, n)) * 8
+            for p in range(phases):
+              if p + 1 < phases: am, rel = 1, 0
+              elif m + 1 < Mt: am, rel = 2, 0
+              elif n + 1 < Nt: am, rel = 3, 0
+              else: am, rel = 4, 3
+              a.tt(isa.MVMUL(release=rel, addr_mod=am, dst=dst_r))
+      return
     if code(u) is TTOps.MVMUL:
       # Dst[8 rows of acc] += SrcB[rows 0..7] @ SrcA[rows 0..15], once per fidelity phase. Phase p multiplies a different
       # slice of the operands' mantissa bits; ADDR_MOD 1 steps the phase after every MVMUL but the last.
@@ -289,8 +469,9 @@ class PackEmitter:
     self.fixed_mop: int | None = None
 
   def job(self, u: UOp) -> _Pack:
-    o = operands(u)   # Dst, faces, edge, nbytes, slot
-    return _Pack(ring_of(o[4]), 0, dst_base(o[0]), self.layout.fmt(u), int(value(o[1])))
+    o = operands(u)   # Dst, faces, edge, nbytes[, face_off, sem_flags], slot
+    face_off = int(value(o[4])) if len(o) == 7 else 0
+    return _Pack(ring_of(o[-1]), 0, dst_base(o[0]) + face_off, self.layout.fmt(u), int(value(o[1])))
   @staticmethod
   def pacr_count(p: _Pack) -> int: return max(1, (p.n * 128 + 63) // 64)
 

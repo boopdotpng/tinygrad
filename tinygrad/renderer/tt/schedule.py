@@ -5,7 +5,6 @@
      layout, so a kernel compiles against the layouts it's called on, and they're part of its cache key.
   2. Copies. A tiled buffer isn't its elements in order, so a copy to or from one is a DMA of its stored bytes, tiled or untiled by
      a CPU kernel on the host side: tilize writes the padding as zeros and a bool as the bf16 1.0 / 0.0 TT stores it as."""
-from types import SimpleNamespace
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.device import host_of
 from dataclasses import replace
@@ -31,7 +30,7 @@ def assign_layouts(linear: UOp) -> UOp:
   from . import place, uir
   calls = [c for c in linear.src if is_tt_kernel(c)]
   if not calls: return linear
-  cut = [(uir.from_tinygrad(c.src[0]), tuple(SimpleNamespace(buf_uop=_base(a)) for a in c.src[1:])) for c in calls]
+  cut = [(uir.from_tinygrad(c.src[0]), c.src[1:]) for c in calls]
   given = {}
   for c in calls:
     for a in c.src[1:]:

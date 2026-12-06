@@ -1,6 +1,8 @@
 import struct
 from dataclasses import dataclass
 from tinygrad.dtype import DType, dtypes
+from tinygrad.helpers import DEBUG
+from tinygrad.renderer import Compiler
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
 from tinygrad.renderer.x86 import ISARenderer
 
@@ -33,6 +35,11 @@ def split_threefry(counter:UOp, key:UOp) -> UOp:
   lo, hi = (UOp.ins(op, halves, dtypes.uint32).cast(dtypes.uint64) for op in (SFPUOps.THREEFRY_LO, SFPUOps.THREEFRY_HI))
   return lo | (hi << 32)
 
+class TTCompiler(Compiler): # TT programs are assembled by the renderer; this only reads them back
+  def disassemble(self, lib:bytes):
+    from tinygrad.renderer.tt.disasm import disassemble
+    print(disassemble(lib))
+
 class TTRenderer(ISARenderer):
   device = "TT"
   devectorize = False
@@ -44,6 +51,7 @@ class TTRenderer(ISARenderer):
   )}
   pre_dtype_matcher = PatternMatcher([(UPat(Ops.THREEFRY, src=(UPat.var("counter"), UPat.var("key"))), split_threefry)])
   pre_isel_matcher = isel_matcher = PatternMatcher([])
+  compiler = TTCompiler()
 
   def supported_dtypes(self) -> set[DType]:
     return super().supported_dtypes() - {dtypes.float64, dtypes.int64, dtypes.uint64, *dtypes.fp8s}
@@ -67,4 +75,6 @@ class TTRenderer(ISARenderer):
       elif isinstance(op, str): role = op
       else: streams.setdefault(role, []).append(u)
     rv = RV32Renderer(self.target)
-    return pack_program({r: struct.pack(f"<{len(words)}I", *words) for r, stream in streams.items() if (words:=rv.encode_uops(stream))}, ctrl_bytes)
+    lib = pack_program({r: struct.pack(f"<{len(words)}I", *words) for r, stream in streams.items() if (words:=rv.encode_uops(stream))}, ctrl_bytes)
+    if DEBUG >= 5: self.compiler.disassemble(lib)
+    return lib

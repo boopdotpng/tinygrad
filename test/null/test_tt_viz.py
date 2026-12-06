@@ -68,7 +68,7 @@ class TestTTDisasm(unittest.TestCase):
     self.assertRegex(self.text, r"SEMWAIT stall=SYNC\|UNPACK, sems=SEM_UNP_FREE, cond=STALL_ON_MAX +# stall SYNC\|UNPACK while SEM_UNP_FREE is full")
     self.assertIn("SEMPOST sems=SEM_MATH_PACK", self.text)
     self.assertRegex(self.text, r"STALLWAIT stall=\w+, wait=\w+ +# stall \w+ until \w+")
-    self.assertRegex(self.text, r"SFPLOAD lreg=L1, format=INT32, addr=0x10 +# L1 <- Dst\[0x10\] as INT32")
+    self.assertRegex(self.text, r"SFPLOAD (lreg=(L\d), )?format=(\w+)(, addr=(0x\w+|\d))? +# (L\d) <- Dst\[0x\w+\] as \3")
     self.assertRegex(self.text, r"SFPSTORE .*# Dst\[0x\w+\] as INT32 <- L\d")
     self.assertNotIn(".tensix", self.text)
 

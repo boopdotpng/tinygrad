@@ -63,6 +63,62 @@ class TestTTProgram(unittest.TestCase):
     self.assertEqual(words[0], int(rv32.addi(rd=8, rs1=10, imm=0)))
     self.assertIn(int(rv32.jalr(rd=1, rs1=0, imm=hw.KAPI_DMA)), words)
 
+  def test_loop_carried_accumulator(self):
+    from tinygrad.dtype import AddrSpace, dtypes
+    from tinygrad.renderer.tt import ROLES
+    from tinygrad.renderer.tt.lower import stage_kernel
+    from tinygrad.uop.ops import AxisType
+    r = UOp.range(5,0,AxisType.LOOP,dtype=dtypes.int32)
+    for dt in (dtypes.float32,dtypes.int32):
+      with self.subTest(dt=dt):
+        inp,out = UOp.param(0,dt,5),UOp.param(1,dt,1)
+        acc = UOp.placeholder((1,),dt,0,AddrSpace.REG)
+        init = acc.index(0).store(UOp.const(0,dt))
+        update = acc.after(init,r).index(0)
+        end = update.store(update.load()+inp.index(r).load()).end(r)
+        sink = out.index(0).store(acc.after(end).index(0).load()).sink()
+        roles,_ = stage_kernel(sink)
+        self.assertEqual(set(roles),set(ROLES) if dt is dtypes.float32 else {"brisc"})
+        if dt is dtypes.float32:
+          stores = [u for u in roles["trisc1"].toposort() if u.op is Ops.CALL and getattr(u.body.arg.code,"op",None) is tensix.TensixOp.SFPSTORE]
+          self.assertTrue(any(not u.ranges for u in stores))
+          self.assertTrue(any(u.ranges and u.body.arg.code.field("addr")==stores[0].body.arg.code.field("addr") for u in stores))
+        ren = TTRenderer(Target("TT"))
+        ren.asm(UOp(Ops.PROGRAM),UOp(Ops.LINEAR,src=tuple(ren.linearize(sink))))
+
+  def test_nested_accumulator_and_horizontal_axis(self):
+    from tinygrad.dtype import AddrSpace, dtypes
+    from tinygrad.renderer.tt.lower import stage_kernel
+    from tinygrad.uop.ops import AxisType
+    out,inp = (UOp.param(i,dtypes.float32,n) for i,n in enumerate((1,6)))
+    a = UOp.range(2,0,AxisType.LOOP,dtype=dtypes.int32)
+    b = UOp.range(3,1,AxisType.UPCAST,dtype=dtypes.int32)
+    total,part = (UOp.placeholder((1,),dtypes.float32,i,AddrSpace.REG) for i in range(2))
+    zero = UOp.const(0,dtypes.float32)
+    outer_init = total.index(0).store(zero)
+    inner_init = part.after(a).index(0).store(zero)
+    update = part.after(inner_init,a,b).index(0)
+    inner_end = update.store(update.load()+inp.index(a*3+b).load()).end(b)
+    outer = total.after(outer_init,a).index(0)
+    outer_end = outer.store(outer.load()+part.after(inner_end).index(0).load()).end(a)
+    sink = out.index(0).store(total.after(outer_end).index(0).load()).sink()
+    math = stage_kernel(sink)[0]["trisc1"]
+    writes = [(len(u.ranges),u.body.arg.code.field("addr")) for u in math.toposort()
+              if u.op is Ops.CALL and getattr(u.body.arg.code,"op",None) is tensix.TensixOp.SFPSTORE]
+    outer_slot,inner_slot = writes[0][1],writes[1][1]
+    self.assertNotEqual(outer_slot,inner_slot)
+    self.assertEqual(writes[:4],[(0,outer_slot),(1,inner_slot),(2,inner_slot),(1,outer_slot)])
+
+  def test_sfpu_wide_multiply_and_exp2(self):
+    from tinygrad.dtype import dtypes
+    from tinygrad.renderer.tt.sfpu import SFPUOps, compile_sfpu_dag
+    from tinygrad.renderer.tt.rv32 import _cc
+    a,b = (UOp.ins(SFPUOps.LOAD,(_cc(i),),dtypes.int32) for i in (0,8))
+    value = (a*b).cast(dtypes.float32).alu(Ops.EXP2)
+    words = [w.body.arg.code for w in compile_sfpu_dag(UOp.ins(SFPUOps.STORE,(value,_cc(16)),dtypes.void).sink())]
+    self.assertEqual({w.field("mode") for w in words if w.op is tensix.TensixOp.SFPMUL24},{0,1})
+    self.assertTrue(any(w.op is tensix.TensixOp.SFPMAD for w in words))
+
   def test_dst_alloc_half_banked(self):
     from tinygrad.renderer.tt.dst import alloc_dst
     # Two 2-face inputs -> 2-face output (fits in 32-face half -> double_buf=True, reuses dead input slot)

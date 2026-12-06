@@ -167,47 +167,81 @@ def _scalar_dma(mem:UOp, idx:UOp, dep:UOp, scratch:int, val:UOp|None=None, niu:i
   dma = _kapi(hw.KAPI_DMA, (off, S0 + _cc(8 * mem.arg.slot), local, _cc(size), _cc(0), _cc(int(val is not None)), _cc(niu)), dep)
   return dma, local
 
-def scalar_kernel(stores:list[UOp]) -> UOp:
+def scalar_kernel(sink:UOp) -> UOp:
+  from tinygrad.codegen.late.linearizer import linearize
   dep = _kapi(hw.KAPI_NOC_INIT, (_cc(0),))
-  uid = itertools.count(9000)
   scratch = hw.CTRL_BASE + hw.CTRL_MAX
-  for st in stores:
-    smap:dict[UOp, UOp] = {}
-    loops = []
-    for r in st.ranges:
-      nr = UOp.range(r.src[0].without_after.substitute(smap).after(dep), next(uid), AxisType.LOOP, dtype=r.dtype)
-      dep = smap[r] = nr
-      loops.append(nr)
-    ix, value, *gate = st.src
-    if gate:
-      g = UOp.range(gate[0].substitute(smap).cast(dtypes.int32).after(dep), next(uid), AxisType.LOOP)
-      dep = g
-      loops.append(g)
-    for ld in value.toposort():
-      if ld.op is not Ops.LOAD: continue
-      ptr, *mask = ld.src
-      mem, idx = ptr.src
-      off = idx.substitute(smap)
-      if mask: off = mask[1].substitute(smap).where(off, off.const_like(0))
-      dma, local = _scalar_dma(mem, off, dep, scratch)
-      dep = _l1_load(local, mem.dtype, dma)
-      smap[ld] = mask[1].substitute(smap).where(dep, mask[0].substitute(smap)) if mask else dep
-    dep, _ = _scalar_dma(ix.src[0], ix.src[1].substitute(smap), dep, scratch, value.substitute(smap))
-    for r in reversed(loops): dep = dep.end(r)
+  next_local = scratch+64
+  local:dict[UOp,int] = {}
+  vals:dict[UOp,UOp] = {}
+  uid = itertools.count(9000)
+  for u in linearize(sink):
+    args = tuple(vals.get(x,x) for x in u.src)
+    if u.op is Ops.BUFFER:
+      local[u] = next_local
+      next_local += ceildiv(u.max_numel()*u.dtype.itemsize,4)*4
+      if next_local > hw.L1_SIZE: raise MemoryError("scalar buffers exceed worker L1")
+    elif u.op is Ops.AFTER: vals[u] = args[0]
+    elif u.op is Ops.RANGE:
+      dep = vals[u] = UOp.range(args[0].after(dep),next(uid),AxisType.LOOP,dtype=u.dtype)
+    elif u.op is Ops.END: dep = dep.end(args[1])
+    elif u.op is Ops.IF: dep = vals[u] = UOp(Ops.IF,src=(args[0].after(dep),))
+    elif u.op is Ops.ENDIF: dep = UOp(Ops.ENDIF,src=(args[0],dep))
+    elif u.op in (Ops.LOAD,Ops.STORE):
+      mem,idx = args[0].src
+      gate = None
+      if u.op is Ops.STORE and len(args) > 2:
+        dep = gate = UOp(Ops.IF,src=(args[2].after(dep),))
+      if u.op is Ops.LOAD and len(args) > 1: idx = args[2].where(idx,idx.const_like(0))
+      if mem in local:
+        addr = _cc(local[mem])+idx*mem.dtype.itemsize
+        dep = _l1_load(addr,mem.dtype,dep) if u.op is Ops.LOAD else _l1_store(addr,args[1],mem.dtype.itemsize,dep)
+      else:
+        dep, addr = _scalar_dma(mem,idx,dep,scratch,None if u.op is Ops.LOAD else args[1])
+        if u.op is Ops.LOAD: dep = _l1_load(addr,mem.dtype,dep)
+      if u.op is Ops.LOAD: vals[u] = args[2].where(dep,args[1]) if len(args)>1 else dep
+      if gate is not None: dep = UOp(Ops.ENDIF,src=(gate,dep))
+    elif u.op is not Ops.SINK: vals[u] = u.replace(src=args)
   return UOp.sink(dep)
 
 @lru_cache(maxsize=256)
 def sfpu_program(sfpu_st:UOp, spill_base:int, n_faces:int, n_footprints:int) -> tuple[tuple[list[UOp],list[UOp],int],int]:
-  raw_sfpu = compile_sfpu_dag(sfpu_st.sink(), spill_base_row=spill_base, spill_rows=n_faces*8)
+  raw_sfpu = compile_sfpu_dag(sfpu_st.sink(), spill_base_row=spill_base, spill_rows=2)
   spill_end = max((u.body.arg.code.field("addr") + n_faces*8 for u in raw_sfpu
                    if u.body.arg.code.op in (tensix.TensixOp.SFPLOAD, tensix.TensixOp.SFPSTORE)
                    and u.body.arg.code.field("format") == tensix.SfpuFormat.INT32 and u.body.arg.code.field("addr") >= spill_base), default=0)
   return build_sfpu_program(raw_sfpu,n_footprints),spill_end
 
-def plan_tiles(st:UOp, rings:ByteRings, uid:itertools.count, guards:tuple[UOp,...]=()) -> TileLayout:
+def _tile_operands(st:UOp) -> list[UOp]:
+  # Traverse value operands only. A RANGE or SPECIAL used as data is a BRISC-generated tile.
+  leaves:dict[UOp,None] = {}
+  @lru_cache(None)
+  def index_value(x:UOp) -> bool:
+    if x.op in (Ops.RANGE,Ops.SPECIAL,Ops.CONST): return True
+    return x.dtype in (*dtypes.ints,dtypes.weakint,dtypes.bool) and x.op not in (Ops.LOAD,Ops.BUFFER,Ops.PARAM,Ops.AFTER,Ops.CALL) and all(
+      index_value(src) for src in x.src)
+  def visit(x:UOp) -> bool:
+    if x.op not in (Ops.LOAD, Ops.RANGE, Ops.SPECIAL):
+      if x.dtype not in (dtypes.int32,dtypes.uint32,dtypes.bool) or not index_value(x) or not x.op_in_backward_slice_with_self(Ops.RANGE,Ops.SPECIAL):
+        return True
+    leaves[x] = None
+    return False
+  st.src[1].toposort(gate=visit)
+  return list(leaves)
+
+def _dst_key(x:UOp) -> UOp:
+  return x.src[0].src[0].without_after if x.op in (Ops.LOAD,Ops.STORE) and x.src[0].addrspace is AddrSpace.REG else x
+
+def _dst_dtype(dt:DType) -> DType:
+  if dt is dtypes.bool: return dtypes.float32
+  if dt in (dtypes.int8,dtypes.uint8): return dtypes.uint16
+  return dt if dt not in dtypes.weaks else dtypes.int32
+
+def plan_tiles(st:UOp, rings:ByteRings, uid:itertools.count, guards:tuple[UOp,...]=(),
+               shared:DstLayout|None=None, lanes:list[UOp]|None=None) -> TileLayout:
   # Partition ranges: UPCAST (in-tile), LOOP/WEAK (outer tile loops), SPECIAL (cores)
   all_ranges = [r for r in st.toposort() if r in st.ranges]
-  upcasts = [r for r in all_ranges if r.axis_type is AxisType.UPCAST]
+  upcasts = lanes if lanes is not None else [r for r in all_ranges if r.axis_type is AxisType.UPCAST]
   loops = [r for r in all_ranges if r.axis_type not in (AxisType.UPCAST, AxisType.GLOBAL)]
 
   tile_elems = prod(int(r.vmax) + 1 for r in upcasts) if upcasts else 1
@@ -224,20 +258,14 @@ def plan_tiles(st:UOp, rings:ByteRings, uid:itertools.count, guards:tuple[UOp,..
     # Rows can go directly into packed L1 when both ends have the same low address bits on every DMA.
     aligned = base.divides(64 // mem.dtype.itemsize) is not None or ((base * _cc(mem.dtype.itemsize)) & _cc(63)).simplify().vmax == 0
     staged_dtype = mem.dtype.itemsize == 1
+    if idx.op_in_backward_slice_with_self(Ops.LOAD): bc,rows = False,0
     if (bc and tile_elems > 1) or len(u.src) > (2 if u.op is Ops.STORE else 1) or not aligned or staged_dtype or (
       rows > 1 and (stride-chunk)*mem.dtype.itemsize % 64): rows = 0
     return TileAccess(mem.dtype, base, bc, chunk, rows, stride), canon
 
-  out_acc, canon_ups = access(st)
-  # Traverse value operands only. A RANGE or SPECIAL used as data is a BRISC-generated tile.
-  leaves:dict[UOp,None] = {}
-  def visit(x:UOp) -> bool:
-    if x.op not in (Ops.LOAD, Ops.RANGE, Ops.SPECIAL): return True
-    leaves[x] = None
-    return False
-  st.src[1].toposort(gate=visit)
-  loads = list(leaves)
-  in_accs = {u:access(u, canon_ups)[0] if u.op is Ops.LOAD else TileAccess(dtypes.int32, _cc(0), False, 0, 0, 0) for u in loads}
+  out_acc, canon_ups = access(st, lanes)
+  loads = _tile_operands(st)
+  in_accs = {u:access(u, canon_ups)[0] if u.op is Ops.LOAD else TileAccess(dtypes.int32, _cc(0), False, 0, 0, 0) for u in loads if _dst_key(u) is u}
 
   # Check if innermost loop can be cleanly batched (for >=4 KiB async NoC DMA transfers)
   # Each tile in Dst is `tile_elems` elements; batching `batch` tiles per ring slot amortizes both NoC RTT and ring sync
@@ -246,7 +274,7 @@ def plan_tiles(st:UOp, rings:ByteRings, uid:itertools.count, guards:tuple[UOp,..
   max_tile_bytes = max(out_tile_bytes, max_in_bytes)
   has_strided = out_acc.strided_rows != 1 or any(a.strided_rows != 1 for a in in_accs.values())
   batch = 1
-  if not guards and not has_strided and len(loops) == 1 and loops[0].src[0].without_after.op in (Ops.CONST, Ops.CAST):
+  if shared is None and not guards and not has_strided and len(loops) == 1 and loops[0].src[0].without_after.op in (Ops.CONST, Ops.CAST):
     n_iter = int(loops[0].vmax) + 1
     # Check if every access steps linearly by `tile_elems` along `loops[0]`
     r0 = loops[0]
@@ -267,12 +295,9 @@ def plan_tiles(st:UOp, rings:ByteRings, uid:itertools.count, guards:tuple[UOp,..
   dst_items: list[tuple[object, int, tuple[object, ...], bool]] = []
   for ld in loads: dst_items.append((ld, n_faces, (), False))
   dst_items.append((st, n_faces, tuple(loads), False))
-  formats = {ld:in_accs[ld].dtype if in_accs[ld].dtype is not dtypes.bool else dtypes.float32 for ld in loads}
-  formats[st] = out_acc.dtype if out_acc.dtype is not dtypes.bool else dtypes.float32
-  for ld,a in in_accs.items():
-    if a.dtype in (dtypes.uint8,dtypes.int8): formats[ld] = dtypes.uint16
-  if out_acc.dtype in (dtypes.int8,dtypes.uint8): formats[st] = dtypes.uint16
-  dst_alloc = alloc_dst(dst_items, formats=formats)
+  formats = {u:_dst_dtype(u.dtype if u is not st else out_acc.dtype) for u in [*loads,st]}
+  dst_alloc = alloc_dst(dst_items, formats=formats) if shared is None else DstLayout(
+    {u:shared.slots[_dst_key(u)] for u in formats},formats,shared.peak_slots,False)
 
   sfpu_subs = {ld: UOp.ins(SFPUOps.LOAD, (dst_alloc.buffer(ld, n_faces),), ld.dtype if ld.dtype not in dtypes.weaks else dtypes.int32)
                for ld in loads}
@@ -294,7 +319,7 @@ def plan_tiles(st:UOp, rings:ByteRings, uid:itertools.count, guards:tuple[UOp,..
                       not (spill_end and dst_alloc.width(st) == 1))
 
   # Allocate 4-slot byte-based L1 circular buffers (pad slots so PACR 64-elem / UNPACR granules never overrun next slot)
-  in_rings: dict[UOp, Ring] = {ld: rings.alloc(batch * tile_elems * _input_bytes(in_accs[ld].dtype), depth=RING_DEPTH) for ld in loads}
+  in_rings: dict[UOp, Ring] = {ld: rings.alloc(batch * tile_elems * _input_bytes(in_accs[ld].dtype), depth=RING_DEPTH) for ld in in_accs}
   out_ring = rings.alloc(max(batch * out_tile_bytes, 64 * _elem_bytes(out_acc.dtype)), depth=RING_DEPTH)
 
   return TileLayout(st, loops, tile_elems, canon_ups, in_accs, out_acc, batch, in_rings, out_ring, rings, dst_alloc, sfpu_st, spill_base, uid)
@@ -346,7 +371,7 @@ class TileLayout:
   def stage_lanes(self, u:UOp, local:UOp, deps:UOp, smap:dict[UOp,UOp], write:bool=False) -> UOp:
     scratch = self.rings.data + (64 if write else 0)
     broadcast = None
-    if not write and u.op is Ops.LOAD and (acc:=self.in_accs[u]).is_bcast:
+    if not write and u.op is Ops.LOAD and (acc:=self.in_accs[u]).is_bcast and not u.src[0].src[1].op_in_backward_slice_with_self(Ops.LOAD):
       mem = u.src[0].src[0]
       off = acc.base_elem.substitute(smap)
       if len(u.src) > 1: off = (off.cast(dtypes.uint32) < mem.numel()).where(off,off.const_like(0))
@@ -361,10 +386,23 @@ class TileLayout:
       div *= size
     def subst(x:UOp): return x.substitute(subs)
     dep = lane
-    if u.op in (Ops.SPECIAL, Ops.RANGE):
-      return _l1_store(local + lane*4, subst(u), 4, dep).end(lane)
+    if u.op not in (Ops.LOAD,Ops.STORE):
+      value = subst(u)
+      if u.dtype is dtypes.bool: value = value.where(_cc(0x3f800000),_cc(0))
+      return _l1_store(local + lane*4,value,4,dep).end(lane)
     mem, idx = u.src[0].src
     dt = mem.dtype
+    # An indirect gather or scatter can read more than one index level before issuing the data transfer.
+    operands = [idx,*u.src[2:]]
+    for ld in UOp.sink(*operands).toposort(gate=lambda x: x.op not in (Ops.RANGE,Ops.SPECIAL)):
+      if ld.op is not Ops.LOAD: continue
+      ptr,*mask = ld.src
+      src,sub_idx = ptr.src
+      offset = subst(sub_idx)
+      if mask: offset = subst(mask[1]).where(offset,offset.const_like(0))
+      dma,ptr_addr = _scalar_dma(src,offset,dep,scratch,niu=int(write))
+      dep = _l1_load(ptr_addr,src.dtype,dma)
+      subs[ld] = subst(mask[1]).where(dep,subst(mask[0])) if mask else dep
     off = subst(idx)
     size = _elem_bytes(dt) if write else _input_bytes(dt)
     addr = local + lane * size
@@ -381,7 +419,7 @@ class TileLayout:
       if broadcast is None:
         dma, ptr = _scalar_dma(mem, off, dep, scratch)
         val = _l1_load(ptr, dt, dma)
-      else: val, dma = broadcast, lane
+      else: val, dma = broadcast, dep
       if len(u.src) > 1:
         alt = subst(u.src[1])
         val = subst(u.src[2]).where(val.bitcast({1:dtypes.uint8, 2:dtypes.uint16, 4:dtypes.uint32}[dt.itemsize]),
@@ -401,11 +439,12 @@ class TTOps(FastEnum):
 _OWNER = {TTOps.DMA_LOAD:"brisc", TTOps.DMA_BCAST:"brisc", TTOps.DMA_STAGE:"brisc", TTOps.UNPACK_DST:"trisc0",
           TTOps.SFPU_EXEC:"trisc1", TTOps.PACK:"trisc2", TTOps.DMA_STORE:"ncrisc"}
 
-def tile_graph(layout:TileLayout, guards:tuple[UOp,...]=()) -> UOp:
+def tile_graph(layout:TileLayout, guards:tuple[UOp,...]=(), *, enclosed:bool=False) -> UOp:
   """A ring transfer spans a batch, while each Dst edge carries one tile."""
   faces = ceildiv(layout.tile_elems,128)
   # Outer DMA batches and the inner compute tiles have different lifetimes.
-  outer = [UOp.range(_cc((int(r.vmax)+1)//(layout.batch if i==0 else 1)),next(layout.uid),AxisType.LOOP) for i,r in enumerate(layout.loops)]
+  outer = [UOp.range(_cc((int(r.vmax)+1)//(layout.batch if i==0 else 1)),next(layout.uid),AxisType.LOOP)
+           for i,r in enumerate(layout.loops)] if not enclosed else []
   indices = {r:(b*layout.batch if i==0 and layout.batch > 1 else b) for i,(r,b) in enumerate(zip(layout.loops,outer))}
   tile = UOp.range(_cc(layout.batch),next(layout.uid),AxisType.LOOP) if layout.batch > 1 else _cc(0)
   unpacked = []
@@ -419,6 +458,7 @@ def tile_graph(layout:TileLayout, guards:tuple[UOp,...]=()) -> UOp:
     unpacked.append(UOp.ins(TTOps.UNPACK_DST, (layout.dst_alloc.buffer(ld,faces),local,dma,tile), dtypes.void))
   dst = layout.dst_alloc.buffer(layout.st,faces)
   math = UOp.ins(TTOps.SFPU_EXEC, (dst,layout.sfpu_store,*unpacked,*control,tile), dtypes.void)
+  if _dst_key(layout.st) is not layout.st: return math.sink()
   pack = UOp.ins(TTOps.PACK, (layout.out_ring.buffer,dst,math,tile), dtypes.void)
   offset = layout.out_acc.base_elem.substitute(indices)*_cc(layout.out_acc.dtype.itemsize)
   store = UOp.ins(TTOps.DMA_STORE, (layout.st.src[0].src[0],offset,pack.end(tile) if layout.batch > 1 else pack,*outer), dtypes.void)
@@ -495,12 +535,12 @@ def _unpack(ctx:Selection, x:UOp) -> UOp:
   else: t0_dep = _tt_word(unpack, t0_dep)
   return t0_dep
 
-def _math_setup(layout:TileLayout, start:UOp, store:UOp) -> UOp:
+def _math_setup(layout:TileLayout, start:UOp, store:UOp, init_sem:bool=True) -> UOp:
   sfpu_prologue, sfpu_replay, _ = layout.sfpu_program(store)
 
   init: list[UOp] = []
   init.append(config(cfg.MATH.fp32_dst_acc(1), cfg.MATH.sfpu_fp32_acc(1), cfg.MATH.dst_fmt(cfg.DataFormat.FLOAT32)))
-  init.append(ins(tensix.SEMINIT, max=2 if layout.double_buf else 1, init=0, sems=1 << SEM_MATH_PACK))
+  if init_sem: init.append(ins(tensix.SEMINIT, max=2 if layout.double_buf else 1, init=0, sems=1 << SEM_MATH_PACK))
   init.append(ins(tensix.SETRWC, mask=0xF))
   init.extend(sfpu_prologue)
   dep = _tt_seq(init, start)
@@ -621,9 +661,9 @@ def _sem_sync(ctx:Selection, x:UOp):
 
 def _pattern(op:TTOps): return UPat(Ops.CALL,src=(UPat(Ops.NATIVE,arg=NativeInfo(op)),),allow_any_len=True,name="x")
 
-def _unpack_setup(ctx:Selection) -> UOp:
+def _unpack_setup(ctx:Selection, init_sem:bool=True) -> UOp:
   l = ctx.layout
-  return _tt_seq([ins(tensix.SEMINIT,max=1+int(l.double_buf),sems=(1<<SEM_UNP_FREE)|(1<<SEM_UNP_DONE)),
+  return _tt_seq([*([ins(tensix.SEMINIT,max=1+int(l.double_buf),sems=(1<<SEM_UNP_FREE)|(1<<SEM_UNP_DONE))] if init_sem else []),
                   config(cfg.THREAD.srca_override_addr(0)),config(*l.unpack_config[0],pre_stall=(tensix.Stall.SYNC,tensix.Wait.UNPACK0))],ctx.dep)
 
 def _drain(ctx:Selection, unit:int) -> UOp: return _tt_word(ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=unit),ctx.dep)
@@ -651,7 +691,7 @@ _ISEL = {
 
 def _sync(op:TTOps,*args:int): return UOp.ins(op,tuple(map(_cc,args)),dtypes.void)
 
-def project(graph:UOp, l:TileLayout, role:str, start:UOp|None) -> UOp|None:
+def project(graph:UOp, l:TileLayout, role:str, start:UOp|None, enclosing:dict[UOp,UOp]|None=None) -> UOp|None:
   """Project operations and crossing edges onto a role, coalescing Dst handoffs per tile and ring handoffs per batch."""
   ops = {x:_OWNER[x.body.arg.code] for x in graph.toposort() if x.op is Ops.CALL and x.body.arg.code in _OWNER}
   body = [x for x,owner in ops.items() if owner == role]
@@ -691,7 +731,8 @@ def project(graph:UOp, l:TileLayout, role:str, start:UOp|None) -> UOp|None:
           stall = tensix.Stall.MATH|tensix.Stall.SFPU if dst == "trisc1" else tensix.Stall.TDMA|tensix.Stall.PACK
           add(tile_before,TTOps.SEM_WAIT,done,stall|tensix.Stall.SYNC,tensix.SemWait.STALL_ON_ZERO)
           if dst == "trisc1": add(tile_before,TTOps.SEM_GET,done)
-          else: add(tile_after,TTOps.SEM_GET,done | ((1<<SEM_UNP_FREE) if l.loads else 0))
+          else: add(tile_after,TTOps.SEM_GET,done | ((1<<SEM_UNP_FREE) if l.loads and enclosing is None else 0))
+          if enclosing is not None and dst == "trisc1": add(tile_after,TTOps.SEM_GET,free)
   ctx = Selection(l,start if start is not None else UOp(Ops.NOOP),_cc(0),_cc(0),{})
   indices:dict[UOp,UOp] = {}
   def emit(seq):
@@ -702,28 +743,38 @@ def project(graph:UOp, l:TileLayout, role:str, start:UOp|None) -> UOp|None:
       scope = UOp(Ops.NOOP,src=(ctx.dep,ctx.flat,ctx.tile,*ctx.smap.values()))
       ctx.dep = UOp.ins(x.body.arg.code, (scope,*args), dtypes.void)
   setup_args = (body[0].src_without_body[1],) if role == "trisc1" else ()
-  emit([UOp.ins(TTOps.SETUP,setup_args,dtypes.void)])
   loops:list[UOp] = []
-  region = graph.src[0]
-  predicates = []
-  while region.op is Ops.ENDIF:
-    guard,region = region.src
-    predicates.append(guard.src[0])
-  while region.op is Ops.END:
-    r = region.src[1]
-    nr = r.replace(src=(r.src[0].after(ctx.dep),))
-    indices[r] = nr
-    original = l.loops[len(loops)]
-    ctx.smap[original] = nr*l.batch if not loops and l.batch > 1 else nr
-    ctx.flat = ctx.flat*(int(r.vmax)+1)+nr
-    loops.append(nr)
-    ctx.dep, region = nr, region.src[0]
-  emit(before)
-  pack_end = region.src_without_body[2]
-  batched = pack_end.op is Ops.END and any(pack_end.src[1] in x.src_without_body for x in body)
-  if batched:
-    inner = pack_end.src[1]
-    ctx.dep = ctx.tile = inner.replace(src=(inner.src[0].after(ctx.dep),))
+  predicates:list[UOp] = []
+  batched = False
+  if enclosing is not None:
+    indices.update(enclosing)
+    ctx.smap.update(enclosing)
+    for r,nr in enclosing.items(): ctx.flat = ctx.flat*(int(r.vmax)+1)+nr
+    if role == "trisc1": ctx.dep = _math_setup(l,ctx.dep,body[0].src_without_body[1],False)
+    if role == "trisc0": ctx.dep = _unpack_setup(ctx,False)
+    if role == "trisc2": ctx.dep = _pack_setup(l,ctx.dep)
+    emit(before)
+  else:
+    emit([UOp.ins(TTOps.SETUP,setup_args,dtypes.void)])
+    region = graph.src[0]
+    while region.op is Ops.ENDIF:
+      guard,region = region.src
+      predicates.append(guard.src[0])
+    while region.op is Ops.END:
+      r = region.src[1]
+      nr = r.replace(src=(r.src[0].after(ctx.dep),))
+      indices[r] = nr
+      original = l.loops[len(loops)]
+      ctx.smap[original] = nr*l.batch if not loops and l.batch > 1 else nr
+      ctx.flat = ctx.flat*(int(r.vmax)+1)+nr
+      loops.append(nr)
+      ctx.dep, region = nr, region.src[0]
+    emit(before)
+    pack_end = region.src_without_body[2]
+    batched = pack_end.op is Ops.END and any(pack_end.src[1] in x.src_without_body for x in body)
+    if batched:
+      inner = pack_end.src[1]
+      ctx.dep = ctx.tile = inner.replace(src=(inner.src[0].after(ctx.dep),))
   emit(tile_before)
   guards = []
   for predicate in predicates:
@@ -739,6 +790,11 @@ def project(graph:UOp, l:TileLayout, role:str, start:UOp|None) -> UOp|None:
   def publish(index):
     ctx.flat = index
     emit([_sync(TTOps.DMA_READ_WAIT),*after,_sync(TTOps.FENCE)])
+  if enclosing is not None:
+    if role == "brisc": publish(ctx.flat)
+    elif after: emit([*after,_sync(TTOps.FENCE)])
+    if role == "ncrisc": emit([UOp.ins(TTOps.DMA_ACK_WAIT,((ctx.flat & (RING_DEPTH-1))+1,),dtypes.void)])
+    return ctx.dep
   lag = min(l.total_batches,RING_DEPTH)-1
   if role == "brisc":
     if l.total_batches >= RING_DEPTH:
@@ -769,13 +825,98 @@ def select_role(role:str, graph:UOp, layout:TileLayout) -> UOp:
 
 _SELECT = PatternMatcher([(_pattern(op),_select_tile_op) for op in TTOps])
 
+def _accumulator_kernel(sink:UOp) -> tuple[dict[str,UOp],int]:
+  from tinygrad.codegen.late.linearizer import linearize
+  from tinygrad.renderer.tt import ROLES
+  ordered = linearize(sink)
+  # Dependency edges on loop bounds have served their purpose once the statement order is fixed.
+  clean = {r:r.replace(src=(r.src[0].without_after,)) for r in ordered if r.op is Ops.RANGE}
+  # A residual UPCAST closed by an accumulator update is horizontal. Iterate it on the worker
+  # just like an outer reduce range so each SFPU lane retains its own output element.
+  updates = [u for u in ordered if u.op is Ops.STORE and _dst_key(u) is not u]
+  init_ranges:dict[UOp,set[UOp]] = {}
+  reduced:set[UOp] = set()
+  for st in updates:
+    reduced.update(set(st.ranges) - init_ranges.setdefault(_dst_key(st),set(st.ranges)))
+  lanes = [clean[r] for r in reversed(ordered) if r.op is Ops.RANGE and r.axis_type is AxisType.UPCAST and r not in reduced]
+  faces = ceildiv(prod(int(r.vmax)+1 for r in lanes),128)
+  rings,uid = ByteRings(),itertools.count(9000)
+  scopes:dict[UOp,int] = {}
+  statements:list[tuple[UOp,list[UOp]]] = []
+  intervals:list[tuple[int,int]] = []
+  guards:list[UOp] = []
+  for u in ordered:
+    if u.op is Ops.IF: guards.append(u)
+    elif u.op is Ops.ENDIF: guards.remove(u.src[0])
+    elif u.op is Ops.RANGE and clean[u] not in lanes: scopes[u] = len(statements)
+    elif u.op is Ops.END and u.src[1] in scopes: intervals.append((scopes.pop(u.src[1]),len(statements)-1))
+    elif u.op is Ops.STORE:
+      st = u.substitute(clean)
+      ix,value,*masks = st.src
+      masks.extend(g.src[0].substitute(clean) for g in guards)
+      if masks:
+        gate = masks[0]
+        for cond in masks[1:]: gate = gate & cond
+        st = ix.store(gate.where(value,ix.load())) if _dst_key(st) is not st else st.replace(src=(ix,value,gate))
+      statements.append((st,[clean[r] for r in scopes]))
+  # Streaming inputs and pack destinations may be accessed asynchronously on other processors.
+  # Keep those separate from the math-owned accumulator region, where ordinary loop liveness applies.
+  stream_keys = list(dict.fromkeys(x for st,_ in statements for x in [*_tile_operands(st),st] if _dst_key(x) is x))
+  formats = {x:_dst_dtype(x.src[0].dtype if x.op is Ops.STORE else x.dtype) for x in stream_keys}
+  items:list[tuple[UOp,int,tuple[UOp,...],bool]] = [(x,faces,(),False) for x in stream_keys]
+  for st,_ in statements:
+    key = _dst_key(st)
+    operands = tuple(_dst_key(x) for x in _tile_operands(st))
+    define = key not in formats
+    formats[key] = _dst_dtype(st.src[0].dtype)
+    items.append((key,faces if define else 0,operands+(key,),define))
+  items.append((sink,0,tuple(stream_keys),False))
+  shared = alloc_dst(items,loops=[(len(stream_keys)+a,len(stream_keys)+b) for a,b in intervals],formats=formats)
+  stages = []
+  for st,loops in statements:
+    layout = plan_tiles(st,rings,uid,shared=shared,lanes=lanes)
+    layout.loops = loops
+    stages.append((layout,tile_graph(layout,enclosed=True)))
+  if rings.data + 128 > hw.L1_SIZE: raise MemoryError("TT rings and DMA scratch exceed worker L1")
+  streams = {}
+  for role in ROLES:
+    dep = UOp(Ops.NOOP)
+    if role in ("brisc","ncrisc"): dep = _kapi(hw.KAPI_NOC_INIT,(_cc(int(role=="ncrisc")),))
+    if role == "trisc0": dep = _tt_word(ins(tensix.SEMINIT,max=1,sems=(1<<SEM_UNP_FREE)|(1<<SEM_UNP_DONE)),dep)
+    if role == "trisc1": dep = _tt_word(ins(tensix.SEMINIT,max=1,sems=1<<SEM_MATH_PACK),dep)
+    stack:dict[UOp,UOp] = {}
+    active = False
+    for l,graph in stages:
+      if role in ("brisc","trisc0") and not l.loads: continue
+      if role in ("trisc2","ncrisc") and _dst_key(l.st) is not l.st: continue
+      active = True
+      common = next((i for i,(a,b) in enumerate(zip(stack,l.loops)) if a is not b),min(len(stack),len(l.loops)))
+      for r in reversed(list(stack)[common:]): dep = dep.end(stack.pop(r))
+      for r in l.loops[common:]:
+        dep = stack[r] = UOp.range(r.src[0].without_after.substitute(stack).after(dep),next(uid),AxisType.LOOP,dtype=r.dtype)
+      projected = project(graph,l,role,dep,stack)
+      assert projected is not None
+      dep = select_role(role,projected,l)
+    for r in reversed(stack.values()): dep = dep.end(r)
+    if active: streams[role] = dep.sink()
+  return streams,rings.ctrl_bytes
+
+# Nonconstant alternate values are math operands. The data mover still masks the access itself.
+_MASKED_LOAD = PatternMatcher([
+  (UPat(Ops.LOAD,src=(UPat.var("ptr"),UPat.var("alt"),UPat.var("gate"))),
+   lambda ptr,alt,gate: gate.where(ptr.load(alt.const_like(0),gate),alt) if alt.op is not Ops.CONST and
+   not (alt.op is Ops.CAST and alt.src[0].op is Ops.CONST) else None),
+])
+
 def stage_kernel(sink:UOp) -> tuple[dict[str, UOp], int]:
   """Project a tiled kernel into its active firmware roles."""
+  sink = graph_rewrite(sink,_MASKED_LOAD,name="TT masked load operands")
   stores = [u for u in sink.toposort() if u.op is Ops.STORE]
-  if any(u.op in (Ops.WMMA, Ops.REDUCE, Ops.BUFFER) for u in sink.toposort()):
-    raise NotImplementedError("TT WMMA/REDUCE lowering requires tile accumulation")
-  if stores and all(u.dtype not in dtypes.floats and u.op not in (Ops.CALL,Ops.IF) for u in sink.toposort()):
-    return {"brisc": scalar_kernel(stores)}, 0
+  if any(u.op in (Ops.WMMA, Ops.REDUCE) for u in sink.toposort()):
+    raise NotImplementedError("expected scalarized reductions before TT tile selection")
+  if stores and all(u.dtype not in dtypes.floats and u.op is not Ops.CALL for u in sink.toposort()):
+    return {"brisc": scalar_kernel(sink)}, 0
+  if any(u.op is Ops.BUFFER for u in sink.toposort()): return _accumulator_kernel(sink)
   from tinygrad.renderer.tt import ROLES
   rings, uid = ByteRings(), itertools.count(9000)
   guards:dict[UOp,tuple[UOp,...]] = {}

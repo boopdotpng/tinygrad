@@ -146,7 +146,13 @@ def reduce_collapse(red:UOp, u:UOp, pm:PatternMatcher=pm_reduce_collapse) -> UOp
     u = sink.substitute({v:k for k,v in replaces.items()})
   return u
 
-def reduce_load_collapse(red:UOp, u:UOp) -> UOp|None: return reduce_collapse(red, u, pm=pm_reduce_load_collapse)
+def reduce_load_collapse(ctx, red:UOp, u:UOp) -> UOp|None:
+  ret = reduce_collapse(red, u, pm=pm_reduce_load_collapse)
+  # TT generates DMA addresses on an integer RISC. Keep predicates that need the math core inside the reduction.
+  if ret is not None and ctx is not None and ctx.device == "TT":
+    if any(s.dtype in dtypes.floats or s.op is Ops.REDUCE for ix in ret.toposort() if ix.op is Ops.INDEX
+           for idx in ix.src[1:] for s in idx.toposort()): return None
+  return ret
 
 # remove REDUCE without loads (generic arange opt / indexing).
 pm_reduce_simplify = pm_reduce_unparented + PatternMatcher([

@@ -49,12 +49,14 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   k = k.copy()
 
   # Tenstorrent Blackhole: upcast up to 16x16 (256) tile and distribute outer dims across worker cores
-  if k.ren.target.device == "TT" and not k.reduceops:
+  if k.ren.target.device == "TT":
     workers = 10 * int(k.ren.target.get("cols", 14)) - 2
+    # Reserve Dst space for index tiles and spills when many distinct operands must be unpacked together.
+    tile_limit = 128 if len(k.bufs) > 16 else 256
     for ax in reversed(k.upcastable_dims()):
-      if k.upcast_size() >= 256: break
+      if k.upcast_size() >= tile_limit: break
       if not isinstance(n := k.full_shape[ax], int): continue
-      max_sz = min(16 if k.ren.devectorize else 256, 256 // k.upcast_size())
+      max_sz = min(16 if k.ren.devectorize else 256, tile_limit // k.upcast_size())
       for sz in (256, 128, 64, 32, 16):
         if sz <= max_sz and n % sz == 0:
           k.apply_opt(Opt(OptOps.SPLIT, ax, (sz, AxisType.UPCAST)))
@@ -64,7 +66,7 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
     for _ in range(2):
       lim = workers if g0 == 1 else min(10, workers // g0)
       if lim <= 1: break
-      for ax in k.axes_of(AxisType.WEAK):
+      for ax in k.axes_of(AxisType.WEAK, reduce=False):
         if isinstance(n := k.full_shape[ax], int) and n > 1:
           g = next((d for d in range(min(n, lim), 0, -1) if n % d == 0), 1)
           if g > 1:

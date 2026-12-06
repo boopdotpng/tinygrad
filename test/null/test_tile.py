@@ -140,7 +140,9 @@ class TestTiledStorage(unittest.TestCase):
 
   def test_tt_wmma(self):
     NullDev = Device.get_class("NULL")
+    from tinygrad.renderer import tc
     ren = TTRenderer(Target("TT", arch="p150a"))
+    ren.tensor_cores = tc.tt_bh  # exercise candidate selection independently of native WMMA firmware support
     def opt_sink(fn, allow_tf32=0):
       with patch.object(NullDev, "tile_shape", (16, 16)), Context(ALLOW_TF32=allow_tf32):
         lin = fn().schedule_linear()

@@ -162,8 +162,6 @@ def li_f32_words(rd:int, bits:int, is_int:bool=False) -> list[UOp]:
 
 # ---- Native SFPU transcendental & THREEFRY instruction sequences ----
 
-_EXP2_C = (8.261738240896859e-08, 3.4287990201185546e-15, 8.850191950872462e-23, 2.7115176572861316e-30)
-
 def _emit_recip(w:list[UOp], x:int, t0:int, t1:int, t2:int):
   w.append(ins(tensix.SFPARECIP, src=x, dest=t0))
   w.append(ins(tensix.SFPMAD, a=x, b=t0, c=tensix.LReg.ONE, dest=t1, mode=1))
@@ -193,29 +191,31 @@ def _emit_rsqrt(w:list[UOp], x:int, v:int, y:int, t:int, c1:int, c2:int, half:in
   w.append(ins(tensix.SFPMAD, a=t, b=v, c=y, dest=x))
 
 def _emit_exp2(w:list[UOp], x:int, t0:int, t1:int, t2:int, c4:int, c5:int, c6:int, c7:int):
-  # Exact 2^x on FP32 via bias-add + integer/frac split + 4-term Horner (coeffs c4..c7 hoisted out of replay loop)
-  w.extend(li_f32_words(c4, _f32_bits(127.0)))
-  w.extend(li_f32_words(c5, _f32_bits(_EXP2_C[2])))
-  w.extend(li_f32_words(c6, _f32_bits(_EXP2_C[1])))
-  w.extend(li_f32_words(c7, _f32_bits(_EXP2_C[0])))
-  w.append(ins(tensix.SFPADD, a=tensix.LReg.ONE, b=x, c=c4, dest=t2))
-  w.extend(li_f32_words(t0, _f32_bits(255.0)))
-  w.append(ins(tensix.SFPSWAP, src=t0, dest=t2, mode=1))
-  w.append(ins(tensix.SFPEXEXP, src=t2, dest=t0))
-  w.append(ins(tensix.SFPEXMAN, src=t2, dest=x, mode=0))
-  w.append(ins(tensix.SFPSHFT, src=t0, dest=x, mode=0))
-  w.append(ins(tensix.SFPEXMAN, src=x, dest=t0, mode=1))
-  w.append(ins(tensix.SFPCAST, src=t0, dest=t0))
-  w.extend(li_f32_words(t1, _f32_bits(_EXP2_C[3])))
-  w.append(ins(tensix.SFPMAD, a=t0, b=t1, c=c5, dest=t1))
-  w.append(ins(tensix.SFPMAD, a=t1, b=t0, c=c6, dest=t1))
-  w.append(ins(tensix.SFPMAD, a=t1, b=t0, c=c7, dest=t1))
-  w.append(ins(tensix.SFPMAD, a=t1, b=t0, c=tensix.LReg.ONE, dest=t0))
-  w.append(ins(tensix.SFPENCC, imm=1, mode=2))
-  w.append(ins(tensix.SFPSETCC, src=t2, mode=0))
-  w.append(ins(tensix.SFPMOV, src=tensix.LReg.ZERO, dest=x))
-  w.append(ins(tensix.SFPENCC, imm=0, mode=2))
-  w.append(ins(tensix.SFPSETEXP, src=t0, dest=x, mode=2))
+  # Round x to an integer using a float with unit-spaced significands. Subtract the rounded value
+  # from the original x to retain small residuals near zero, where sinh subtracts two exponentials.
+  w.extend(li_f32_words(c4,_f32_bits(1.5*2**23)))
+  w.append(ins(tensix.SFPADD,a=tensix.LReg.ONE,b=x,c=c4,dest=t0))
+  w.append(ins(tensix.SFPMAD,a=tensix.LReg.ONE,b=t0,c=c4,dest=t1,mode=2))
+  w.append(ins(tensix.SFPMAD,a=tensix.LReg.ONE,b=x,c=t1,dest=t1,mode=2))
+  w.append(ins(tensix.SFPSHFT,imm=23,src=t0,dest=t0,mode=5))
+  coeffs = (0.69314718056,0.24022650696,0.05550410866,0.00961812911,0.00133335581,0.00015403530)
+  w.extend(li_f32_words(t2,_f32_bits(coeffs[-1])))
+  for c in reversed(coeffs[:-1]):
+    w.extend(li_f32_words(c5,_f32_bits(c)))
+    w.append(ins(tensix.SFPMAD,a=t2,b=t1,c=c5,dest=t2))
+  w.append(ins(tensix.SFPMAD,a=t2,b=t1,c=tensix.LReg.ONE,dest=t2))
+  w.append(ins(tensix.SFPIADD,src=t0,dest=t2,mode=4))
+  w.extend(li_f32_words(c6,_f32_bits(128.0)))
+  w.extend(li_f32_words(c7,_f32_bits(-126.0)))
+  w.append(ins(tensix.SFPENCC,imm=1,mode=2))
+  w.append(ins(tensix.SFPLE,src=x,dest=c6,mode=1))
+  w.extend(li_f32_words(t2,_f32_bits(float("inf"))))
+  w.append(ins(tensix.SFPENCC,imm=0,mode=2))
+  w.append(ins(tensix.SFPENCC,imm=1,mode=2))
+  w.append(ins(tensix.SFPGT,src=x,dest=c7,mode=1))
+  w.append(ins(tensix.SFPMOV,src=tensix.LReg.ZERO,dest=t2))
+  w.append(ins(tensix.SFPENCC,imm=0,mode=2))
+  w.append(ins(tensix.SFPMOV,src=t2,dest=x))
 
 def _emit_log2(w:list[UOp], x:int, t0:int, t1:int, t2:int, c4:int, c5:int, c6:int):
   # log2(x) = exp + log2(m), m in [1, 2), u = (m - 1) / (m + 1), log2(m) = (2/ln2) * u * (1 + u^2/3 + u^4/5 + u^6/7)
@@ -309,12 +309,14 @@ class SFPUOps(FastEnum):
   LOAD = auto(); STORE = auto(); LOADI = auto(); MOV = auto()
   FADD = auto(); FSUB = auto(); FMUL = auto(); FMAD = auto(); FNEG = auto(); FMAX = auto()
   IADD = auto(); ISUB = auto(); AND = auto(); OR = auto(); XOR = auto(); SHL = auto(); SHR = auto(); SAR = auto()
+  MUL_LO = auto(); MUL_HI = auto(); VSHL = auto(); VSAR = auto()
+  IDIV = auto(); IREM = auto(); UDIV = auto(); UREM = auto()
   THREEFRY_LO = auto(); THREEFRY_HI = auto()
   TOTAL_LT = auto(); ABS = auto(); WHERE = auto()
   CAST_I2F = auto(); CAST_F2I = auto(); ROUND_F16 = auto(); ROUND_BF16 = auto()
   RECIP = auto(); EXP2 = auto(); LOG2 = auto(); SQRT = auto(); SIN = auto()
 
-_TWO_ADDR = {SFPUOps.IADD, SFPUOps.ISUB, SFPUOps.AND, SFPUOps.OR, SFPUOps.XOR, SFPUOps.FMAX}
+_TWO_ADDR = {SFPUOps.VSHL, SFPUOps.VSAR, SFPUOps.IADD, SFPUOps.ISUB, SFPUOps.AND, SFPUOps.OR, SFPUOps.XOR, SFPUOps.FMAX}
 _FIXED_REGS = {SFPUOps.RECIP:4, SFPUOps.EXP2:8, SFPUOps.LOG2:7, SFPUOps.SQRT:8, SFPUOps.SIN:7, SFPUOps.CAST_F2I:4}
 
 class SFPULinearContext(LinearContext):
@@ -443,6 +445,10 @@ def sfpu_unary(x:UOp, op:SFPUOps) -> UOp:
   mag = UOp.ins(SFPUOps.ABS, (a,), dtypes.float32)
   inf = _sfpu_const_uop(UOp.const(float("inf"), dtypes.float32))
   def lt(a:UOp,b:UOp): return UOp.ins(SFPUOps.TOTAL_LT, (a,b), dtypes.bool)
+  if op is SFPUOps.RECIP:
+    sign = _binary(SFPUOps.AND,a,0x80000000)
+    ret = select(lt(mag,inf),ret,sign)
+    ret = select(lt(L_ZERO,mag),ret,_binary(SFPUOps.OR,sign,0x7f800000))
   if op is SFPUOps.LOG2:
     # A subnormal represents its integer significand times 2^-149.
     sub = lt(mag,_bits(0x00800000))
@@ -471,6 +477,35 @@ def _cast_int_float(x:UOp, a:UOp) -> UOp:
   if x.dtype.itemsize == 2: return UOp.ins(SFPUOps.ROUND_BF16 if x.dtype is dtypes.bfloat16 else SFPUOps.ROUND_F16, (value,), x.dtype)
   return UOp.ins(SFPUOps.MOV,(value,),x.dtype)
 
+def _int_mul(x:UOp) -> UOp:
+  a,b = map(_op_src,x.src)
+  # MUL24 returns either 23-bit half of a 23x23 product. The two cross products supply bits 23..31.
+  upper = _binary(SFPUOps.MUL_HI,a,b)
+  for hi,lo in ((a,b),(b,a)): upper = _binary(SFPUOps.IADD,upper,_binary(SFPUOps.MUL_LO,_shift(hi,-23),lo))
+  return UOp.ins(SFPUOps.OR,(_binary(SFPUOps.MUL_LO,a,b),_shift(upper,23)),x.dtype)
+
+def _narrow_cast(x:UOp,a:UOp) -> UOp:
+  bits = 8*x.dtype.itemsize
+  v = _op_src(a)
+  if bits < 32:
+    v = UOp.ins(SFPUOps.SAR if x.dtype in dtypes.sints else SFPUOps.SHR,(_shift(v,32-bits),_cc(32-bits)),x.dtype)
+  return UOp.ins(SFPUOps.MOV,(v,),x.dtype)
+
+def _int_shift(x:UOp) -> UOp:
+  a,c = x.src
+  left, signed = x.op is Ops.SHL, x.dtype in dtypes.sints
+  if _is_const_leaf(c):
+    return UOp.ins(SFPUOps.SHL if left else SFPUOps.SAR if signed else SFPUOps.SHR,(_op_src(a),_cc(_imm_val(c)&31)),x.dtype)
+  shift = _binary(SFPUOps.AND,c,31)
+  return UOp.ins(SFPUOps.VSAR if signed and not left else SFPUOps.VSHL,(_op_src(a),shift if left else _binary(SFPUOps.ISUB,0,shift)),x.dtype)
+
+def _trunc(x:UOp) -> UOp:
+  a = _op_src(x.src[0])
+  small = _lt(_binary(SFPUOps.AND,a,0x7fffffff),_f32_bits(2**23))
+  integer = UOp.ins(SFPUOps.CAST_F2I,(a,),dtypes.int32)
+  truncated = UOp.ins(SFPUOps.CAST_I2F,(integer,),x.dtype)
+  return UOp.ins(SFPUOps.WHERE,(small,_binary(SFPUOps.OR,truncated,_binary(SFPUOps.AND,a,0x80000000)),a),x.dtype)
+
 _SFPU_ISEL = PatternMatcher([
   (UPat(Ops.CALL, name="x"), lambda x: x.replace(src=(x.body, *map(_op_src, x.src_without_body)))
    if x.body.arg.code in (SFPUOps.THREEFRY_LO, SFPUOps.THREEFRY_HI) and any(_is_const_leaf(s) for s in x.src_without_body) else None),
@@ -484,23 +519,26 @@ _SFPU_ISEL = PatternMatcher([
   (UPat(Ops.NEG, dtypes.floats, name="x"), lambda x: UOp.ins(SFPUOps.FNEG, (_op_src(x.src[0]),), x.dtype)),
   (UPat(Ops.MAX, dtypes.floats, name="x"), lambda x: UOp.ins(SFPUOps.FMAX, tuple(map(_op_src, x.src)), x.dtype)),
   # Transcendentals
-  (UPat(Ops.RECIP, dtypes.floats, name="x"), lambda x: UOp.ins(SFPUOps.RECIP, (_op_src(x.src[0]),), x.dtype)),
+  (UPat(Ops.RECIP, dtypes.floats, name="x"), lambda x: sfpu_unary(x.src[0], SFPUOps.RECIP)),
   (UPat(Ops.EXP2, dtypes.floats, name="x"), lambda x: sfpu_unary(x.src[0], SFPUOps.EXP2)),
   (UPat(Ops.LOG2, dtypes.floats, name="x"), lambda x: sfpu_unary(x.src[0], SFPUOps.LOG2)),
   (UPat(Ops.SQRT, dtypes.floats, name="x"), lambda x: sfpu_unary(x.src[0], SFPUOps.SQRT)),
   (UPat(Ops.SIN, dtypes.floats, name="x"), lambda x: UOp.ins(SFPUOps.SIN, (_op_src(x.src[0]),), x.dtype)),
+  (UPat(Ops.TRUNC, name="x"), _trunc),
+  (UPat(Ops.MUL, dtypes.ints, name="x"), _int_mul),
+  (UPat(Ops.NEG, dtypes.ints, name="x"), lambda x: UOp.ins(SFPUOps.ISUB,(L_ZERO,_op_src(x.src[0])),x.dtype)),
+  (UPat(Ops.MAX, dtypes.ints, src=(UPat.var("a"),UPat.var("b"))), lambda a,b: (a<b).where(b,a)),
+  (UPat(Ops.CAST, dtypes.ints, src=(UPat.var("a", dtypes.ints),), name="x"), _narrow_cast),
+  (UPat((Ops.TRUNCDIV,Ops.TRUNCMOD), dtypes.ints, name="x"), lambda x: UOp.ins(
+    {(True,True):SFPUOps.IDIV,(True,False):SFPUOps.IREM,(False,True):SFPUOps.UDIV,(False,False):SFPUOps.UREM}[
+      x.dtype in dtypes.sints,x.op is Ops.TRUNCDIV],tuple(map(_op_src,x.src)),x.dtype)),
   # Int32 / bitwise
   (UPat(Ops.ADD, dtypes.ints, name="x"), lambda x: UOp.ins(SFPUOps.IADD, tuple(map(_op_src, x.src)), x.dtype)),
   (UPat(Ops.SUB, dtypes.ints, name="x"), lambda x: UOp.ins(SFPUOps.ISUB, tuple(map(_op_src, x.src)), x.dtype)),
   (UPat(Ops.AND, dtypes.ints+(dtypes.bool,), name="x"), lambda x: UOp.ins(SFPUOps.AND, tuple(map(_op_src, x.src)), x.dtype)),
   (UPat(Ops.OR, dtypes.ints+(dtypes.bool,), name="x"), lambda x: UOp.ins(SFPUOps.OR, tuple(map(_op_src, x.src)), x.dtype)),
   (UPat(Ops.XOR, dtypes.ints+(dtypes.bool,), name="x"), lambda x: UOp.ins(SFPUOps.XOR, tuple(map(_op_src, x.src)), x.dtype)),
-  (UPat(Ops.SHL, dtypes.ints, src=(UPat.var("a"), UPat.var("c"))), lambda a, c:
-   UOp.ins(SFPUOps.SHL, (_op_src(a), _cc(_imm_val(c) & 31)), a.dtype) if _is_const_leaf(c) else None),
-  (UPat(Ops.SHR, dtypes.uints, src=(UPat.var("a"), UPat.var("c"))), lambda a, c:
-   UOp.ins(SFPUOps.SHR, (_op_src(a), _cc(_imm_val(c) & 31)), a.dtype) if _is_const_leaf(c) else None),
-  (UPat(Ops.SHR, dtypes.sints, src=(UPat.var("a"), UPat.var("c"))), lambda a, c:
-   UOp.ins(SFPUOps.SAR, (_op_src(a), _cc(_imm_val(c) & 31)), a.dtype) if _is_const_leaf(c) else None),
+  (UPat((Ops.SHL,Ops.SHR), dtypes.ints, name="x"), _int_shift),
   # Comparisons & select
   (UPat((Ops.CMPLT, Ops.CMPEQ, Ops.CMPNE), name="x"), ieee_compare),
   (UPat(Ops.CAST, dtypes.bool, src=(UPat.var("x", dtypes.floats),)), lambda x: ieee_compare(x.ne(0))),
@@ -517,21 +555,69 @@ _SFPU_ISEL = PatternMatcher([
   (UPat(Ops.BITCAST, src=(UPat.var("a"),),name="x"), _bitcast),
 ])
 
+def _emit_div(w:list[UOp], op:SFPUOps):
+  signed = op in (SFPUOps.IDIV,SFPUOps.IREM)
+  quotient = op in (SFPUOps.IDIV,SFPUOps.UDIV)
+  def emit(fn,**kw): w.append(ins(fn,**kw))
+  def negate_if_negative(r:int,sign:int):
+    emit(tensix.SFPENCC,imm=1,mode=2)
+    emit(tensix.SFPSETCC,src=sign,mode=0)
+    emit(tensix.SFPIADD,src=tensix.LReg.ZERO,dest=r,mode=6)
+    emit(tensix.SFPENCC,imm=0,mode=2)
+  if signed:
+    emit(tensix.SFPMOV,src=0,dest=7)
+    if quotient: emit(tensix.SFPXOR,src=1,dest=7)
+    negate_if_negative(0,0)
+    negate_if_negative(1,1)
+  emit(tensix.SFPMOV,src=tensix.LReg.ZERO,dest=2)  # remainder
+  for _ in range(32):
+    emit(tensix.SFPSHFT,imm=(-31)&4095,src=0,dest=3,mode=5)
+    emit(tensix.SFPSHFT,imm=1,src=0,dest=0,mode=5)
+    emit(tensix.SFPSHFT,imm=1,src=2,dest=2,mode=5)
+    emit(tensix.SFPOR,src=3,dest=2)
+    # Borrow out of rem-divisor is the sign of (~rem & divisor) | (~(rem ^ divisor) & diff).
+    emit(tensix.SFPMOV,src=1,dest=3)
+    emit(tensix.SFPIADD,src=2,dest=3,mode=6)
+    emit(tensix.SFPNOT,src=2,dest=4)
+    emit(tensix.SFPAND,src=1,dest=4)
+    emit(tensix.SFPMOV,src=2,dest=5)
+    emit(tensix.SFPXOR,src=1,dest=5)
+    emit(tensix.SFPNOT,src=5,dest=5)
+    emit(tensix.SFPAND,src=3,dest=5)
+    emit(tensix.SFPOR,src=5,dest=4)
+    emit(tensix.SFPENCC,imm=1,mode=2)
+    emit(tensix.SFPSETCC,src=4,mode=0)
+    emit(tensix.SFPCOMPC)
+    emit(tensix.SFPMOV,src=3,dest=2)
+    emit(tensix.SFPIADD,imm=1,src=0,dest=0,mode=5)
+    emit(tensix.SFPENCC,imm=0,mode=2)
+  if not quotient: emit(tensix.SFPMOV,src=2,dest=0)
+  if signed: negate_if_negative(0,7)
+
 def _alloc_sfpu_vregs(ctx:SFPULinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
   op = x.body.arg.code
+  def release(result:UOp, pins:list[UOp]) -> tuple[UOp,list[UOp]]:
+    # Fixed LRegs only constrain the instruction itself. Later uses (including spill fills) may need two such results at once.
+    value = UOp.ins(SFPUOps.MOV,(result,),x.dtype,*vreg(next(ctx.vregs),x.dtype,LREGS))
+    return value,[*pins,result,value]
+  if op in (SFPUOps.IDIV,SFPUOps.IREM,SFPUOps.UDIV,SFPUOps.UREM):
+    pins = [UOp.ins(SFPUOps.MOV,(s,),x.dtype,*vreg(next(ctx.vregs),x.dtype,(r,))) for s,r in zip(x.src_without_body,LREGS)]
+    defs = flatten(vreg(next(ctx.vregs),x.dtype,(r,)) for r in LREGS)
+    ret = UOp.ins(op,tuple(pins),x.dtype,*defs)
+    return release(ret,pins)
   if op in (SFPUOps.THREEFRY_LO, SFPUOps.THREEFRY_HI):
     pins = [UOp.ins(SFPUOps.MOV, (_op_src(s),), dtypes.uint32, *vreg(next(ctx.vregs), dtypes.uint32, (r,)))
             for s,r in zip(x.src_without_body,LREGS)]
     output = L0 if op is SFPUOps.THREEFRY_LO else L1
     defs = flatten(vreg(next(ctx.vregs), dtypes.uint32, (r,)) for r in (output, *(r for r in LREGS[:7] if r is not output)))
     ret = UOp.ins(op, tuple(pins), dtypes.uint32, *defs)
-    return ret, pins+[ret]
+    return release(ret,pins)
   if op in _FIXED_REGS:
     pin0 = UOp.ins(SFPUOps.MOV, (x.src_without_body[0],), dtypes.float32, *vreg(next(ctx.vregs), dtypes.float32, (L0,)))
     out_def = vreg(next(ctx.vregs), x.dtype, (L0,))
     clobs = flatten(vreg(next(ctx.vregs), dtypes.float32, (LREGS[i],)) for i in range(1, _FIXED_REGS[op]))
     ret = UOp.ins(op, (pin0,), x.dtype, *out_def, *clobs)
-    return ret, [pin0, ret]
+    return release(ret,[pin0])
   defs = list(regs(x, ctx.ren))
   if x.dtype is not dtypes.void and vdef(x, ctx.ren) is None:
     defs = list(vreg(next(ctx.vregs), x.dtype, LREGS))
@@ -551,6 +637,14 @@ def compile_sfpu_dag(sink:UOp, spill_base_row:int=240, spill_rows:int=16) -> lis
   lin_ctx = SFPULinearContext(ren, lst, spill_base_row=spill_base_row, spill_rows=spill_rows)
   lst = line_rewrite(lst, _PRE_SFPU_REGALLOC, lin_ctx)
   regalloc_ctx = LinearScanRegallocContext(lin_ctx, lst, ren)
+  # Spill words live for one footprint. Reuse each word once its virtual register has had its final read.
+  ends:list[int] = []
+  for v in sorted(regalloc_ctx.spills,key=lambda v: regalloc_ctx.live_range[v][0]):
+    lifetime = regalloc_ctx.live_range[v]
+    slot = next((i for i,end in enumerate(ends) if end < lifetime[0]),len(ends))
+    if slot == len(ends): ends.append(lifetime[-1])
+    else: ends[slot] = lifetime[-1]
+    regalloc_ctx.spills[v] = spill_base_row + slot*spill_rows
   lst = line_rewrite(lst, pm_regalloc_rewrite, regalloc_ctx)
 
   def lno(u:UOp) -> int:
@@ -604,6 +698,12 @@ def compile_sfpu_dag(sink:UOp, spill_base_row:int=240, spill_rows:int=16) -> lis
       if rd != ra: w.append(ins(tensix.SFPMOV, src=ra, dest=rd))
       fn = {SFPUOps.AND: tensix.SFPAND, SFPUOps.OR: tensix.SFPOR, SFPUOps.XOR: tensix.SFPXOR}[op]
       w.append(ins(fn, src=rb, dest=rd))
+    elif op in (SFPUOps.MUL_LO,SFPUOps.MUL_HI):
+      w.append(ins(tensix.SFPMUL24,a=lno(srcs[0]),b=lno(srcs[1]),c=tensix.LReg.ZERO,dest=lno(u),mode=int(op is SFPUOps.MUL_HI)))
+    elif op in (SFPUOps.VSHL,SFPUOps.VSAR):
+      if lno(u) != lno(srcs[0]): w.append(ins(tensix.SFPMOV,src=lno(srcs[0]),dest=lno(u)))
+      w.append(ins(tensix.SFPSHFT,src=lno(srcs[1]),dest=lno(u),mode=2 if op is SFPUOps.VSAR else 0))
+    elif op in (SFPUOps.IDIV,SFPUOps.IREM,SFPUOps.UDIV,SFPUOps.UREM): _emit_div(w,op)
     elif op is SFPUOps.SHL: w.append(ins(tensix.SFPSHFT, imm=_imm_val(srcs[1]), src=lno(srcs[0]), dest=lno(u), mode=5))
     elif op is SFPUOps.SHR: w.append(ins(tensix.SFPSHFT, imm=(-_imm_val(srcs[1])) & 0xFFF, src=lno(srcs[0]), dest=lno(u), mode=5))
     elif op is SFPUOps.SAR: w.append(ins(tensix.SFPSHFT, imm=(-_imm_val(srcs[1])) & 0xFFF, src=lno(srcs[0]), dest=lno(u), mode=7))

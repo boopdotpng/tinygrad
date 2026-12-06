@@ -199,7 +199,28 @@ class RV32LinearContext(LinearContext):
     uses_tp = any(u.op is Ops.CALL and u.body.arg.code is RVOps.TT_PUSH_REG for u in uops)
     if S0 in used: before.append(UOp.ins(RVOps.MOV, (A0,), dtypes.uint32, S0))
     if self.stack_size > 0:
-      sz = (self.stack_size + 15) & ~15
+      # The allocator assigns a fresh word to each spilled virtual register. Reuse those words
+      # after the final fill, keeping a value live through backedges that may read it again.
+      access = {i:_imm_val(u.src_without_body[-1]) for i,u in enumerate(uops)
+                if u.op is Ops.CALL and u.body.arg.code in (RVOps.LW,RVOps.SW) and u.src_without_body[0] is SP}
+      intervals:dict[int,list[int]] = {}
+      for i,slot in access.items(): intervals.setdefault(slot,[i,i])[1] = i
+      starts = {r:i for i,r in enumerate(uops) if r.op is Ops.RANGE}
+      for i,u in enumerate(uops):
+        if u.op in (Ops.END,Ops.BACKEDGE):
+          for lr in intervals.values():
+            if lr[0] < starts[u.src[1]] <= lr[1] < i: lr[1] = i
+      ends:list[int] = []
+      offsets:dict[int,int] = {}
+      for slot,(first,last) in intervals.items():
+        pos = next((j for j,end in enumerate(ends) if end < first),len(ends))
+        if pos == len(ends): ends.append(last)
+        else: ends[pos] = last
+        offsets[slot] = pos*4
+      for i,slot in access.items():
+        u = uops[i]
+        uops[i] = u.replace(src=(*u.src[:-1],_cc(offsets[slot])))
+      sz = (4*len(ends) + 15) & ~15
       before.append(UOp.ins(RVOps.ADDI, (SP, _cc(-sz)), dtypes.uint32, SP))
     if uses_gp or GP in used: before.append(UOp.ins(RVOps.LI, (_cc(GP_BASE),), dtypes.uint32, GP))
     if uses_tp or TP in used: before.append(UOp.ins(RVOps.LI, (_cc(hw.INSTRN_BUF),), dtypes.uint32, TP))
@@ -320,6 +341,12 @@ class RV32Renderer(ISARenderer):
         rd, rs1 = self._regno(u), self._regno(srcs[0])
         if rd != rs1: items.append(("words", [int(rv32.addi(rd=rd, rs1=rs1, imm=0))]))
       elif op in _R_ENC: items.append(("words", [int(_R_ENC[op](rd=self._regno(u), rs1=self._regno(srcs[0]), rs2=self._regno(srcs[1])))]))
+      elif op is RVOps.ADDI and not _fits12(imm:=_imm_val(srcs[1])):
+        items.append(("words",[*rv_li_words(5,imm),rv32.add(rd=self._regno(u),rs1=self._regno(srcs[0]),rs2=5)]))
+      elif op in _LOADS|_STORES and not _fits12(imm:=_imm_val(srcs[-1])):
+        hi,lo = _split_addr(imm)
+        mem = _LOADS[op](rd=self._regno(u),rs1=5,imm=lo) if op in _LOADS else _STORES[op](rs2=self._regno(srcs[1]),rs1=5,imm=lo)
+        items.append(("words",[rv32.lui(rd=5,imm=hi),rv32.add(rd=5,rs1=5,rs2=self._regno(srcs[0])),mem]))
       elif op in _I_ENC: items.append(("words", [int(_I_ENC[op](rd=self._regno(u), rs1=self._regno(srcs[0]), imm=_imm_val(srcs[1])))]))
       elif op in _SH_ENC: items.append(("words", [int(_SH_ENC[op](rd=self._regno(u), rs1=self._regno(srcs[0]), shamt=_imm_val(srcs[1])))]))
       elif op in _LOADS: items.append(("words", [int(_LOADS[op](rd=self._regno(u), rs1=self._regno(srcs[0]), imm=_imm_val(srcs[1])))]))

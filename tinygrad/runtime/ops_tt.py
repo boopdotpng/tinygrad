@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, mmap, struct, time, errno, pathlib
+import os, mmap, struct, time, errno, pathlib, gc
 from dataclasses import replace
 from tinygrad.codegen.hcq2 import HWQueue, to_name, patch, pack_args, make_program, unwrap_view, get_time_ms
 from tinygrad.uop.ops import UOp, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
@@ -133,6 +133,7 @@ class TTAllocator(Allocator['TTDevice']):
     try: return BufferStorage(self.dev.iface.pin(*region), region)
     except OSError as e:
       if e.errno != errno.ENOSPC: raise
+      gc.collect()
       buf.allocator.free_cache() # the freed buffers it keeps for reuse stay pinned
       return BufferStorage(self.dev.iface.pin(*region), region)
   def _unmap(self, mapping:BufferStorage): self.dev.iface.unpin(*mapping.meta)

@@ -123,7 +123,7 @@ def _push_pad_undef(w:UOp) -> UOp|None:
     if any(S[i] > x.shape[i] and x.marg[i][0] == 0 and x.shape[i] < src.shape[i] for i in range(len(S))):
       new_shrink = tuple((0, min(int(ns), int(full))) if (ns > sz and o == 0 and sz < full) else (o, sz)
                          for (o, sz), ns, full in zip(x.marg, S, src.shape))
-      shrunk = src.shrink(new_shrink)
+      shrunk = src._mop(Ops.SHRINK, new_shrink)
       return pad_undef(shrunk, S) if shrunk.shape != S else shrunk
   # 2. Push through EXPAND (leading axes are broadcast, pad only the unexpanded suffix)
   if x.op is Ops.EXPAND:
@@ -143,7 +143,8 @@ def _push_pad_undef(w:UOp) -> UOp|None:
       return pad_undef(x.src[0], tuple(in_S)).reshape(S)
   # 5. Push through safe elementwise ALU and CAST/BITCAST (same-width)
   if x.op in _SAFE_PAD_ALU or x.op is Ops.CAST or (x.op is Ops.BITCAST and x.dtype.itemsize == x.src[0].dtype.itemsize):
-    return x.replace(src=tuple(_pad_operand(s, S) for s in x.src))
+    padded = x.replace(src=tuple(_pad_operand(s, S) for s in x.src))
+    return padded if padded.shape == S else None
   # 6. Push through non-reduced axes of REDUCE
   if x.op is Ops.REDUCE and x.arg[1] > 0:
     n = x.arg[1]

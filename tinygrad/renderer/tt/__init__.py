@@ -2,7 +2,6 @@ import struct
 from dataclasses import dataclass
 from tinygrad.dtype import DType, dtypes
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
-from tinygrad.renderer import tc
 from tinygrad.renderer.x86 import ISARenderer
 
 # a program is the code of the five RISCs of a Tensix core, each runs its own with the kernel args in its launch slot (16 x u64)
@@ -39,7 +38,6 @@ class TTRenderer(ISARenderer):
   devectorize = False
   has_local = False
   global_max = (138, 10, 1)
-  tensor_cores = tc.tt_bh
   code_for_op = {x: lambda: None for x in (
     Ops.ADD, Ops.SUB, Ops.MUL, Ops.NEG, Ops.MAX, Ops.RECIP, Ops.EXP2, Ops.LOG2, Ops.SQRT, Ops.SIN,
     Ops.THREEFRY, Ops.CMPLT, Ops.CMPEQ, Ops.CMPNE, Ops.AND, Ops.OR, Ops.XOR, Ops.SHL, Ops.SHR, Ops.TRUNCDIV, Ops.TRUNCMOD,

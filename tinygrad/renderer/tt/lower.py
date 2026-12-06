@@ -1,7 +1,7 @@
 # flake8: noqa: E702
 """Stage tiled loads, computation, and stores into synchronized firmware role graphs."""
 from __future__ import annotations
-import itertools
+import itertools, math
 from dataclasses import dataclass, replace
 from functools import cached_property, lru_cache
 from tinygrad.dtype import AddrSpace, DType, dtypes
@@ -96,6 +96,19 @@ class TileAccess:
 def _const_int(u:UOp) -> int|None:
   while u.op is Ops.CAST: u = u.src[0]
   return int(u.arg) if u.op is Ops.CONST else None
+
+def _is_divisible(u:UOp, d:int) -> bool:
+  if d <= 1: return True
+  while u.op in (Ops.CAST, Ops.AFTER): u = u.src[0]
+  if u.op is Ops.CONST: return int(u.arg) % d == 0
+  if u.op is Ops.ADD: return all(_is_divisible(s, d) for s in u.src)
+  if u.op is Ops.SUB: return all(_is_divisible(s, d) for s in u.src)
+  if u.op is Ops.SHL and (sh := _const_int(u.src[1])) is not None:
+    return (1 << sh) % d == 0 or _is_divisible(u.src[0], d // math.gcd(d, 1 << sh))
+  if u.op is Ops.MUL: return any((c := _const_int(s)) is not None and (c % d == 0 or _is_divisible(u.src[1 - i], d // math.gcd(d, abs(c))))
+                                 for i, s in enumerate(u.src))
+  if u.op is Ops.WHERE: return _is_divisible(u.src[1], d) and _is_divisible(u.src[2], d)
+  return u.divides(d) is not None
 
 def _direct_upcasts(u:UOp, up_set:set[UOp]) -> list[UOp]:
   out, seen, stack = [], set(), [u]
@@ -256,7 +269,7 @@ def plan_tiles(st:UOp, rings:ByteRings, uid:itertools.count, guards:tuple[UOp,..
     try: base, bc, chunk, rows, stride, canon = _analyze_index(idx, upcasts, order)
     except NotImplementedError: base, bc, chunk, rows, stride, canon = _cc(0), False, 0, 0, 0, order or upcasts
     # Rows can go directly into packed L1 when both ends have the same low address bits on every DMA.
-    aligned = base.divides(64 // mem.dtype.itemsize) is not None or ((base * _cc(mem.dtype.itemsize)) & _cc(63)).simplify().vmax == 0
+    aligned = _is_divisible(base, 64 // mem.dtype.itemsize) or ((base * _cc(mem.dtype.itemsize)) & _cc(63)).simplify().vmax == 0
     staged_dtype = mem.dtype.itemsize == 1
     if idx.op_in_backward_slice_with_self(Ops.LOAD): bc,rows = False,0
     if (bc and tile_elems > 1) or len(u.src) > (2 if u.op is Ops.STORE else 1) or not aligned or staged_dtype or (

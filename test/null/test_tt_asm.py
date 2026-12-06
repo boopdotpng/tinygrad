@@ -304,6 +304,13 @@ class TestTTProgram(unittest.TestCase):
     plan = plan_tiles(st, ByteRings(), itertools.count(10))
     self.assertEqual((plan.batch, plan.total_batches, plan.out_ring.slot_bytes), (4, 2, 4096))
     self.assertEqual(next(iter(plan.in_rings.values())).slot_bytes, 4096)
+    # Shift-lowered power-of-two bases (gidx0 << 11) + (tile << 8) must still prove 64B alignment and batch=4!
+    gidx = UOp(Ops.SPECIAL, src=(UOp.cconst(128, dtypes.int32),), arg="gidx0")
+    shl_idx = (gidx << UOp.cconst(11, dtypes.int32)) + (tile << UOp.cconst(8, dtypes.int32)) + lane
+    out2, inp2 = (UOp.param(i, dtypes.float32, 128 * 2048) for i in range(2))
+    plan2 = plan_tiles(out2.index(shl_idx).store(inp2.index(shl_idx).load() + 1), ByteRings(), itertools.count(20))
+    self.assertEqual((plan2.out_acc.strided_rows, plan2.batch), (1, 4))
+    self.assertEqual(next(iter(plan2.in_accs.values())).strided_rows, 1)
 
   def test_integer_only_subword_dma(self):
     from tinygrad.dtype import dtypes

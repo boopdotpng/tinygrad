@@ -7,7 +7,7 @@ from tinygrad.device import BufferStorage, BufferSpec, Buffer, Allocator, Compil
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import round_up, getenv, fetch, pluralize, unwrap
 from tinygrad.renderer.tt import TTRenderer, MAX_ARGS
-from tinygrad.runtime.autogen.tt import isa
+from tinygrad.runtime.autogen.tt import rv32
 from tinygrad.runtime.support.memory import MMIOInterface, TLSFAllocator
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices
 from tinygrad.codegen.hcq2 import get_call_kernel_args
@@ -89,11 +89,12 @@ class TTQueue(HWQueue): # the CP and the DMA core take the same 64 byte packets,
   def exec(self, call:UOp, prg:UOp):
     if len(args:=get_call_kernel_args(call, prg, self.devs)) > MAX_ARGS: raise RuntimeError(f"a TT program takes {MAX_ARGS} args, got {len(args)}")
     kernargs = UOp(Ops.LINEAR, src=tuple(pack_args([(8 * i, a) for i, a in enumerate(args)], 8 * MAX_ARGS)), arg="kernargs")
-    (n, gy, gz), _ = prg.arg.launch_dims(call)
-    assert gy == gz == 1 and isinstance(n, int), f"unsupported TT launch dims {(n, gy, gz)}: a launch is the first n workers"
+    (gx, gy, gz), _ = prg.arg.launch_dims(call)
+    assert gz == 1 and isinstance(gx, int) and isinstance(gy, int) and gy <= GRID_ROWS, f"unsupported TT launch dims {(gx, gy, gz)}"
     lib = patch(make_program(prg, len(image:=prg.src[3].arg), self.devs[0]), [], image)
-    # the CP fetches the program into its L1, and the first n workers, column-major over the whole grid, run it
-    self.pkt(PKT_EXEC, EXEC_FETCH, CP_KERNELS, len(image), kernargs.getaddr(self.devs), n << 8 | GRID_ROWS, 8 * MAX_ARGS, lib.getaddr(self.devs))
+    # the CP fetches the program into its L1, and the first gx*gy workers (gy rows/col, or GRID_ROWS for 1D) run it
+    self.pkt(PKT_EXEC, EXEC_FETCH, CP_KERNELS, len(image), kernargs.getaddr(self.devs), (gx * gy) << 8 | (GRID_ROWS if gy == 1 else gy),
+             8 * MAX_ARGS, lib.getaddr(self.devs))
 
   def submit(self, cmdbuf:UOp) -> UOp:
     base, off = unwrap_view(cmdbuf)
@@ -204,11 +205,11 @@ class KMDIface:
       for base, name in images:
         image = firmware(name)
         self.at(core, base)[:len(image)] = image
-      self.write32(core, 0, isa.jal(imm=images[0][0]))
+      self.write32(core, 0, rv32.jal(imm=images[0][0]))
       self.write32(core, SOFT_RESET, RESET_ALL & ~RESET_BRISC)
       self.wait_for(core, READY)
     worker = bytearray(WORKER_FW_BASE)
-    struct.pack_into("<I", worker, 0, isa.jal(imm=WORKER_FW_BASE))
+    struct.pack_into("<I", worker, 0, rv32.jal(imm=WORKER_FW_BASE))
     struct.pack_into(f"<{len(DRAM_PORT_COORDS)}H", worker, DRAM_PORTS, *DRAM_PORT_COORDS)
     worker += firmware(f"worker_c{self.cols}_b{b}")
     for r in rects:

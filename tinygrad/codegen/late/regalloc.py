@@ -16,13 +16,13 @@ class LinearScanRegallocContext:
 
     # compute live ranges
     self.live_range: dict[UOp, list[int]] = {}
-    self.defs = [register_choices(u) for u in uops]
+    self.defs = [register_choices(u, ren) for u in uops]
     choices = {p:rs for defs in self.defs for p,rs in defs.items()}
     lr = self.live_range
     loops: dict[int, int] = {} # the interval of each loop, from its RANGE to the last uop that reads that RANGE
     for idx,u in reversed(list(enumerate(uops))):
       defs = tuple(self.defs[idx])
-      for v in defs + tuple(vdef(s) for s in dedup(u.src)):
+      for v in defs + tuple(vdef(s, ren) for s in dedup(u.src)):
         if v is not None: lr.setdefault(v, []).insert(0, idx)
       for v in defs:
         if (n:=max((e for s,e in loops.items() if s <= lr[v][-1] < e), default=None)): lr[v].append(n)
@@ -53,7 +53,7 @@ class LinearScanRegallocContext:
     for i,u in enumerate(uops):
       # allocate uses
       for s in u.src:
-        if (v:=vdef(s)) is None: continue
+        if (v:=vdef(s, ren)) is None: continue
         if v not in live: live[v] = fill(v, i)
         self.reals.setdefault(i, {})[v] = live[v]
 
@@ -65,7 +65,7 @@ class LinearScanRegallocContext:
             # two address instructions (src is reused by def) can only coalesce reused src.
             # reused src goes first to get priority in case of a tiebreak
             if ren.is_two_address(u) and j == 0:
-              uses = tuple(live.get(src) if (src:=vdef(s)) is not None else None for s in u.src_without_body)
+              uses = tuple(live.get(src) if (src:=vdef(s, ren)) is not None else None for s in u.src_without_body)
               cons = ((uses[0],) if uses[0] in cons else ()) + tuple(r for r in cons if r not in uses)
             live[v] = alloc(cons, i+1)
           self.reals.setdefault(i, {})[v] = live[v]
@@ -99,7 +99,7 @@ def regalloc_rewrite(ctx:LinearScanRegallocContext, x:UOp):
   nsrc = []
   for j,s in enumerate(x.src):
     # v here is the virtual defined by the original s as s is the rewritten version
-    if (v:=vdef(ctx.uops[i].src[j])) in ctx.reals.get(i, {}): nsrc.append(ctx.reals[i][v].cast(s.dtype))
+    if (v:=vdef(ctx.uops[i].src[j], ctx.ren)) in ctx.reals.get(i, {}): nsrc.append(ctx.reals[i][v].cast(s.dtype))
     else: nsrc.append(s)
   nx = x.replace(src=tuple(nsrc))
   if (defs:=ctx.defs[i]):

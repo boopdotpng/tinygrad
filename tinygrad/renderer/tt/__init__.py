@@ -1,9 +1,9 @@
 import struct
+from dataclasses import dataclass
+from tinygrad.dtype import DType, dtypes
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
-from tinygrad.helpers import panic
 from tinygrad.renderer import tc
 from tinygrad.renderer.x86 import ISARenderer
-from tinygrad.runtime.autogen.tt import isa
 
 # a program is the code of the five RISCs of a Tensix core, each runs its own with the kernel args in its launch slot (16 x u64)
 ROLES = ("brisc", "ncrisc", "trisc0", "trisc1", "trisc2")
@@ -23,20 +23,50 @@ def pack_program(code:dict[str, bytes], ctrl_bytes:int=0) -> bytes:
   if len(body) > MAX_CODE: raise RuntimeError(f"program of {len(body)} bytes does not fit the {MAX_CODE} bytes of L1 a worker runs programs from")
   return struct.pack(f"<6I{PROG_HDR-24}x", *offs, ctrl_bytes) + bytes(body)
 
+@dataclass(frozen=True)
+class Role:
+  name: str
+  ctrl_bytes: int
+
+def split_threefry(counter:UOp, key:UOp) -> UOp:
+  from tinygrad.renderer.tt.sfpu import SFPUOps
+  halves = tuple(w.cast(dtypes.uint32) for x in (counter, key) for w in (x, x >> 32))
+  lo, hi = (UOp.ins(op, halves, dtypes.uint32).cast(dtypes.uint64) for op in (SFPUOps.THREEFRY_LO, SFPUOps.THREEFRY_HI))
+  return lo | (hi << 32)
+
 class TTRenderer(ISARenderer):
   device = "TT"
+  devectorize = False
   has_local = False
-  global_max = (1, 0, 0)
+  global_max = (138, 10, 1)
   tensor_cores = tc.tt_bh
-  # TODO: lower tiled uops to the RV32 and Tensix instructions of the five RISCs via ISARenderer
-  pre_isel_matcher = PatternMatcher([(UPat(Ops.SINK), lambda: panic(NotImplementedError, "TT can't lower kernels yet, only run assembled programs"))])
-  isel_matcher = pre_regalloc_matcher = post_regalloc_matcher = PatternMatcher([])
+  code_for_op = {x: lambda: None for x in (
+    Ops.ADD, Ops.SUB, Ops.MUL, Ops.NEG, Ops.MAX, Ops.RECIP, Ops.EXP2, Ops.LOG2, Ops.SQRT, Ops.SIN,
+    Ops.THREEFRY, Ops.CMPLT, Ops.CMPEQ, Ops.CMPNE, Ops.AND, Ops.OR, Ops.XOR, Ops.SHL, Ops.SHR, Ops.TRUNCDIV, Ops.TRUNCMOD,
+  )}
+  pre_dtype_matcher = PatternMatcher([(UPat(Ops.THREEFRY, src=(UPat.var("counter"), UPat.var("key"))), split_threefry)])
+  pre_isel_matcher = isel_matcher = PatternMatcher([])
+
+  def supported_dtypes(self) -> set[DType]:
+    return super().supported_dtypes() - {dtypes.float64, dtypes.int64, dtypes.uint64, *dtypes.fp8s}
+
+  def linearize(self, sink:UOp) -> list[UOp]:
+    from tinygrad.renderer.tt.lower import stage_kernel
+    from tinygrad.renderer.tt.rv32 import RV32Renderer
+    if all(u.op is Ops.CALL and u.body.op is Ops.NATIVE for u in sink.src): return list(sink.src)
+    roles, ctrl_bytes = stage_kernel(sink)
+    rv = RV32Renderer(self.target)
+    grid_2d = any(u.op is Ops.SPECIAL and u.arg == "gidx1" for u in sink.toposort())
+    return [ins for role, body in roles.items() for ins in (UOp.ins(Role(role, ctrl_bytes), (), dtypes.void), *rv.lower_role(body, grid_2d))]
 
   def asm(self, prg:UOp, lin:UOp) -> bytes:
-    # the instructions are isa words, a str switches the role the next ones are for
-    code:dict[str, list[int]] = {}
-    role = ROLES[0]
-    for ins in (u.body.arg.code for u in lin.src):
-      if isinstance(ins, str): role = ins
-      else: code.setdefault(role, []).append(isa.inline(ins) if isinstance(ins, isa.Tensix) else int(ins))
-    return pack_program({r: struct.pack(f"<{len(words)}I", *words) for r, words in code.items()})
+    from tinygrad.renderer.tt.rv32 import RV32Renderer
+    streams:dict[str, list[UOp]] = {}
+    role, ctrl_bytes = "brisc", 0
+    for u in lin.src:
+      op = u.body.arg.code
+      if isinstance(op, Role): role, ctrl_bytes = op.name, op.ctrl_bytes
+      elif isinstance(op, str): role = op
+      else: streams.setdefault(role, []).append(u)
+    rv = RV32Renderer(self.target)
+    return pack_program({r: struct.pack(f"<{len(words)}I", *words) for r, stream in streams.items() if (words:=rv.encode_uops(stream))}, ctrl_bytes)

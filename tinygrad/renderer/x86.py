@@ -11,28 +11,30 @@ def vreg(slot:int, dtype:DType, choices:tuple[UOp, ...]) -> tuple[UOp, UOp]:
   return UOp.param(slot, dtype, addrspace=AddrSpace.REG), UOp(Ops.STACK, src=choices)
 
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
-def regs(u:UOp) -> tuple[UOp, ...]:
-  if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return regbuf_reg(u)
+def regs(u:UOp, ren:'ISARenderer|None'=None) -> tuple[UOp, ...]:
+  if u.op is Ops.BUFFER and u.addrspace is AddrSpace.REG: return ren.regbuf_reg(u) if ren is not None else regbuf_reg(u)
   if u.op is not Ops.CALL: return ()
   src = u.body.src[0]
   return src.src if src.op is Ops.AFTER else (src,)
 
-def vdef(u:UOp) -> UOp|None:
+def vdef(u:UOp, ren:'ISARenderer|None'=None) -> UOp|None:
   # a BITCAST or CAST that survives isel is no instruction, it reads the register of its source
-  if u.op in {Ops.AFTER, Ops.BITCAST, Ops.CAST}: return vdef(u.src[0])
-  operands = regs(u)
+  if u.op in {Ops.AFTER, Ops.BITCAST, Ops.CAST}: return vdef(u.src[0], ren)
+  operands = regs(u, ren)
   return operands[0] if operands and operands[0].addrspace is AddrSpace.REG else None
 
-def rdef(u:UOp) -> UOp|None: return physical_reg(p) if (p:=vdef(u)) is not None else None
+def rdef(u:UOp, ren:'ISARenderer|None'=None) -> UOp|None:
+  return (ren.physical_reg(p) if ren is not None else physical_reg(p)) if (p:=vdef(u, ren)) is not None else None
 
-def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
-  operands = regs(u)
-  return {p:(r,) if (r:=physical_reg(p)) is not None else operands[i+1].src
+def register_choices(u:UOp, ren:'ISARenderer|None'=None) -> dict[UOp, tuple[UOp, ...]]:
+  operands = regs(u, ren)
+  phys = ren.physical_reg if ren is not None else physical_reg
+  return {p:(r,) if (r:=phys(p)) is not None else operands[i+1].src
           for i,p in enumerate(operands) if p.op in (Ops.PARAM, Ops.BUFFER) and p.addrspace is AddrSpace.REG}
 
 class LinearContext:
   def __init__(self, ren:'ISARenderer', uops:list[UOp]):
-    self.ren, self.stack_size, self.vregs = ren, 0, itertools.count(max([0]+[p.arg.slot+1 for u in uops for p in register_choices(u)]))
+    self.ren, self.stack_size, self.vregs = ren, 0, itertools.count(max([0]+[p.arg.slot+1 for u in uops for p in register_choices(u, ren)]))
   def insert_linearized(self, uops:list[UOp]) -> list[UOp]: return uops
   def assign_spill_slot(self, r:UOp) -> int: raise NotImplementedError("arch specific")
 
@@ -43,6 +45,21 @@ class ISARenderer(Renderer):
   post_regalloc_matcher: PatternMatcher
   linear_ctx_type: type[LinearContext] = LinearContext
 
+  def prepare_linear(self, lst:list[UOp]) -> list[UOp]:
+    from tinygrad.codegen import linearize_cleanups
+    return linearize_cleanups(lst)
+
+  def linearize(self, sink:UOp) -> list[UOp]:
+    from tinygrad.codegen import linearize, line_rewrite
+    from tinygrad.codegen.late.regalloc import LinearScanRegallocContext, pm_regalloc_rewrite
+    lst = self.prepare_linear(linearize(sink))
+    ctx = self.linear_ctx_type(self, lst)
+    lst = line_rewrite(lst, self.pre_regalloc_matcher, ctx)
+    lst = line_rewrite(lst, pm_regalloc_rewrite, LinearScanRegallocContext(ctx, lst, self))
+    return line_rewrite(ctx.insert_linearized(lst), self.post_regalloc_matcher, ctx)
+
+  def physical_reg(self, u:UOp) -> UOp|None: return None
+  def regbuf_reg(self, x:UOp) -> tuple[UOp, ...]: raise NotImplementedError("arch specific")
   def is_two_address(self, x:UOp) -> bool: return False
   def spill(self, spill_slot:int, x:UOp) -> UOp: raise NotImplementedError("arch specific")
   def fill(self, spill_slot:int, x:UOp, reg:UOp) -> UOp: raise NotImplementedError("arch specific")
@@ -694,6 +711,8 @@ class X86Renderer(ISARenderer):
     super().__init__(target)
     from tinygrad.runtime.support.compiler_cpu import X86Compiler
     self.compiler = X86Compiler()
+  def physical_reg(self, u:UOp) -> UOp|None: return physical_reg(u)
+  def regbuf_reg(self, x:UOp) -> tuple[UOp, ...]: return regbuf_reg(x)
   def is_two_address(self, x:UOp) -> bool: return x.op is Ops.CALL and x.body.arg.code in X86GroupOp.TwoAddress
   def copy(self, x:UOp, reg:UOp) -> UOp: return UOp.ins(X86Ops.MOV, (x,), x.dtype, reg)
 

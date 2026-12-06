@@ -15,7 +15,7 @@ broadcasts, permutes, and non-reduced axes of `REDUCE`, canceling the `SHRINK` o
   - reductions & matmul K-tails: masked with `identity_element` only on the reduced tail right before `REDUCE`
 """
 from __future__ import annotations
-from tinygrad.dtype import dtypes, Invalid
+from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import all_int, argsort, ceildiv, prod
 from tinygrad.uop.ops import GroupOp, Ops, PatternMatcher, UOp, UPat, graph_rewrite, identity_element, sint
 from tinygrad.uop.movement import mop_cleanup
@@ -282,10 +282,26 @@ def tile_pass_pre(sink:UOp) -> UOp:
   sink = graph_rewrite(sink, pm_tile_io + mop_cleanup, name="tile io")
   return _stage_intermediate_reduces(sink)
 
+def bind_tiled_kernel_args(call:UOp):
+  args, subs = list(call.src[1:]), {}
+  for p in call.body.toposort():
+    if p.op is not Ops.PARAM or p.addrspace is not AddrSpace.GLOBAL: continue
+    arg = args[p.arg.slot]
+    base = arg.base
+    if base is arg or dev_tile_shape(arg.device) is None or not base.has_buffer_identity(after_ok=True): continue
+    # Pass the physical storage to the worker. Index the logical view in the kernel,
+    # including when this parameter is an output and must alias its caller's storage.
+    param = UOp.param(p.arg.slot, p.dtype, base.numel(), device=p.device)
+    subs[p] = arg.substitute({base:param.reshape(base.shape)}).reshape(p.shape)
+    args[p.arg.slot] = base
+  return call.replace(src=(call.body.substitute(subs, walk=True), *args)) if subs else None
+
+pm_tile_call = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="call"), bind_tiled_kernel_args)])
+
 def tile_pass_post(sink:UOp) -> UOp:
   """Runs in `prepare_rangeify` after `earliest_rewrites`: pushes `pad_undef` to cancel tiled shrinks, masks reduce tails."""
   if not has_tiled_device(sink): return sink
   sink = graph_rewrite(sink, pm_push_pad_undef + mop_cleanup, name="push pad_undef")
   sink = graph_rewrite(sink, pm_pad_reduce, name="pad reduce axes")
   sink = graph_rewrite(sink, pm_push_pad_undef + mop_cleanup, name="push pad_undef post reduce")
-  return graph_rewrite(sink, pm_drop_pad_undef + mop_cleanup, name="drop remaining pad_undef")
+  return graph_rewrite(sink, pm_drop_pad_undef + pm_tile_call + mop_cleanup, name="drop remaining pad_undef")

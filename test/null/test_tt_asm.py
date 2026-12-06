@@ -2,31 +2,32 @@ import unittest, struct
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.helpers import Target
 from tinygrad.renderer.tt import TTRenderer, pack_program, RET, PROG_HDR
-from tinygrad.runtime.autogen.tt import isa
+from tinygrad.runtime.autogen.tt import rv32, tensix
 
 class TestTTIsa(unittest.TestCase):
   def test_rv32(self):
-    for ins, word in ((isa.addi(rd=5, rs1=0, imm=1), 0x00100293), (isa.lw(rd=5, rs1=3, imm=-16), 0xff01a283), (isa.jalr(rd=0, rs1=5), 0x00028067),
-                      (isa.jal(imm=0x200), 0x2000006f), (isa.sw(rs1=6, rs2=28, imm=0), 0x01c32023), (isa.lui(rd=15, imm=0x100), 0x001007b7),
-                      (isa.add(rd=28, rs1=28, rs2=10), 0x00ae0e33), (isa.bne(rs1=6, rs2=7, imm=-16), 0xfe7318e3),
-                      (isa.mul(rd=1, rs1=2, rs2=3), 0x023100b3)):
+    for ins, word in ((rv32.addi(rd=5, rs1=0, imm=1), 0x00100293), (rv32.lw(rd=5, rs1=3, imm=-16), 0xff01a283), (rv32.jalr(rd=0, rs1=5), 0x00028067),
+                      (rv32.jal(imm=0x200), 0x2000006f), (rv32.sw(rs1=6, rs2=28, imm=0), 0x01c32023), (rv32.lui(rd=15, imm=0x100), 0x001007b7),
+                      (rv32.add(rd=28, rs1=28, rs2=10), 0x00ae0e33), (rv32.bne(rs1=6, rs2=7, imm=-16), 0xfe7318e3),
+                      (rv32.mul(rd=1, rs1=2, rs2=3), 0x023100b3)):
       self.assertEqual(ins, word, f"{ins!r} is {ins:#010x}, expected {word:#010x}")
 
   def test_tensix(self): # the words the worker firmware resets a core with
-    for ins, word in ((isa.ZEROACC(mode=3), 0x10180000), (isa.SFPENCC(imm=3, mode=10), 0x8a00300a), (isa.NOP(), 0x02000000),
-                      (isa.SFPLOADI(imm=0xbf80), 0x7100bf80), (isa.SFPCONFIG(target=isa.LReg.NEG_ONE), 0x910000b0),
-                      (isa.SEMINIT(max=1, sems=0xff), 0xa31003fc), (isa.SETRWC(mask=15), 0x3700000f), (isa.SETADCXY(counters=7, mask=15), 0x51e0000f),
-                      (isa.SETC16(word=3, value=0x1234), 0xb2031234)):
+    for ins, word in ((tensix.ZEROACC(mode=3), 0x10180000), (tensix.SFPENCC(imm=3, mode=10), 0x8a00300a), (tensix.NOP(), 0x02000000),
+                      (tensix.SFPLOADI(imm=0xbf80), 0x7100bf80), (tensix.SFPCONFIG(target=tensix.LReg.NEG_ONE), 0x910000b0),
+                      (tensix.SEMINIT(max=1, sems=0xff), 0xa31003fc), (tensix.SETRWC(mask=15), 0x3700000f),
+                      (tensix.SETADCXY(counters=7, mask=15), 0x51e0000f),
+                      (tensix.SETC16(word=3, value=0x1234), 0xb2031234)):
       self.assertEqual(ins, word, f"{ins!r} is {ins:#010x}, expected {word:#010x}")
-      self.assertEqual(isa.decode(word), ins)
-      self.assertEqual(isa.outline(isa.inline(word)), word)
-    self.assertEqual(isa.inline(0x8a00300a), 0x2800c02a) # a TRISC runs a Tensix instruction from its own stream rotated left by two
+      self.assertEqual(tensix.decode(word), ins)
+      self.assertEqual(tensix.outline(tensix.inline(word)), word)
+    self.assertEqual(tensix.inline(0x8a00300a), 0x2800c02a) # a TRISC runs a Tensix instruction from its own stream rotated left by two
 
   def test_fields(self):
-    self.assertEqual((ins:=isa.bne(rs1=6, rs2=7, imm=-16)).fields(), {"rs1": 6, "rs2": 7, "imm": -16, "opcode": 0x63, "funct3": 1})
+    self.assertEqual((ins:=rv32.bne(rs1=6, rs2=7, imm=-16)).fields(), {"rs1": 6, "rs2": 7, "imm": -16, "opcode": 0x63, "funct3": 1})
     self.assertEqual(repr(ins), "bne(rs1=6, rs2=7, imm=-16)")
-    self.assertEqual(repr(isa.SFPLOADI(lreg=1, imm=3)), "SFPLOADI(lreg=L1, imm=3)")
-    for bad in (lambda: isa.addi(rd=1, rs1=0, imm=2048), lambda: isa.bne(rs1=0, rs2=0, imm=3), lambda: isa.add(rd=32), lambda: isa.NOP(1)):
+    self.assertEqual(repr(tensix.SFPLOADI(lreg=1, imm=3)), "SFPLOADI(lreg=L1, imm=3)")
+    for bad in (lambda: rv32.addi(rd=1, rs1=0, imm=2048), lambda: rv32.bne(rs1=0, rs2=0, imm=3), lambda: rv32.add(rd=32), lambda: tensix.NOP(1)):
       with self.assertRaises((ValueError, TypeError)): bad()
 
 class TestTTProgram(unittest.TestCase):
@@ -40,11 +41,234 @@ class TestTTProgram(unittest.TestCase):
     with self.assertRaises(RuntimeError): pack_program({"brisc": bytes(1 << 20)})
 
   def test_asm(self):
-    insts = [isa.addi(rd=5, rs1=0, imm=1), "trisc1", isa.SFPLOADI(imm=0xbf80), isa.addi(rd=6, rs1=0, imm=2), "brisc", isa.jalr(rd=0, rs1=1)]
+    insts = [rv32.addi(rd=5, rs1=0, imm=1), "trisc1", tensix.SFPLOADI(imm=0xbf80), rv32.addi(rd=6, rs1=0, imm=2), "brisc", rv32.jalr(rd=0, rs1=1)]
     blob = TTRenderer(Target("TT", arch="p150a")).asm(UOp(Ops.PROGRAM), UOp(Ops.LINEAR, src=tuple(UOp.native(x).call() for x in insts)))
     self.assertEqual(struct.unpack_from("<5I", blob), (PROG_HDR, 0, 0, PROG_HDR + 32, 0))
     self.assertEqual(struct.unpack_from("<2I", blob, PROG_HDR), (0x00100293, 0x00008067))
-    self.assertEqual(struct.unpack_from("<2I", blob, PROG_HDR + 32), (isa.inline(0x7100bf80), 0x00200313))
+    self.assertEqual(struct.unpack_from("<2I", blob, PROG_HDR + 32), (tensix.inline(0x7100bf80), 0x00200313))
+
+  def test_rv32_compile_loop_and_kapi(self):
+    from tinygrad.dtype import dtypes
+    from tinygrad.uop.ops import AxisType
+    from tinygrad.renderer.tt.rv32 import RVOps, S0, compile_rv32, _cc
+    from tinygrad.runtime.autogen.tt import hw
+    # Loop i in range(4): KAPI_DMA(i*512, s0+0, 0x23000, 512, 1, 0, 0)
+    r = UOp.range(4, 0, AxisType.LOOP)
+    off = r * UOp.cconst(512, dtypes.int32)
+    call = UOp.ins(RVOps.CALL_KAPI, (_cc(hw.KAPI_DMA), off, S0, _cc(0x23000), _cc(512), _cc(1), _cc(0), _cc(0)), dtypes.void)
+    sink = UOp.sink(call.end(r))
+    words = compile_rv32(sink)
+    self.assertGreater(len(words), 10)
+    # Prologue saves a0 -> s0 (addi x8, x10, 0) and body calls KAPI_DMA (jalr ra, 0x214(x0))
+    self.assertEqual(words[0], int(rv32.addi(rd=8, rs1=10, imm=0)))
+    self.assertIn(int(rv32.jalr(rd=1, rs1=0, imm=hw.KAPI_DMA)), words)
+
+  def test_dst_alloc_half_banked(self):
+    from tinygrad.renderer.tt.dst import alloc_dst
+    # Two 2-face inputs -> 2-face output (fits in 32-face half -> double_buf=True, reuses dead input slot)
+    da = alloc_dst([("a", 2, (), False), ("b", 2, (), False), ("c", 2, ("a", "b"), False)])
+    self.assertTrue(da.double_buf)
+    self.assertLessEqual(da.peak_slots, 8)
+    self.assertEqual(da.slots["c"], 0) # reuses dead input "a"
+    # Exceeding 32 faces falls back cleanly to 64-face single-buffered mode
+    da2 = alloc_dst([("x", 20, (), True), ("y", 20, (), True), ("z", 2, ("x", "y"), False)])
+    self.assertFalse(da2.double_buf)
+    self.assertEqual(da2.peak_slots, 80)
+
+  def test_mixed_physical_slots(self):
+    from tinygrad.dtype import dtypes
+    from tinygrad.renderer.tt.dst import alloc_dst
+    formats = dict(a=dtypes.bfloat16, b=dtypes.float32, c=dtypes.float16, d=dtypes.int32)
+    items = [("a",1,(),False), ("b",2,(),False), ("c",1,(),False), ("d",1,("a","b","c"),False)]
+    layout = alloc_dst(items,formats=formats)
+    self.assertFalse(layout.double_buf)
+    self.assertEqual([layout.slots[v] for v in "abc"],[0,2,1])
+    self.assertEqual([layout.row(v) for v in "abc"],[0,8,8])
+    self.assertEqual(layout.peak_slots,6)
+    with self.assertRaises(MemoryError): alloc_dst([("a",129,(),False)],formats=formats)
+
+  def test_config_structured_branches_and_nested_loops(self):
+    from tinygrad.dtype import dtypes
+    from tinygrad.renderer.tt.dst import config, lower_config
+    from tinygrad.runtime.autogen.tt import cfg
+    field = cfg.UNPACK[0].transpose
+    zero, one = config(field(0)), config(field(1))
+    a,b = UOp.range(3,0), UOp.range(5,1)
+    guard = UOp(Ops.IF,src=(UOp.const(True,dtypes.bool),))
+    end_if = UOp(Ops.ENDIF,src=(guard,))
+    inner, outer = one.end(b), one.end(a)
+    words = lower_config([zero,a,b,zero,guard,one,end_if,inner,outer,zero])
+    rmws = [i for i,x in enumerate(words) if x.op is Ops.CALL]
+    self.assertEqual([words[i].body.arg.code.field("data") for i in rmws],[0,1,0])
+    self.assertEqual(rmws[-1]+1,words.index(inner))
+    self.assertLess(words.index(end_if),rmws[-1])
+
+  def test_tile_ir_native_half_and_hoisted_config(self):
+    import itertools
+    from tinygrad.dtype import AddrSpace,dtypes
+    from tinygrad.renderer.tt.dst import ByteRings
+    from tinygrad.renderer.tt.lower import TTOps,plan_tiles,tile_graph,project,select_role
+    from tinygrad.renderer.tt.rv32 import RVOps,RV32Renderer
+    from tinygrad.runtime.autogen.tt import hw
+    from tinygrad.uop.ops import AxisType
+    for dt,fmt in [(dtypes.float16,tensix.SfpuFormat.FP16),(dtypes.bfloat16,tensix.SfpuFormat.BF16)]:
+      tile,lane = UOp.range(48,0,AxisType.LOOP,dtype=dtypes.int32),UOp.range(256,1,AxisType.UPCAST,dtype=dtypes.int32)
+      idx = tile*256+lane
+      p,q = (UOp.param(i,dt,48*256) for i in range(2))
+      st = p.index(idx).store(q.index(idx).load().alu(Ops.NEG))
+      layout = plan_tiles(st,ByteRings(),itertools.count(9000))
+      graph = tile_graph(layout)
+      stages = {u.body.arg.code:u for u in graph.toposort() if u.op is Ops.CALL and isinstance(u.body.arg.code,TTOps)}
+      self.assertEqual(set(stages),{TTOps.DMA_LOAD,TTOps.UNPACK_DST,TTOps.SFPU_EXEC,TTOps.PACK,TTOps.DMA_STORE})
+      self.assertIs(stages[TTOps.DMA_LOAD].src_without_body[0].addrspace,AddrSpace.LOCAL)
+      self.assertIs(stages[TTOps.UNPACK_DST].src_without_body[0].addrspace,AddrSpace.REG)
+      _, body, _ = layout.sfpu_program(layout.sfpu_store)
+      body_words = [w.body.arg.code for w in body]
+      self.assertLessEqual(len(body_words), 8)
+      self.assertTrue(any(w.op is tensix.TensixOp.SFPLOAD and w.field("format")==fmt for w in body_words))
+      self.assertTrue(any(w.op is tensix.TensixOp.SFP_STOCH_RND and w.field("b")==9 for w in body_words))
+      self.assertTrue(any(w.op is tensix.TensixOp.SFPSTORE and w.field("format")==fmt for w in body_words))
+      rv = RV32Renderer(Target("TT"))
+      def stream(role): return rv.lower_role(select_role(role,project(graph,layout,role,None),layout),False)
+      br = stream("brisc")
+      self.assertEqual(sum(w.body.arg.code is RVOps.CALL_KAPI and w.src_without_body[0].src[0].arg==hw.KAPI_DMA for w in br),1)
+      unpack = [w.body.arg.code for w in stream("trisc0")]
+      self.assertTrue(any(getattr(w,"op",None) is tensix.TensixOp.UNPACR for w in unpack))
+      loop = unpack.index(RVOps.LABEL)
+      rmws = [i for i,w in enumerate(unpack) if getattr(getattr(w,"op",None),"name","").startswith("RMWCIB")]
+      self.assertLess(max(rmws),loop)
+
+  def test_broadcast_dma_precedes_splat_and_bulk_dma_retirement(self):
+    import itertools
+    from tinygrad.dtype import dtypes
+    from tinygrad.renderer.tt.dst import ByteRings
+    from tinygrad.renderer.tt.lower import TTOps,plan_tiles,project,tile_graph,select_role
+    from tinygrad.renderer.tt.rv32 import RVOps,_imm_val
+    from tinygrad.runtime.autogen.tt import hw
+    from tinygrad.uop.ops import AxisType
+    lane = UOp.range(256,1,AxisType.UPCAST,dtype=dtypes.int32)
+    q = UOp.param(1,dtypes.float32,1)
+    for batches in (2,13):
+      outer = UOp.range(batches,0,AxisType.LOOP,dtype=dtypes.int32)
+      p = UOp.param(0,dtypes.float32,batches*256)
+      st = p.index(outer*256+lane).store(q.index(UOp.cconst(0,dtypes.int32)).load())
+      layout = plan_tiles(st,ByteRings(),itertools.count(9000))
+      graph = tile_graph(layout)
+      br = project(graph,layout,"brisc",None)
+      calls = [u for u in br.toposort() if u.op is Ops.CALL]
+      self.assertIn(TTOps.DMA_BCAST,[u.body.arg.code for u in calls])
+      waits = [u.src_without_body[0].src[1] for u in calls if u.body.arg.code is TTOps.DMA_READ_WAIT]
+      constants = [_imm_val(w) for w in waits if not w.ranges]
+      self.assertEqual(constants,[0,1] if batches==2 else [10,11,12])
+      if batches==13:
+        ring_index = next(w for w in waits if w.ranges)
+        r, = ring_index.ranges
+        self.assertEqual(_imm_val(ring_index.substitute({r:r.const_like(3)}).simplify()),0)
+      selected = select_role("brisc",br,layout)
+      dma, = [u for u in selected.toposort() if u.op is Ops.CALL and u.body.arg.code is RVOps.CALL_KAPI
+              and _imm_val(u.src_without_body[0])==hw.KAPI_DMA]
+      splat, = [u for u in selected.toposort() if u.op is Ops.CALL and u.body.arg.code is RVOps.SW]
+      self.assertTrue(set(dma.ranges)<set(splat.ranges))
+
+  def test_project_guard_to_each_role(self):
+    from tinygrad.dtype import dtypes
+    from tinygrad.renderer.tt import ROLES,Role
+    from tinygrad.renderer.tt.rv32 import RVOps
+    from tinygrad.uop.ops import AxisType
+    lane = UOp.range(256,0,AxisType.UPCAST,dtype=dtypes.int32)
+    p,q = (UOp.param(i,dtypes.float32,256) for i in range(2))
+    for enabled in (False,True):
+      guard = UOp(Ops.IF,src=(UOp.const(enabled,dtypes.bool),))
+      store = p.index(lane).store(q.index(lane).load()+1)
+      graph = UOp(Ops.ENDIF,src=(guard,store.after(guard).end(lane))).sink()
+      ren = TTRenderer(Target("TT"))
+      stream = ren.linearize(graph)
+      self.assertEqual(sum(isinstance(u.body.arg.code,Role) for u in stream),len(ROLES))
+      self.assertEqual(sum(u.body.arg.code is RVOps.BEQ for u in stream),len(ROLES))
+      ren.asm(UOp(Ops.PROGRAM),UOp(Ops.LINEAR,src=tuple(stream)))
+
+  def test_sfpu_f2i_and_raw_dst(self):
+    from tinygrad.dtype import dtypes
+    from tinygrad.renderer.tt.sfpu import SFPUOps,compile_sfpu_dag,_cc
+    x = UOp.ins(SFPUOps.LOAD,(_cc(0),),dtypes.float32)
+    words = [u.body.arg.code for u in compile_sfpu_dag(UOp.ins(SFPUOps.STORE,(x.cast(dtypes.int32),_cc(8)),dtypes.void).sink())]
+    self.assertTrue({tensix.TensixOp.SFPEXEXP,tensix.TensixOp.SFPEXMAN,tensix.TensixOp.SFPSHFT} <= {w.op for w in words})
+    self.assertFalse(any(w.op is tensix.TensixOp.SFP_STOCH_RND and w.field("mode")==5 for w in words))
+    self.assertTrue(all(w.field("format")==tensix.SfpuFormat.INT32 for w in words if w.op in (tensix.TensixOp.SFPLOAD,tensix.TensixOp.SFPSTORE)))
+
+  def test_sfpu_regalloc_loadmacro_and_threefry(self):
+    from tinygrad.dtype import dtypes
+    from tinygrad.renderer.tt.sfpu import SFPUOps, compile_sfpu_dag, build_sfpu_program, emit_threefry2x32, fix_sfpu_hazards, _cc
+    # x + 1.0 stored back in-place -> regalloc + SFPLOADMACRO folds LOAD+ADD+STORE to 1 instruction!
+    x = UOp.ins(SFPUOps.LOAD, (_cc(0),), dtypes.float32)
+    y = x + UOp.const(1.0, dtypes.float32)
+    st = UOp.ins(SFPUOps.STORE, (y, _cc(0)), dtypes.void)
+    raw = compile_sfpu_dag(UOp.sink(st))
+    setup, body, epi = build_sfpu_program(raw, n_footprints=8)
+    self.assertTrue(any(w.body.arg.code.op is tensix.TensixOp.SFPLOADMACRO for w in body))
+    self.assertEqual(len(body), 2) # [SFPLOADMACRO, INCRWC(dst=2)]!
+    self.assertGreater(len(setup), 0)
+    self.assertGreater(epi, 0)
+    # THREEFRY2x32: pure 1-cycle simple-unit SFPU ops -> ZERO SFPNOPs inserted by hazard fixer!
+    tf: list[UOp] = []
+    emit_threefry2x32(tf)
+    fixed = fix_sfpu_hazards(tf, is_loop=True)
+    self.assertEqual(len(fixed), len(tf))
+
+  def test_staging_and_role_sync(self):
+    from tinygrad.dtype import AddrSpace, dtypes
+    from tinygrad.renderer.tt import ROLES, Role
+    from tinygrad.renderer.tt.lower import stage_kernel, SEM_MATH_PACK, SEM_UNP_FREE
+    from tinygrad.uop.ops import AxisType
+    r = UOp.range(256, 0, AxisType.UPCAST, dtype=dtypes.int32)
+    p, q = (UOp.param(i, dtypes.float32, 256) for i in range(2))
+    sink = p.index(r).store(q.index(r).load() + 1).end(r).sink()
+    roles, ctrl = stage_kernel(sink)
+    self.assertEqual(set(roles), set(ROLES))
+    self.assertEqual(ctrl, 64)
+    self.assertTrue(any(u.op is Ops.BUFFER and u.addrspace is AddrSpace.LOCAL for u in roles["brisc"].toposort()))
+    self.assertTrue(any(getattr(u.body.arg.code, "op", None) is tensix.TensixOp.SEMGET and
+                        u.body.arg.code.field("sems") == (1 << SEM_MATH_PACK | 1 << SEM_UNP_FREE)
+                        for u in roles["trisc2"].toposort() if u.op is Ops.CALL))
+    ren = TTRenderer(Target("TT"))
+    stream = ren.linearize(sink)
+    self.assertEqual([u.body.arg.code.name for u in stream if isinstance(u.body.arg.code, Role)], list(ROLES))
+    self.assertTrue(all(u.op is Ops.CALL and u.body.op is Ops.NATIVE for u in stream))
+
+  def test_contiguous_dma_batch(self):
+    import itertools
+    from tinygrad.dtype import dtypes
+    from tinygrad.renderer.tt.dst import ByteRings
+    from tinygrad.renderer.tt.lower import plan_tiles
+    from tinygrad.uop.ops import AxisType
+    tile, lane = UOp.range(8, 0, AxisType.LOOP, dtype=dtypes.int32), UOp.range(256, 1, AxisType.UPCAST, dtype=dtypes.int32)
+    idx = tile * 256 + lane
+    out, inp = (UOp.param(i, dtypes.float32, 2048) for i in range(2))
+    st = out.index(idx).store(inp.index(idx).load() + 1)
+    plan = plan_tiles(st, ByteRings(), itertools.count(10))
+    self.assertEqual((plan.batch, plan.total_batches, plan.out_ring.slot_bytes), (4, 2, 4096))
+    self.assertEqual(next(iter(plan.in_rings.values())).slot_bytes, 4096)
+
+  def test_integer_only_subword_dma(self):
+    from tinygrad.dtype import dtypes
+    from tinygrad.renderer.tt.rv32 import RVOps
+    from tinygrad.uop.ops import AxisType
+    r = UOp.range(16, 0, AxisType.UPCAST, dtype=dtypes.int32)
+    p, q = (UOp.param(i, dtypes.int16, 16) for i in range(2))
+    sink = p.index(r).store(q.index(r).load() * 3).end(r).sink()
+    ren = TTRenderer(Target("TT"))
+    lin = UOp(Ops.LINEAR, src=tuple(ren.linearize(sink)))
+    self.assertTrue({RVOps.LH, RVOps.SH, RVOps.MUL}.issubset({u.body.arg.code for u in lin.src}))
+    self.assertEqual(struct.unpack_from("<6I", ren.asm(UOp(Ops.PROGRAM), lin)), (PROG_HDR, 0, 0, 0, 0, 0))
+
+  def test_sfpu_hazard_and_constant_hoist(self):
+    from tinygrad.renderer.tt.isa import ins
+    from tinygrad.renderer.tt.sfpu import fix_sfpu_hazards, hoist_sfpu_consts
+    mul = ins(tensix.SFPMUL, a=1, b=2, dest=3)
+    use = ins(tensix.SFPIADD, src=2, dest=3, mode=4)
+    self.assertEqual(fix_sfpu_hazards([mul,use]), [mul,ins(tensix.SFPNOP),use])
+    const = ins(tensix.SFPLOADI, lreg=6, imm=0x4000)
+    self.assertEqual(hoist_sfpu_consts([const,mul]), ({6:(const,)}, [mul]))
 
 if __name__ == "__main__":
   unittest.main()

@@ -48,6 +48,32 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # make a copy so it does not mutate the input
   k = k.copy()
 
+  # Tenstorrent Blackhole: upcast up to 16x16 (256) tile and distribute outer dims across worker cores
+  if k.ren.target.device == "TT" and not k.reduceops:
+    workers = 10 * int(k.ren.target.get("cols", 14)) - 2
+    for ax in reversed(k.upcastable_dims()):
+      if k.upcast_size() >= 256: break
+      if not isinstance(n := k.full_shape[ax], int): continue
+      max_sz = min(16 if k.ren.devectorize else 256, 256 // k.upcast_size())
+      for sz in (256, 128, 64, 32, 16):
+        if sz <= max_sz and n % sz == 0:
+          k.apply_opt(Opt(OptOps.SPLIT, ax, (sz, AxisType.UPCAST)))
+          break
+    # Distribute up to 2 outer tile dims across available worker cores (1D gidx0 up to workers, or 2D gidx0 x gidx1 with gidx1 <= 10)
+    g0 = 1
+    for _ in range(2):
+      lim = workers if g0 == 1 else min(10, workers // g0)
+      if lim <= 1: break
+      for ax in k.axes_of(AxisType.WEAK):
+        if isinstance(n := k.full_shape[ax], int) and n > 1:
+          g = next((d for d in range(min(n, lim), 0, -1) if n % d == 0), 1)
+          if g > 1:
+            k.apply_opt(Opt(OptOps.SPLIT, ax, (g, AxisType.GLOBAL, True)))
+            g0 = g if g0 == 1 else g0 * g
+            break
+      else: break
+    return k
+
   # upcast float4 images, this must be early so we don't accidentally add locals before the upcast
   if IMAGE:
     for buf_index,buf in enumerate(k.bufs):

@@ -318,6 +318,9 @@ metrics:dict[str, Callable[[dict[str, tuple[int, int, int]]], str]] = {
 }
 
 def unpack_pmc(e) -> dict:
+  if type(e).__name__ == "ProfileTTPMCEvent":
+    from tinygrad.runtime.support.tt_counters import pmc_table
+    return pmc_table(e)
   agg_cols = ["Name", "Sum"]
   rows:list[list] = []
   stats:dict[str, tuple[int, int, int]] = {}  # name -> (sum, max, count)
@@ -372,6 +375,21 @@ def load_amd_counters(data:VizData, profile:list) -> None:
       for e in sqtt:
         if e.itrace: steps.append(create_step(f"SE:{e.se} PKTS", (f"/sqtt-{e.se}",len(data.ctxs),len(steps)), data=(e.blob,prg_events[k].lib,arch)))
     data.ctxs.append({"name":f"SQTT {name}"+(f" n{run_number[k]}" if run_number[k] > 1 else ""), "steps":steps})
+
+# TT: the Tensix perf counter banks and NIU counters of a profiled launch (runtime/support/tt_counters.py), one table per launch
+def load_tt_counters(data:VizData, profile:list) -> None:
+  if not (events:=[e for e in profile if type(e).__name__ == "ProfileTTPMCEvent"]): return None
+  prg_events = {e.tag: e for e in profile if isinstance(e, ProfileProgramEvent) and e.device.startswith("TT") and e.tag is not None}
+  durations:dict[bytes|int, list[float]] = {}
+  all_counters:dict[tuple[str, int, bytes|int], Any] = {}
+  data.ctxs.append({"name":"All Counters", "steps":[create_step("PMC", ("/all-pmc", len(data.ctxs), 0), (durations, all_counters))]})
+  for e in events:
+    key = prg.profile_key if (prg:=prg_events.get(e.kern)) is not None and prg.profile_key is not None else e.kern
+    (runs:=durations.setdefault(key, [])).append(e.us)
+    name = data.ctxs[r]["ki"].name if isinstance(key, bytes) and (r:=data.ref_map.get(key)) is not None else prg.name if prg else e.name
+    all_counters[(name, len(runs), key)] = e
+    data.ctxs.append({"name":f"PMC {name}"+(f" n{len(runs)}" if len(runs) > 1 else ""),
+                      "steps":[create_step("PMC", ("/prg-pmc", len(data.ctxs), 0), e)]})
 
 wave_colors = {**{x:"#1F7857" for x in ["WMMA", "MFMA"]}, **{x:"#ffffc0" for x in ["VALU", "VINTERP"]}, "SALU": "#cef263", "SMEM": "#ffc0c0",
                "STORE": "#4fa3cc", **{x:"#b2b7c9" for x in ["VMEM", "SGMEM"]}, "LDS": "#9fb4a6", "IMMEDIATE": "#f3b44a", "BARRIER": "#d00000",
@@ -482,6 +500,7 @@ def get_profile(data:VizData, profile:list[ProfileEvent], sort_fn:Callable[[str]
       device_ts_diffs[ev.device] = ev.tdiff
       if (d:=ev.device.split(":")[0]) == "AMD": device_decoders[d] = load_amd_counters
       if d == "NV": device_decoders[d] = load_nv_counters
+      if d == "TT": device_decoders[d] = load_tt_counters
   # load device specific counters
   for fxn in device_decoders.values(): fxn(data, profile)
   # map events per device
@@ -653,7 +672,10 @@ def get_render(viz_data:VizData, query:str, **kwargs) -> dict:
     if (sink:=get_sink_at(("do_compile","do_assemble"), viz_data, i, idx, src=3, alt="View Program")) is None: return {"src":"No binary found"}
     if sink.op is Ops.REWRITE_ERROR: return {"src":sink.arg}
     lib:bytes = sink.arg
-    if (target:=renderer.target.arch).startswith("gfx"):
+    if getattr(renderer, "device", None) == "TT":
+      from tinygrad.renderer.tt.disasm import viz_asm
+      with soft_err(lambda err: ret.update(err)): ret.update(viz_asm(lib))
+    elif (target:=renderer.target.arch).startswith("gfx"):
       with soft_err(lambda err: ret.update(err)):
         ret.update(tokenize_asm(pc_table:=amd_decode((text:=get_elf_section(lib, ".text")).content, get_arch(target), text.header.sh_addr)))
         ret["data"].update(get_cfg(pc_table))
@@ -670,8 +692,10 @@ def get_render(viz_data:VizData, query:str, **kwargs) -> dict:
     ret = {"cols":{}, "rows":[]}
     for (name, n, k),events in pmc.items():
       pmc_table = unpack_pmc(events)
-      ret["cols"].update([(r[0], None) for r in pmc_table["rows"]])
-      ret["rows"].append((name, durations[k][n-1], *[r[1] for r in pmc_table["rows"]]))
+      # TT: the summary only, its per event rows are in the per launch table
+      rows = [r for r in pmc_table["rows"] if "detail_debug" not in pmc_table or len(r) == 2]
+      ret["cols"].update([(r[0], None) for r in rows])
+      ret["rows"].append((name, durations[k][n-1], *[r[1] for r in rows]))
     ret["cols"] = ["Kernel", "Duration", *ret["cols"]]
     return ret
   if fmt == "prg-pmc": return unpack_pmc(data)

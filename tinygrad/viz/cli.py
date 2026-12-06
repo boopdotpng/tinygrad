@@ -102,6 +102,8 @@ def main(args) -> None:
   profile = decode_profile(profile_bytes)
   profile["layout"].update([(f'{c["name"][5:]}{" SQTT" if s["name"].endswith("PKTS") else ""} {s["name"]}', s["_data"]) for c in viz_data.ctxs
                             if c["name"].startswith("SQTT") for s in c["steps"] if s["name"].endswith(("PMC", "PKTS"))])
+  # TT counters: one PMC table per launch
+  profile["layout"].update([(f'{c["name"][4:]} PMC', s["_data"]) for c in viz_data.ctxs if c["name"].startswith("PMC ") for s in c["steps"]])
   if args.list and not args.src: return print("\n".join(emit(fmt_colored(k)) for k in ["ALL"]+list(profile["layout"])))
 
   # ** SQTT printer
@@ -142,7 +144,8 @@ def main(args) -> None:
     pmc = viz.unpack_pmc(unwrap(data))
     pmc_fmt:list[str] = []
     for name,val,*detail in pmc["rows"]:
-      pmc_fmt += [f"{name} {val}"]+([" ".join(f"{k}={v}" for k,v in zip(detail[0]["cols"], r)) for r in detail[0]["rows"]] if detail else [])
+      show = detail and DEBUG >= pmc.get("detail_debug", 0) # TT: the per core rows with DEBUG=3
+      pmc_fmt += [f"{name} {val}"]+([" ".join(f"{k}={v}" for k,v in zip(detail[0]["cols"], r)) for r in detail[0]["rows"]] if show else [])
     print(emit(pmc, lambda _: "\n".join(pmc_fmt)))
 
   # ** Memory printer

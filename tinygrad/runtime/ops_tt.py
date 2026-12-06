@@ -1,16 +1,18 @@
 from __future__ import annotations
-import os, mmap, struct, time, errno, pathlib
+import os, mmap, struct, time, errno, pathlib, itertools
 from dataclasses import replace
 from tinygrad.codegen.hcq2 import HWQueue, to_name, patch, pack_args, make_program, unwrap_view, get_time_ms
 from tinygrad.uop.ops import UOp, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
 from tinygrad.device import BufferStorage, BufferSpec, Buffer, Allocator, Compiled, host_of
 from tinygrad.dtype import dtypes
-from tinygrad.helpers import round_up, getenv, fetch, pluralize, unwrap
+from tinygrad.helpers import round_up, getenv, fetch, pluralize, unwrap, PROFILE, VIZ, DEBUG, colored
 from tinygrad.renderer.tt import TTRenderer, MAX_ARGS
 from tinygrad.runtime.autogen.tt import rv32
 from tinygrad.runtime.support.memory import MMIOInterface, TLSFAllocator
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices
 from tinygrad.codegen.hcq2 import get_call_kernel_args
+from tinygrad.runtime.support.tt_counters import TTCounters, ProfileTTPMCEvent, launch_cores, niu_delta, format_event
+from tinygrad.runtime.support.tt_counters import HOST_READS_WORKER, HOST_READS_DRAM
 
 # the firmware is blackhole-py's tinybh/fw (the TT lowering calls its kernel API at KAPI_BASE, so kernels need exactly this build), one
 # image per DRAM bank count (7: p100a, 8: p150) and, for the workers, Tensix column count. hw.h there has the L1 layout of every core.
@@ -50,12 +52,25 @@ CP_KERNELS = 0x18000 # the CP launches a program from its L1, here
 RING_DEPTH, RING_ENTRY = 64, 8 # in dwords: the address of a cmdbuf, its bytes
 
 PKT_SIZE, PKT_EXEC, PKT_WAIT, PKT_SIGNAL, PKT_TIMESTAMP, PKT_COPY = 64, 1, 3, 4, 5, 7
+EXEC_PROFILE = 1 << 1 # the workers zero and start their Tensix perf counters before the launch, and stop them after it
 EXEC_FETCH = 1 << 2 # the CP reads the program from memory into its L1 at the packet's address first
 MAX_COPY, GRID_ROWS = 1 << 30, 10
 
 # dram is one address space of pages striped over the banks: bit 63, log2 of the page size from bit 56, the offset
 DRAM, DRAM_PAGE, DRAM_BANK_SIZE = 1 << 63 | 12 << 56, 4096, 0xff000000
 ARENA = 32 << 20 # of pinned host memory
+
+# hardware counters (runtime/support/tt_counters.py): with PROFILE, each launch is bracketed by the Tensix perf counters and read back
+# after it. The host reads them, so a profiled call runs in a batch of its own and the device synchronizes after it.
+TT_PMC = getenv("TT_PMC", int(abs(VIZ.value) >= 2 or PROFILE.value >= 2))
+PMC_LAUNCHES:dict[bytes, tuple[int, int]] = {} # program key -> (workers, rows per column) of its launch, when it is encoded
+
+# hang diagnostics: the RISC debug bus (RISCV_DEBUG_REG_DBG_BUS_CNTL_REG/DBG_RD_DATA) signals of tt-exalens' blackhole map
+DBG_BUS_CNTL, DBG_RD_DATA = 0xFFB12054, 0xFFB1205C
+RISC_PC_SIG = {"brisc": 5, "ncrisc": 12, "trisc0": 6, "trisc1": 7, "trisc2": 8} # daisy 7, rd_sel 1, signal 2k+1, 30 bits
+PCBUF_SIG = {"trisc0": 19, "trisc1": 21, "trisc2": 23} # daisy 7, rd_sel 1: SEMPOSTs [15:8] and SEMGETs [7:0] waiting in the PC buffer
+WORKER_FW_END, CODE_SLOT, CODE_SLOT_BYTES, PROG_HDR_BYTES, STEP_EPOCH, NCRISC_GO = 0x2000, 0x2000, 0x10000, 64, 0x38, 0x30
+CP_WORK_DONE, RPTR = 0x40, 0x84
 
 def worker_rects(cols:int) -> list[tuple[int, int, int, int]]: # columns 8 and 9 aren't Tensix (a write to a rect passes over them),
   return [(1, 2, cols + 1, 11), (cols + 2, 2, cols + 2, 9)]         # the top two cores of the last column are the CP and the DMA
@@ -79,7 +94,9 @@ class TTQueue(HWQueue): # the CP and the DMA core take the same 64 byte packets,
 
   def wait(self, signal:UOp, value:UOp, eq:bool=False): self.pkt(PKT_WAIT, int(eq), signal.getaddr(self.devs), value.cast(dtypes.uint64))
   def signal(self, signal:UOp, value:UOp): self.pkt(PKT_SIGNAL, 0, signal.getaddr(self.devs), value.cast(dtypes.uint64))
-  def timestamp(self, signal:UOp): self.pkt(PKT_TIMESTAMP, 0, signal.getaddr(self.devs))
+  def timestamp(self, signal:UOp): # a slot is [signal][timestamp]: the DMA core stamps 8 bytes after the address, the CP at it (fw cp.c)
+    addr = signal.getaddr(self.devs)
+    self.pkt(PKT_TIMESTAMP, 0, addr + UOp.const(8, dtypes.uint64) if self.queue.startswith("COMPUTE") else addr)
 
   def copy(self, dst:UOp, src:UOp, sz:int):
     for off in range(0, sz, MAX_COPY):
@@ -93,7 +110,9 @@ class TTQueue(HWQueue): # the CP and the DMA core take the same 64 byte packets,
     assert gz == 1 and isinstance(gx, int) and isinstance(gy, int) and gy <= GRID_ROWS, f"unsupported TT launch dims {(gx, gy, gz)}"
     lib = patch(make_program(prg, len(image:=prg.src[3].arg), self.devs[0]), [], image)
     # the CP fetches the program into its L1, and the first gx*gy workers (gy rows/col, or GRID_ROWS for 1D) run it
-    self.pkt(PKT_EXEC, EXEC_FETCH, CP_KERNELS, len(image), kernargs.getaddr(self.devs), (gx * gy) << 8 | (GRID_ROWS if gy == 1 else gy),
+    if TT_PMC and PROFILE: PMC_LAUNCHES[prg.key] = (gx * gy, GRID_ROWS if gy == 1 else gy)
+    flags = EXEC_FETCH | (EXEC_PROFILE if TT_PMC and PROFILE else 0)
+    self.pkt(PKT_EXEC, flags, CP_KERNELS, len(image), kernargs.getaddr(self.devs), (gx * gy) << 8 | (GRID_ROWS if gy == 1 else gy),
              8 * MAX_ARGS, lib.getaddr(self.devs))
 
   def submit(self, cmdbuf:UOp) -> UOp:
@@ -221,7 +240,33 @@ class KMDIface:
   def wait_for(self, core:tuple[int, int], addr:int, timeout:float=5.0):
     st = time.perf_counter()
     while self.read32(core, addr) != 1:
-      if time.perf_counter() - st > timeout: raise RuntimeError(f"TT core {core} did not boot")
+      if time.perf_counter() - st > timeout:
+        raise RuntimeError(f"TT core {core} did not boot\n" + format_state(self.state(workers=[core] if core in self.workers else [])))
+
+  # ** diagnostics: what the queues and the workers are doing, for a hang
+
+  def debug_bus(self, core:tuple[int, int], sig:int, daisy:int=7, rd_sel:int=1) -> int:
+    self.write32(core, DBG_BUS_CNTL, 1 << 29 | rd_sel << 25 | daisy << 16 | sig)
+    return self.read32(core, DBG_RD_DATA)
+
+  def state(self, workers:list[tuple[int, int]]|None=None, ctrl_words:int=16) -> dict:
+    queues = {}
+    for name, core, ring in (("CP", self.cp, CP_RING), ("DMA", self.dma, DMA_RING)):
+      wptr, rptr, ready = self.read32(core, WPTR), self.read32(core, RPTR), self.read32(core, READY)
+      # the command buffer it is on: the ring entry after the last one it retired
+      at = ring + ((rptr + 1) % RING_DEPTH) * RING_ENTRY * 4
+      entry = (self.read32(core, at) | self.read32(core, at + 4) << 32, self.read32(core, at + 8)) if wptr != rptr else None
+      queues[name] = {"core": core, "wptr": wptr, "rptr": rptr, "ready": ready, "entry": entry,
+                      **({"work_done": self.read32(core, CP_WORK_DONE)} if name == "CP" else {})}
+    ws = {}
+    for w in self.workers if workers is None else workers:
+      pcs = {r: self.debug_bus(w, 2 * k + 1) & 0x3FFFFFFF for r, k in RISC_PC_SIG.items()}
+      pcbuf = {r: ((v:=self.debug_bus(w, k)) >> 8 & 0xFF, v & 0xFF) for r, k in PCBUF_SIG.items()}
+      ws[w] = {"epoch": self.read32(w, STEP_EPOCH), "ncrisc_go": self.read32(w, NCRISC_GO), "ready": self.read32(w, WORK_READY),
+               "pcs": pcs, "pcbuf": pcbuf, "ctrl": [self.read32(w, CTRL_BASE + 4 * i) for i in range(ctrl_words)]}
+    return {"device": f"{self.card} ({self.cols} Tensix columns, {self.banks} DRAM banks)", "queues": queues, "workers": ws}
+
+  def dump_state(self, workers:list[tuple[int, int]]|None=None) -> str: return format_state(self.state(workers))
 
   def reset(self): self.write32((1, 2, self.cols + 2, 11), SOFT_RESET, RESET_ALL | RESET_HOLD) # every risc held, the Tensix sources too
 
@@ -229,10 +274,45 @@ class KMDIface:
     self.reset()
     self.set_power(False)
 
+def where_pc(pc:int) -> str:
+  # a worker pc: in the firmware, or in a code slot at the program offset the disassembler (DEBUG=5, VIZ) shows
+  if pc < WORKER_FW_END: return f"fw+{pc:#x}"
+  if CODE_SLOT <= pc < CODE_SLOT + 2 * CODE_SLOT_BYTES:
+    slot, off = divmod(pc - CODE_SLOT, CODE_SLOT_BYTES)
+    return f"slot{slot} prog+{off + PROG_HDR_BYTES:#06x}"
+  return f"{pc:#x}"
+
+def format_state(st:dict) -> str:
+  lines = [f"TT state: {st['device']}"]
+  for name, q in st["queues"].items():
+    busy = f"{(q['wptr'] - q['rptr']) & 0xFFFFFFFF} command buffers pending" if q["wptr"] != q["rptr"] else "idle"
+    lines.append(f"  {name:<3} core {q['core']}: wptr {q['wptr']} rptr {q['rptr']} ready {q['ready']}" +
+                 (f" work_done {q['work_done']}" if "work_done" in q else "") + f"  {busy}" +
+                 (f", on cmdbuf {q['entry'][0]:#x} ({q['entry'][1]} bytes)" if q["entry"] else ""))
+  # workers in the same state print once
+  groups:dict[tuple, list] = {}
+  for core, w in st["workers"].items():
+    pcs = tuple((r, "fw" if pc < WORKER_FW_END else where_pc(pc)) for r, pc in w["pcs"].items()) # firmware pcs vary while it polls
+    key = (w["epoch"], w["ncrisc_go"], w["ready"], pcs,
+           tuple(sorted(w["pcbuf"].items())), tuple(w["ctrl"]))
+    groups.setdefault(key, []).append((core, w))
+  if groups: lines.append(f"  {len(st['workers'])} workers in {len(groups)} states:")
+  for (epoch, go, ready, _, _, ctrl), members in sorted(groups.items(), key=lambda kv: len(kv[1])):
+    core, w = members[0]
+    cores = ", ".join(str(c) for c, _ in members[:6]) + (f" +{len(members) - 6}" if len(members) > 6 else "")
+    lines.append(f"    {len(members):3d} x [{cores}] epoch {epoch:#x} ({epoch >> 1} launches, slot {epoch & 1}) ncrisc_go {go:#x} ready {ready}")
+    lines.append("        pc " + "  ".join(f"{r} {where_pc(pc)}" for r, pc in w["pcs"].items()))
+    if any(p or g for p, g in w["pcbuf"].values()):
+      lines.append("        pc buffer waiting " + "  ".join(f"{r}: {p} SEMPOST {g} SEMGET" for r, (p, g) in w["pcbuf"].items() if p or g))
+    if any(ctrl): lines.append("        ctrl " + " ".join(f"ring{i // 8}.{['wr', 'rd'][i % 8]}={v:#x}" if i % 8 < 2 else f"+{4 * i:#x}={v:#x}"
+                                                      for i, v in enumerate(ctrl) if v))
+  return "\n".join(lines)
+
 class TTDevice(Compiled):
   renderers = [TTRenderer]
   ifaces = [KMDIface]
   tile_shape = (16, 16)
+  prof_sync_calls = bool(TT_PMC and PROFILE) # the counters are read on the host, after each call (codegen/hcq2.py sched_batches)
 
   def __init__(self, device:str=""):
     self.iface = self._select_iface(device)
@@ -245,3 +325,52 @@ class TTDevice(Compiled):
       Compiled.link_bufs |= {to_name(device, name, queue): Buffer(self.host, n, options=BufferSpec(external_ptr=l1.addr + off), preallocate=True)
                              for name, off, n in (("ring", ring, RING_DEPTH * RING_ENTRY * 4), ("ptrs", WPTR, 8))}
       Compiled.link_bufs |= {to_name(device, "put", queue): Buffer(self.host, 8, initial_value=bytes(8))}
+
+    self.pmc:TTCounters|None = None
+    if TT_PMC and PROFILE:
+      ports = [(c & 63, c >> 6) for c in DRAM_PORT_COORDS[:3 * self.iface.banks]]
+      (pmc:=TTCounters(self.iface, ports)).setup(self.iface.workers)
+      self.pmc, self.pmc_base, self.pmc_runs = pmc, pmc.niu_snapshot(self.iface.workers), itertools.count()
+    elif TT_PMC and DEBUG >= 1: print(colored("TT_PMC needs PROFILE=1 (or VIZ=1): the counters are read per profiled launch", "yellow"))
+
+  def collect_prof(self):
+    if self.pmc is not None: self._collect_pmc()
+    super().collect_prof()
+
+  def _collect_pmc(self):
+    pmc, workers = unwrap(self.pmc), self.iface.workers
+    after = pmc.niu_snapshot(workers)
+    # a profiled call runs in a batch of its own: its counters are the ones the workers stopped last
+    if (ents:=[(buf, e) for (buf, _), e in self.prof_ents.items() if e.profile_key in PMC_LAUNCHES]):
+      buf, e = ents[-1]
+      cores = launch_cores(*PMC_LAUNCHES[unwrap(e.profile_key)])
+      idx = [workers.index(c) for c in cores]
+      noc = niu_delta(self.pmc_base[0], after[0], HOST_READS_WORKER)
+      cycles, ev = pmc.read_tensix(cores)
+      ts = buf.host.view(fmt='Q')
+      # the CP stamps the compute queue before and after the launch; when they are empty, the longest core window is the launch time
+      us = max(0, ts[e.en_id] - ts[e.st_id]) / self.timestamp_divider
+      ev = ProfileTTPMCEvent(self.device, int.from_bytes(unwrap(e.profile_key)[:8], "little"), next(self.pmc_runs),
+                             str(getattr(e.name, "display_name", e.name)), us or max(cycles, default=0) / self.timestamp_divider,
+                             self.timestamp_divider, tuple(cores), tuple(cycles), {k: tuple(v) for k, v in ev.items()},
+                             {k: tuple(tuple(n[i] for i in idx) for n in v) for k, v in noc.items()},
+                             niu_delta(self.pmc_base[1], after[1], HOST_READS_DRAM), us_from_window=not us)
+      Compiled.profile_events.append(ev)
+      if DEBUG >= 2: print(format_event(ev))
+      after = pmc.niu_snapshot(workers) # the reads of the Tensix banks are NoC traffic too
+    self.pmc_base = after
+
+  def _at_profile_finalize(self):
+    # the clock calibration reads the timestamps of its own launches after they run: no synchronize between them
+    self.prof_sync_calls = False
+    try: super()._at_profile_finalize()
+    finally: self.prof_sync_calls = type(self).prof_sync_calls
+
+  def dump_state(self, workers:list[tuple[int, int]]|None=None) -> str:
+    print(st:=self.iface.dump_state(workers))
+    return st
+
+  def on_device_hang(self):
+    try: st = self.iface.dump_state()
+    except Exception as e: st = f"(reading the state failed: {e})"
+    raise RuntimeError(f"{self.device} hang detected: the queues did not finish in {self.wait_timeout_ms:.0f} ms\n{st}")

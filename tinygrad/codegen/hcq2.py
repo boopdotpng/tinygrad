@@ -378,6 +378,8 @@ def _finalize_batch(ctx:BatchCtx, skip_wait:bool=False) -> UOp:
                  estimates=Estimates(*[sum(x*n for x, n in Counter(t).items()) for t in zip(*[vars(e).values() for e in estimates])]).simplify())
   return sink.call(*slots.values(), hcq=info)
 
+def prof_sync_calls(dev:str) -> bool: return getattr(Device.get_class(dev), "prof_sync_calls", False)
+
 @rewrite_group(new_ctx=False)
 def sched_batches(l:UOp, profile:bool) -> UOp:
   copies = [c for c in l.src if c.op is Ops.CALL and c.body.op is Ops.STORE]
@@ -397,6 +399,8 @@ def sched_batches(l:UOp, profile:bool) -> UOp:
     run = list(grp)
     peers = {d: peer_group(d) for d in dedup(d[0] for _, d in run if d)}
     batches = [[(c, d[0], queue_for(c)) for c, d in run if peers[d[0]] == pg] for pg in dedup(peers.values())]
+    # a device that reads its hardware counters on the host after each call (TT) profiles one call per batch
+    if profile: batches = [[x] for b in batches for x in b] if any(prof_sync_calls(d) for b in batches for _, d, _ in b) else batches
     if hcq: srcs += [_finalize_batch(BatchCtx(batch, profile), batch is not batches[-1]) for batch in batches]
     else: srcs += [c for c, _ in run]
   return l.replace(src=tuple(srcs))

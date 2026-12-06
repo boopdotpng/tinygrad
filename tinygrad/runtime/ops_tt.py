@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, mmap, struct, time, errno, pathlib, itertools
+import os, mmap, struct, time, errno, pathlib
 from dataclasses import replace
 from tinygrad.codegen.hcq2 import HWQueue, to_name, patch, pack_args, make_program, unwrap_view, get_time_ms
 from tinygrad.uop.ops import UOp, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
@@ -330,7 +330,7 @@ class TTDevice(Compiled):
     if TT_PMC and PROFILE:
       ports = [(c & 63, c >> 6) for c in DRAM_PORT_COORDS[:3 * self.iface.banks]]
       (pmc:=TTCounters(self.iface, ports)).setup(self.iface.workers)
-      self.pmc, self.pmc_base, self.pmc_runs = pmc, pmc.niu_snapshot(self.iface.workers), itertools.count()
+      self.pmc, self.pmc_base, self.pmc_runs = pmc, pmc.niu_snapshot(self.iface.workers), 0
     elif TT_PMC and DEBUG >= 1: print(colored("TT_PMC needs PROFILE=1 (or VIZ=1): the counters are read per profiled launch", "yellow"))
 
   def collect_prof(self):
@@ -350,7 +350,8 @@ class TTDevice(Compiled):
       ts = buf.host.view(fmt='Q')
       # the CP stamps the compute queue before and after the launch; when they are empty, the longest core window is the launch time
       us = max(0, ts[e.en_id] - ts[e.st_id]) / self.timestamp_divider
-      ev = ProfileTTPMCEvent(self.device, int.from_bytes(unwrap(e.profile_key)[:8], "little"), next(self.pmc_runs),
+      self.pmc_runs += 1
+      ev = ProfileTTPMCEvent(self.device, int.from_bytes(unwrap(e.profile_key)[:8], "little"), self.pmc_runs - 1,
                              str(getattr(e.name, "display_name", e.name)), us or max(cycles, default=0) / self.timestamp_divider,
                              self.timestamp_divider, tuple(cores), tuple(cycles), {k: tuple(v) for k, v in ev.items()},
                              {k: tuple(tuple(n[i] for i in idx) for n in v) for k, v in noc.items()},

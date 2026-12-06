@@ -1,9 +1,10 @@
 import struct
 from dataclasses import dataclass
 from tinygrad.dtype import DType, dtypes
-from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
-from tinygrad.renderer import tc, Compiler
 from tinygrad.helpers import DEBUG
+from tinygrad.renderer import Compiler
+from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
+from tinygrad.renderer import tc
 from tinygrad.renderer.x86 import ISARenderer
 
 # a program is the code of the five RISCs of a Tensix core, each runs its own with the kernel args in its launch slot (16 x u64)

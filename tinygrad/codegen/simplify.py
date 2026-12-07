@@ -149,7 +149,7 @@ def reduce_collapse(red:UOp, u:UOp, pm:PatternMatcher=pm_reduce_collapse) -> UOp
 def reduce_load_collapse(ctx, red:UOp, u:UOp) -> UOp|None:
   ret = reduce_collapse(red, u, pm=pm_reduce_load_collapse)
   # TT generates DMA addresses on an integer RISC. Keep predicates that need the math core inside the reduction.
-  if ret is not None and ctx is not None and ctx.device == "TT":
+  if ret is not None and ctx is not None and getattr(ctx, "device", None) == "TT":
     if any(s.dtype in dtypes.floats or s.op is Ops.REDUCE for ix in ret.toposort() if ix.op is Ops.INDEX
            for idx in ix.src[1:] for s in idx.toposort()): return None
   return ret

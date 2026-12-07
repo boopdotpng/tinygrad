@@ -97,6 +97,12 @@ def _mov_imm(s:UOp) -> UOp:
     return ZERO if v == 0 else UOp.ins(RVOps.LI, (_cc(v),), dtypes.int32)
   return s
 
+def _label_key(u:UOp):
+  # regalloc rewrites a RANGE's runtime bound (e.g. a Variable) in some uses only, so name a loop by its axis, not its UOp
+  if u.op is Ops.RANGE: return ("range", u.arg)
+  if u.op is Ops.CALL and u.body.arg.code is RVOps.LABEL: return ("label", _label_key(u.src_without_body[0]))
+  return u
+
 def _real_srcs(x:UOp) -> tuple[UOp, ...]: return tuple(s for s in x.src_without_body if s.op is not Ops.NOOP)
 
 def _load_consts(x:UOp) -> UOp|None:
@@ -132,6 +138,9 @@ _RV32_ISEL = PatternMatcher([
   (UPat(Ops.GETADDR, src=(UPat(Ops.BUFFER, name="buf"),)), lambda buf: UOp.ins(RVOps.LI, (_cc(buf.arg.slot),), dtypes.int32)
    if buf.addrspace is AddrSpace.LOCAL else None),
   (UPat(Ops.SPECIAL, name="s"), lambda ctx, s: _isel_special(ctx, s)),
+  # runtime scalar (Variable) args: kernargs[slot] is a little-endian u64 at s0 + 8*slot, the low word holds the 32-bit value
+  (UPat(Ops.PARAM, name="p"), lambda p: UOp.ins(RVOps.LW, (S0, _cc(8 * p.arg.slot)), _dt(p))
+   if p.addrspace is AddrSpace.ALU and p.dtype.itemsize <= 4 else None),
   (UPat(Ops.CAST, dtypes.bool, (UPat.var("a"),)), lambda a: UOp.ins(RVOps.SLTU, (ZERO, a), dtypes.bool)),
   (UPat(Ops.CAST, dtypes.ints, (UPat.var("a"),), name="x"), lambda a,x:
    UOp.ins(RVOps.SRAI if x.dtype in dtypes.sints else RVOps.SRLI,
@@ -327,7 +336,7 @@ class RV32Renderer(ISARenderer):
     for u in uops:
       if u.op is not Ops.CALL: continue
       op, srcs = u.body.arg.code, _real_srcs(u)
-      if op is RVOps.LABEL: items.append(("label", srcs[0]))
+      if op is RVOps.LABEL: items.append(("label", _label_key(srcs[0])))
       elif isinstance(op, TensixInsn):
         word = op.encode()
         items.append(("words", [tensix.inline(word)] if u.dtype is dtypes.void else rv_li_words(self._regno(u), word)))
@@ -353,8 +362,8 @@ class RV32Renderer(ISARenderer):
       elif op in _STORES: items.append(("words", [int(_STORES[op](rs1=self._regno(srcs[0]), rs2=self._regno(srcs[1]), imm=_imm_val(srcs[2])))]))
       elif op is RVOps.LW_ABS: items.append(("words", _emit_mem_abs(rv32.lw, self._regno(u), _imm_val(srcs[0]))))
       elif op is RVOps.SW_ABS: items.append(("words", _emit_mem_abs(rv32.sw, self._regno(srcs[0]), _imm_val(srcs[1]))))
-      elif op in _BRANCH_OPS: items.append(("br", _BRANCH_OPS[op], self._regno(srcs[1]), self._regno(srcs[2]), srcs[0]))
-      elif op is RVOps.J: items.append(("j", srcs[0]))
+      elif op in _BRANCH_OPS: items.append(("br", _BRANCH_OPS[op], self._regno(srcs[1]), self._regno(srcs[2]), _label_key(srcs[0])))
+      elif op is RVOps.J: items.append(("j", _label_key(srcs[0])))
       else: raise NotImplementedError(f"RV32 encode {op}")
 
     # Iterative branch relaxation: start with 1 word per conditional branch, relax to 2 words if offset overflows signed 13-bit

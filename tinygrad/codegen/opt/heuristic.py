@@ -5,54 +5,6 @@ from tinygrad.uop.ops import Ops, UOp, resolve, AxisType
 from tinygrad.codegen.late.coalesce import image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
 
-def tt_matmul_optimizations(tk:Scheduler) -> Scheduler:
-  # Global dimensions are numbered in reverse allocation order. Reserve the two service cores in the last column.
-  cols = int(tk.ren.target.get("cols",14))
-  w = next((u for u in tk.ast.toposort() if u.op is Ops.WMMA),None)
-  if w is None: return tk
-  left,right = (set(v.ranges) for v in w.src[:2])
-  output = set(tk.rngs)-tk.reduce_ranges
-  batch = [r for r in tk.rngs if r in left & right & output and r.axis_type is AxisType.WEAK]
-  ms,ns = ([r for r in tk.rngs if r in axes & output and r.axis_type is AxisType.WEAK] for axes in (left-right,right-left))
-  workers = cols*10-2
-  major_m = [r for r in ms if int(r.vmax)+1>=16]
-  tile_grid = not batch and len(major_m)==1 and len(ns)==1 and int(ns[0].vmax)+1>=16
-  if tile_grid or (len(batch)==len(ns)==1 and prod(int(r.vmax)+1 for r in ms)<=2):
-    # Flatten the output blocks onto dense worker IDs, including the eight workers of the last column.
-    # A partial final wave computes a valid block and suppresses its store.
-    b,nr = (major_m if tile_grid else batch)[0],ns[0]
-    width = int(nr.vmax)+1
-    group = 4 if width%4==0 else 1
-    blocks = width//group
-    height = int(b.vmax)+1
-    tile_rows = next(g for g in (4,2,1) if g==1 or (tile_grid and height%g==0 and blocks*height//g>=min(128,workers)))
-    jobs = blocks*(height//tile_rows)
-    if tile_grid: workers = next((v for v in range(workers,workers-workers//8,-1) if jobs%v==0),workers)
-    if jobs >= workers:
-      from tinygrad.codegen.simplify import pm_flatten_range
-      core = UOp.range(workers,next(tk.opt_range),AxisType.GLOBAL)
-      wave = UOp.range((jobs+workers-1)//workers,next(tk.opt_range),AxisType.WEAK)
-      job = wave*workers+core
-      column = (job%blocks)*group
-      if group>1: column = column+UOp.range(group,next(tk.opt_range),AxisType.WEAK)
-      stores = {u:u.replace(src=(u.src[0].replace(src=(u.src[0].src[0],u.src[0].src[1].valid(job<jobs))),*u.src[1:]))
-                for u in tk.ast.toposort() if u.op is Ops.STORE}
-      row = ((job%jobs)//blocks)*tile_rows
-      if tile_rows>1: row = row+UOp.range(tile_rows,next(tk.opt_range),AxisType.WEAK)
-      tk.ast = tk.ast.substitute(stores).substitute({b:row,nr:column},extra_pm=pm_flatten_range)
-      return tk
-  for operand,limit in ((0,10),(1,cols)):
-    axes = w.src[operand].ranges.keys() - w.src[1-operand].ranges.keys()
-    if operand == 0:
-      # Partial GEMMs also have a batch/split axis. Use it for rows when M supplies too few independent faces.
-      axes |= (w.src[0].ranges.keys() & w.src[1].ranges.keys()) - tk.reduce_ranges
-    candidates = [r for r in tk.rngs if r in axes and r.axis_type is AxisType.WEAK and r not in tk.reduce_ranges]
-    if candidates:
-      g,r = max(((next((g for g in range(min(limit,int(r.vmax)+1),1,-1) if (int(r.vmax)+1)%g == 0),1),r)
-                 for r in candidates),key=lambda p:p[0])
-      if g > 1: tk.apply_opt(Opt(OptOps.SPLIT,tk.rngs.index(r),(g,AxisType.GLOBAL,True)))
-  return tk
-
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # first try the tensor cores
   """ Attempts to apply a tensor core optimization to the kernel. If one exists and applies properly, return true, otherwise return false.
@@ -72,16 +24,14 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
     2: allows kernels with M, N, K axes that are not multiples of the tensor core dimensions by applying padding those axes as needed
   TC_MIN_GLOBALS -- do not upcast N when it would drop the specified global count
   """
-  # NOTE: unless TC_OPT is > 0, we only trigger tensor cores if there's only one reduce axis (or tile renderer with multi-reduce)
-  if USE_TC > 0 and (len({k.rngs[i].axis_id[0] for i in k.axes_of(reduce=True)}) == 1 or (TC_OPT.value >= 1) or not k.ren.devectorize):
+  # NOTE: unless TC_OPT is > 0, we only trigger tensor cores if there's only one reduce axis
+  if USE_TC > 0 and (len(k.axes_of(reduce=True)) == 1 or (TC_OPT.value >= 1)):
     for axis in range(3):
       tk = k.copy()
       # check TC first and apply hand-coded opts if successful
-      tc_opt = (2 if len(tk.reduce_ranges) == 1 else 1) if not tk.ren.devectorize else TC_OPT.value
-      try: rngs = tk.apply_opt(Opt(OptOps.TC, axis, (TC_SELECT.value, tc_opt, USE_TC.value)))
+      try: rngs = tk.apply_opt(Opt(OptOps.TC, axis, (TC_SELECT.value, TC_OPT.value, USE_TC.value)))
       except KernelOptError: continue
       def split(idx, size, atype): rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
-      if not tk.ren.devectorize: return tt_matmul_optimizations(tk)
       if TC_MIN_GLOBALS: # attempt to upcast M, local N, upcast N, skipping upcast N if we'd end up with too few globals
         if (size:=next(filter(lambda sz: rngs[1].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None: split(1, size, AxisType.UPCAST)
         if tk.ren.has_local and (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None:
@@ -97,40 +47,6 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
 
   # make a copy so it does not mutate the input
   k = k.copy()
-
-  # Tile-native accelerators (e.g. Tenstorrent Blackhole): upcast up to 16x16 (256) tile and distribute outer dims across workers
-  if not k.ren.devectorize or k.ren.target.device == "TT":
-    workers = 10 * int(k.ren.target.get("cols", 14)) - 2
-    # Reserve Dst space for index tiles and spills when many distinct operands must be unpacked together.
-    tile_limit = 128 if len(k.bufs) > 16 else 256
-    # Prefer upcasting axes that have stride-1 in loads/stores (contiguous DMA bursts), breaking ties rightmost-first
-    def _stride1_score(ax:int) -> tuple[int, int]:
-      rng = k.rngs[ax]
-      return (sum(any(c is rng for c in b.src[1].get_idx().split_uop(Ops.ADD)) for b in k.bufs), ax)
-    for rng in [k.rngs[ax] for ax in sorted(k.upcastable_dims(), key=_stride1_score, reverse=True)]:
-      if k.upcast_size() >= tile_limit: break
-      if rng not in k.rngs: continue
-      ax = k.rngs.index(rng)
-      if not isinstance(n := k.full_shape[ax], int): continue
-      max_sz = min(16 if k.ren.devectorize else 256, tile_limit // k.upcast_size())
-      for sz in (256, 128, 64, 32, 16):
-        if sz <= max_sz and n % sz == 0:
-          k.apply_opt(Opt(OptOps.SPLIT, ax, (sz, AxisType.UPCAST)))
-          break
-    # Distribute up to 2 outer tile dims across available worker cores (1D gidx0 up to workers, or 2D gidx0 x gidx1 with gidx1 <= 10)
-    g0 = 1
-    for _ in range(2):
-      lim = workers if g0 == 1 else min(10, workers // g0)
-      if lim <= 1: break
-      for ax in k.axes_of(AxisType.WEAK, reduce=False):
-        if isinstance(n := k.full_shape[ax], int) and n > 1:
-          g = next((d for d in range(min(n, lim), 0, -1) if n % d == 0), 1)
-          if g > 1:
-            k.apply_opt(Opt(OptOps.SPLIT, ax, (g, AxisType.GLOBAL, True)))
-            g0 = g if g0 == 1 else g0 * g
-            break
-      else: break
-    return k
 
   # upcast float4 images, this must be early so we don't accidentally add locals before the upcast
   if IMAGE:

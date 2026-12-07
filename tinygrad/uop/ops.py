@@ -372,7 +372,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
         return tuple([int(r.vmax+1) for r in self.src[1:]])+self.src[0].shape
 
       case Ops.WMMA:
-        if not self.src[2].shape: return ()
         wmma_b = _broadcast_shape(self.src[0].shape[:-1], self.src[1].shape[:-1], self.src[2].shape[:-1])
         return wmma_b + (self.src[2].shape[-1],)
 
@@ -452,9 +451,6 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op is Ops.UNSHARD: return self.src[1:]
     # MSELECT picks a single lane, so consumers are no longer indexed by the source's device range.
     if self.op is Ops.MSELECT: return tuple(r for r in self.src[0].ranges if r.axis_type is AxisType.DEVICE)
-    if self.op is Ops.WMMA and self.arg[3] is not None:
-      in_axes = {a for f in self.arg[3][:2] for a, n in f if n > 1} - {a for a, n in self.arg[3][2] if n > 1}
-      return tuple(dedup(r for s in self.src[:2] for r in s.ranges if r.arg in in_axes))
     return ()
 
   # determine what ranges this is in

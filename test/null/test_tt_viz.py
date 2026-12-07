@@ -4,10 +4,15 @@ from tinygrad.uop.ops import UOp, Ops, AxisType, KernelInfo
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import Target, Context, ansistrip
 from tinygrad.device import ProfileProgramEvent
-from tinygrad.renderer.tt import TTRenderer, TTCompiler, pack_program, PROG_HDR, RET
+from tinygrad.renderer.tt import TTRenderer, TTCompiler, pack_program, PROG_HDR
 from tinygrad.renderer.tt import disasm
 from tinygrad.runtime.autogen.tt import rv32, tensix, cfg, hw
 from tinygrad.runtime.support import tt_counters as ttc
+
+# a lowered `(x + 1).exp2()` elementwise program (256 f32), assembled by the TT lowering before its rewrite: the disassembler
+# and viz tests only need a real program, not the lowering that produced it
+TT_PROGRAM = (pathlib.Path(__file__).parent / "fixtures" / "tt_elementwise_exp2.bin").read_bytes()
+NEEDS_LOWERING = "TT kernel lowering removed pending rewrite"
 
 def compile_tt(sink:UOp) -> bytes:
   ren = TTRenderer(Target("TT"))
@@ -21,7 +26,7 @@ def elementwise(fxn, dtype=dtypes.float32, n=256, nin=1):
 class TestTTDisasm(unittest.TestCase):
   @classmethod
   def setUpClass(cls):
-    cls.lib = compile_tt(elementwise(lambda x: (x + 1).exp2()))
+    cls.lib = TT_PROGRAM
     cls.text = disasm.disassemble(cls.lib)
 
   def test_compiler_hook(self):
@@ -29,6 +34,7 @@ class TestTTDisasm(unittest.TestCase):
     with contextlib.redirect_stdout(out:=io.StringIO()): TTCompiler().disassemble(self.lib)
     self.assertEqual(out.getvalue().strip(), self.text)
 
+  @unittest.skip(NEEDS_LOWERING)
   def test_debug5_prints(self):
     with Context(DEBUG=5), contextlib.redirect_stdout(out:=io.StringIO()): compile_tt(elementwise(lambda x: x + x))
     self.assertIn("# TT program:", out.getvalue())
@@ -98,15 +104,6 @@ class TestTTDisasm(unittest.TestCase):
     self.assertEqual(disasm.tensix_comment(tensix.decode(tensix.SETC16(word=cfg.THREAD.dst_offset.word, value=256))), "thread.dst_offset=0x100")
     self.assertEqual(disasm.tensix_comment(tensix.decode(tensix.WRCFG(gpr=3, word=up.base_addr[0].word))), "unpack[0].base_addr[0] <- gpr3")
 
-  def test_semaphores_match_lowering(self):
-    from tinygrad.renderer.tt import lower
-    self.assertEqual(disasm.SEMAPHORES, {getattr(lower, n): n for n in ("SEM_UNP_FREE", "SEM_MATH_PACK", "SEM_UNP_DONE")})
-    self.assertEqual(disasm.MOP_CFG_BASE, lower.MOP_CFG_BASE)
-    from tinygrad.renderer.tt import rv32 as rv
-    self.assertEqual(disasm.ABI, rv._NAMES)
-    self.assertEqual(disasm.GP_BASE, rv.GP_BASE)
-    self.assertEqual(struct.pack("<3I", *disasm.RET_WORDS), RET)
-
   def test_rv32_decode_all(self):
     for name, f in rv32.RV32.items():
       fields = {k: v for k, v in (("rd", 9), ("rs1", 10), ("rs2", 11)) if k in [x.name for x in f.func._fields]}
@@ -149,7 +146,7 @@ class TestTTDisasm(unittest.TestCase):
 
 class TestTTVizAsm(unittest.TestCase):
   def test_viz_asm_structure(self):
-    lib = compile_tt(elementwise(lambda x: (x + 1).exp2()))
+    lib = TT_PROGRAM
     ret = disasm.viz_asm(lib)
     p = disasm.decode_program(lib)
     pcs = [i.pc for v in p.insns.values() for i in v]
@@ -172,6 +169,7 @@ class TestTTVizAsm(unittest.TestCase):
     self.assertEqual(tok[0], {"st": "call", "keys": ["call"], "kind": 0})
     self.assertTrue(tok[-1]["st"].startswith("# KAPI_"))
 
+  @unittest.skip(NEEDS_LOWERING)
   def test_viz_render_asm_from_trace(self):
     sys.path.insert(0, str(pathlib.Path(__file__).parent))
     from test_viz import save_viz

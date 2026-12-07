@@ -1,14 +1,11 @@
 import unittest
 from unittest.mock import patch
 import numpy as np
-from tinygrad import Device, Tensor, TinyJit, dtypes, nn
-from tinygrad.codegen.opt.postrange import apply_opts
-from tinygrad.codegen.simplify import pm_flatten_range, pm_simplify_ranges, pm_split_ranges, pm_load_collapse
+from tinygrad import Device, Tensor, TinyJit, nn
+from tinygrad.codegen.simplify import pm_flatten_range, pm_split_ranges
 from tinygrad.codegen.tile import default_tile_layout, tiled_dims, apply_tile_layout
-from tinygrad.helpers import Context, Target
-from tinygrad.renderer.tt import TTRenderer
-from tinygrad.runtime import ops_python
-from tinygrad.uop.ops import AxisType, Ops, graph_rewrite
+from tinygrad.helpers import Context
+from tinygrad.uop.ops import Ops, graph_rewrite
 from tinygrad.uop.symbolic import sym
 
 def _read_tiled(t:Tensor, ts:tuple[int, int]=(8, 16)) -> np.ndarray:
@@ -84,16 +81,6 @@ class TestTiledStorage(unittest.TestCase):
     self.assertEqual(tiled_dims((4, 77, 300), ts), ((4, 80, 304), (4, 5, 19, 16, 16)))
     self.assertEqual(tiled_dims((32, 2, 64), ts)[0], (64, 64))
     self.assertEqual(tiled_dims((512, 1, 32, 20, 20, 5, 5), ts)[1], (512, 2, 625, 16, 16))
-    # Conv weights & small-spatial activations use channels-last TileLayout.perm with 1.00x padding
-    for sh, exp_view, exp_perm in [
-      ((64, 64, 3, 3), (3, 3, 64, 64), (2, 3, 0, 1)),
-      ((32, 1, 5, 5), (5, 5, 1, 32), (2, 3, 1, 0)),
-      ((1, 64, 64, 3, 3), (3, 3, 64, 64), (0, 3, 4, 1, 2)),
-      ((8, 64, 14, 14), (14, 112, 64), (2, 3, 0, 1)),
-    ]:
-      tl = default_tile_layout(sh, ts)
-      self.assertEqual((tl.view_shape, tl.perm), (exp_view, exp_perm))
-      self.assertEqual(tl.phys_numel, tl.logical_numel)
 
   def test_int_div_no_trap_on_padding(self):
     # padded lanes load 0: integer division must not run on them (SIGFPE on CPU)
@@ -238,119 +225,6 @@ class TestTiledStorage(unittest.TestCase):
       ref_xsm = np.exp(x - x.max(-1, keepdims=True)); ref_xsm /= ref_xsm.sum(-1, keepdims=True)
       np.testing.assert_allclose(_read_tiled(p_x.softmax(-1).realize()), ref_xsm, atol=1e-4)
       np.testing.assert_allclose(_read_tiled((p_x @ p_w).realize()), x @ w, atol=1e-4, rtol=1e-4)
-
-  def test_native_tt_wmma(self):
-    from tinygrad.codegen import full_rewrite_to_sink
-    from tinygrad.renderer.tt.lower import stage_kernel
-    from tinygrad.renderer.tt.rv32 import RVOps, _imm_val
-    from tinygrad.runtime.autogen.tt import hw, tensix
-    from tinygrad.renderer.tt.isa import TensixInsn
-    with patch.object(Device.get_class("NULL"), "tile_shape", (16,16)), Context(DEV="NULL"):
-      for dt in (dtypes.bfloat16,dtypes.float16,dtypes.float32):
-        with self.subTest(dtype=dt):
-          a,b = [Tensor.empty(512,512,dtype=dt).realize() for _ in range(2)]
-          result = a@b
-          if dt is dtypes.bfloat16: result = (result+Tensor.empty(512,dtype=dt).realize()).silu()
-          sink, = [c.body for c in result.schedule_linear().src if c.body.op is Ops.SINK]
-          sink = full_rewrite_to_sink(sink,TTRenderer(Target("TT")))
-          self.assertEqual([(u.arg,u.vmax+1) for u in sink.toposort() if u.op is Ops.SPECIAL],[("gidx0",128)])
-          roles,_ = stage_kernel(sink)
-          def words(role):
-            return [u.body.arg.code for u in roles[role].toposort() if u.op is Ops.CALL and isinstance(u.body.arg.code,TensixInsn)]
-          ops = tensix.TensixOp
-          reads = [w for w in words("trisc0") if w.op is ops.UNPACR and w.field("set_dvalid")]
-          self.assertEqual({w.field("unpacker") for w in reads},{0,1})
-          math = words("trisc1")
-          block = [w for w in math if w.op is ops.MVMUL]
-          self.assertGreaterEqual(len({w.field("dst") for w in block}),6)
-          self.assertEqual([w.field("addr_mod") for w in block].count(4),1)  # only the last face advances the phase
-          self.assertEqual(block[-1].field("addr_mod"),4)
-          if dt is not dtypes.bfloat16: self.assertFalse(any(w.op in (ops.SFPLOAD,ops.SFPSTORE) for w in math))
-          self.assertTrue(any(w.op is ops.REPLAY and w.field("length")==len(block) for w in math))
-          self.assertIn(ops.MOP,[w.op for w in math])
-          self.assertIn(ops.PACR,[w.op for w in words("trisc2")])
-          if dt is dtypes.bfloat16: self.assertTrue(any(w.op in (ops.SFPMAD,ops.SFPMUL) for w in math))
-          kapi = [u.src_without_body for u in roles["brisc"].toposort() if u.op is Ops.CALL and u.body.arg.code is RVOps.CALL_KAPI]
-          dma = [args for args in kapi if _imm_val(args[0])==hw.KAPI_DMA]
-          bursts = [_imm_val(args[4]) for args in dma]
-          bursts += [_imm_val(args[4]) & 0xffffff for args in kapi if _imm_val(args[0])==hw.KAPI_STREAM_FILL]
-          self.assertGreaterEqual(max(bursts),4096)
-          if dt is dtypes.bfloat16: self.assertTrue(any(_imm_val(args[0])==hw.KAPI_L1_COPY for args in kapi))
-          self.assertTrue(any(u.op is Ops.CALL and u.body.arg.code is RVOps.LW_ABS and _imm_val(u.src_without_body[0])==hw.PC_BUF+4
-                              for u in roles["trisc0"].toposort()))
-
-  def test_tt_wmma(self):
-    NullDev = Device.get_class("NULL")
-    from tinygrad.renderer import tc
-    ren = TTRenderer(Target("TT", arch="p150a"))
-    self.assertEqual(ren.tensor_cores, tc.tt_bh)
-    def opt_sink(fn):
-      with patch.object(NullDev, "tile_shape", (16, 16)):
-        result = fn()
-        lin = result.schedule_linear()
-        sinks = [c.src[0] for c in lin.src if c.src[0].op is Ops.SINK]
-        self.assertEqual(len(sinks), 1)
-        ast = graph_rewrite(sinks[0], pm_load_collapse)
-        ast = apply_tile_layout(ast, pad=True)
-        ast = graph_rewrite(ast, pm_split_ranges+pm_flatten_range, init_ctx=dict)
-        ast = graph_rewrite(ast, sym+pm_flatten_range)
-        ast = graph_rewrite(ast, pm_flatten_range+pm_simplify_ranges, init_ctx=dict)
-        return apply_opts(ast, ren), result.ndim
-
-    for fn, dt, _, expect in [
-      (lambda: Tensor.empty(77, 300, dtype=dtypes.bfloat16, device="NULL").realize() @
-               Tensor.empty(300, 200, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
-      (lambda: Tensor.empty(77, 300, dtype=dtypes.bfloat16, device="NULL").realize() @
-               Tensor.empty(200, 300, dtype=dtypes.bfloat16, device="NULL").realize().T +
-               Tensor.empty(200, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
-      (lambda: Tensor.empty(300, 77, dtype=dtypes.bfloat16, device="NULL").realize().T @
-               Tensor.empty(300, 200, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
-      (lambda: Tensor.empty(4, 77, 300, dtype=dtypes.bfloat16, device="NULL").realize() @
-               Tensor.empty(4, 300, 200, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
-      (lambda: Tensor.empty(4, 50, 300, dtype=dtypes.bfloat16, device="NULL").realize() @
-               Tensor.empty(4, 300, 200, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
-      (lambda: Tensor.empty(4, 19, 64, dtype=dtypes.bfloat16, device="NULL").realize() @
-               Tensor.empty(4, 64, 64, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
-      (lambda: Tensor.empty(2, 8, 19, 64, dtype=dtypes.bfloat16, device="NULL").realize() @
-               Tensor.empty(2, 8, 64, 19, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
-      (lambda: Tensor.empty(77, 300, dtype=dtypes.half, device="NULL").realize() @
-               Tensor.empty(300, 200, dtype=dtypes.half, device="NULL").realize(), dtypes.half, 0, True),
-      (lambda: Tensor.empty(77, 300, dtype=dtypes.float, device="NULL").realize() @
-               Tensor.empty(300, 200, dtype=dtypes.float, device="NULL").realize(), dtypes.float, 0, True),
-    ]:
-      opt, ndim = opt_sink(fn)
-      wmmas = [u for u in opt.toposort() if u.op is Ops.WMMA]
-      self.assertEqual(len(wmmas), 1 if expect else 0)
-      if expect:
-        self.assertEqual(wmmas[0].arg[:3], ((16, 8, 16), dt, 1))
-        self.assertEqual(sum(1 for u in opt.toposort() if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD)), 0)
-
-    # End-to-end execution of tiled WMMA on PYTHON::TT including NaN-poisoned K-tail padding
-    PyDev = Device.get_class("PYTHON")
-    rng = np.random.default_rng(7)
-    a_np = rng.standard_normal((23, 35)).astype(np.float16)
-    b_np = rng.standard_normal((35, 29)).astype(np.float16)
-    w_np = rng.standard_normal((29, 35)).astype(np.float16)
-    bias_np = rng.standard_normal((29,)).astype(np.float16)
-    orig_wmma, calls = ops_python.wmma, [0]
-    def counted(*a, **kw):
-      calls[0] += 1
-      return orig_wmma(*a, **kw)
-    with patch.object(PyDev, "tile_shape", (16, 16)), patch.object(ops_python, "wmma", counted), Context(DEV="PYTHON::TT"):
-      a_t = Tensor(a_np, device="PYTHON").realize()
-      b_t = Tensor(b_np, device="PYTHON").realize()
-      raw_a = np.frombuffer(a_t.uop.storage_base.buffer.as_memoryview(), dtype=np.float16).reshape(2, 3, 16, 16)
-      raw_a[1, :, 7:, :] = np.nan; raw_a[:, 2, :, 3:] = np.nan
-      raw_b = np.frombuffer(b_t.uop.storage_base.buffer.as_memoryview(), dtype=np.float16).reshape(3, 2, 16, 16)
-      raw_b[2, :, 3:, :] = np.nan; raw_b[:, 1, :, 13:] = np.nan
-      got = (a_t @ b_t).numpy()
-      self.assertEqual(calls[0], 24)
-      np.testing.assert_allclose(got.astype(np.float32), a_np.astype(np.float32) @ b_np.astype(np.float32), atol=2e-2)
-      calls[0] = 0
-      got_wt = (a_t @ Tensor(w_np, device="PYTHON").realize().T + Tensor(bias_np, device="PYTHON").realize()).numpy()
-      self.assertEqual(calls[0], 24)
-      np.testing.assert_allclose(got_wt.astype(np.float32),
-        a_np.astype(np.float32) @ w_np.astype(np.float32).T + bias_np.astype(np.float32), atol=2e-2)
 
 if __name__ == "__main__":
   unittest.main()

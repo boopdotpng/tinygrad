@@ -37,12 +37,11 @@ def split_threefry(counter:UOp, key:UOp) -> UOp:
   return lo | (hi << 32)
 
 def _lower_tt_sink(sink:UOp) -> UOp|None:
-  if sink.src and all(u.op is Ops.CALL and u.body.op is Ops.NATIVE and isinstance(u.body.arg.code, Role) for u in sink.src): return None
+  # programs that are already native role code (hand-written or pre-lowered) pass straight through
   if all(u.op is Ops.CALL and u.body.op is Ops.NATIVE for u in sink.src): return None
-  from tinygrad.renderer.tt.lower import stage_kernel
-  grid_2d = any(u.op is Ops.SPECIAL and u.arg == "gidx1" for u in sink.toposort())
-  roles, ctrl_bytes = stage_kernel(sink)
-  return UOp(Ops.SINK, src=tuple(UOp.ins(Role(role, ctrl_bytes, grid_2d), body.src, dtypes.void) for role, body in roles.items()), arg=sink.arg)
+  # TODO: the tiled-kernel lowering (loads/compute/stores -> unpack/math/pack/DMA role programs) is being rewritten on top of
+  # ParamArg.tile layouts; until then TT can only run native programs.
+  raise NotImplementedError("TT kernel lowering was removed pending a rewrite on ParamArg.tile layouts")
 
 class TTCompiler(Compiler): # TT programs are assembled by the renderer; this only reads them back
   def disassemble(self, lib:bytes):
@@ -53,7 +52,6 @@ class TTRenderer(ISARenderer):
   device = "TT"
   tensor_cores = tc.tt_bh
   devectorize = False
-  supports_float_index = False
   has_local = False
   global_max = (138, 10, 1)
   code_for_op = {x: lambda: None for x in (
@@ -71,10 +69,6 @@ class TTRenderer(ISARenderer):
 
   def supported_dtypes(self) -> set[DType]:
     return super().supported_dtypes() - {dtypes.float64, dtypes.int64, dtypes.uint64, *dtypes.fp8s}
-
-  def check_budget(self, kernel:UOp, lowered:UOp) -> None:
-    from tinygrad.renderer.tt.budget import check_budget
-    check_budget(kernel, lowered)
 
   def linearize(self, sink:UOp) -> list[UOp]:
     from tinygrad.renderer.tt.rv32 import RV32Renderer

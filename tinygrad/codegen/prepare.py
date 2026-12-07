@@ -7,7 +7,7 @@ from tinygrad.helpers import prod, getenv, all_int, DEBUG, SPLIT_REDUCEOP, OPENP
 from tinygrad.codegen.indexing import apply_movement_op
 from tinygrad.codegen.allreduce import create_allreduce_function
 from tinygrad.codegen.multi import multi_pm
-from tinygrad.codegen.tile import dev_tile_shape, choose_tile_layout, _can_compute
+from tinygrad.codegen.tile import choose_tile_layout, _can_compute
 
 def forward_call_outputs(sink:UOp) -> UOp:
   placed:dict[UOp, UOp] = {}
@@ -110,14 +110,6 @@ def split_reduceop(reduce:UOp, x:UOp):
   if prod(reduce.shape) == 0: return None
   if not SPLIT_REDUCEOP or not all_int(x.shape): return None
   workers = _no_local_workers(x.device)
-  # Keep partial GEMMs in (split, M, N) order so each worker still sees complete tiled MVMUL fragments.
-  if workers > 1 and dev_tile_shape(x.device) is not None and reduce.arg == (Ops.ADD,1) and x.ndim == 3:
-    k,m,n = x.shape
-    value = x
-    while value.op in GroupOp.Movement|{Ops.CAST}: value = value.src[0]
-    if m*n <= workers*512 and n >= 16 and k >= 1024 and value.op is Ops.MUL:
-      if parts:=next((p for p in (16,8,4,2) if k%(16*p)==0 and k//p>=128),None):
-        return x.unflatten(0,(parts,-1))._rop(Ops.ADD,(1,)).contiguous()._rop(Ops.ADD,(0,))
   # Without local workgroup reduces (GROUP), split medium-sized reduces across global workers when outputs won't saturate them.
   threshold = getenv("REDUCEOP_SPLIT_THRESHOLD", 1024 if workers > 1 and prod(reduce.shape) < workers*512 else 32768)
   if prod(x.shape[:reduce.arg[1]]) < threshold: return None

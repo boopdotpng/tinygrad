@@ -98,34 +98,6 @@ def dev_tile_shape(dev:str|tuple[str, ...]|None) -> tuple[int, int]|None:
   from tinygrad.device import Device
   return Device.get_class(d).tile_shape
 
-def channels_last_tile_layout(shape:tuple[sint, ...], ts:tuple[int, int]) -> TileLayout|None:
-  """Spatial / channels-last TileLayout permuting `(B, C, *sp)` -> `(*sp, B, C)` (or `(1, Cout, Cin, *sp)` ->
-  `(*sp, Cout, Cin)`, or `(Cout, Cin<tc, *small_sp)` -> `(*small_sp, Cin, Cout)`), then widening `R` leftwards."""
-  if not shape or not all_int(shape) or 0 in shape: return None
-  ishape = tuple(int(x) for x in shape)
-  tr, tc = ts
-  # Leading size-1 group dim (e.g. dW `(1, Cout, Cin, kh, kw)`)
-  if len(ishape) >= 4 and ishape[0] == 1 and ishape[1] >= tc and ishape[2] >= tc:
-    sp = ishape[3:]
-    perm = (0, *range(3, len(ishape)), 1, 2)
-    s, c = [d for d in (*sp, ishape[1]) if d != 1], ishape[2]
-  elif len(ishape) >= 3 and ishape[1] >= tc:
-    b, c, sp = ishape[0], ishape[1], ishape[2:]
-    perm = (*range(2, len(ishape)), 0, 1)
-    s = [d for d in (*sp, b) if d != 1]
-  elif len(ishape) >= 3 and ishape[0] >= tc and ishape[1] < tc and all(d < tc for d in ishape[2:]):
-    # Conv weight with small Cin (e.g. `(32, 1, 5, 5)` or `(32, 3, 3, 3)`): put Cout in columns
-    cout, cin, sp = ishape[0], ishape[1], ishape[2:]
-    perm = (*range(2, len(ishape)), 1, 0)
-    if cin == 1: return TileLayout(ishape, (*sp, 1, cout), (1, tc), perm=perm)
-    s, c = [d for d in (*sp, cin) if d != 1], cout
-  else:
-    return None
-  if not s: return TileLayout(ishape, (1, c), (1, tc), perm=perm)
-  h = s.pop()
-  while h < tr and s: h *= s.pop()
-  return TileLayout(ishape, (*s, h, c), (row_tile(h, tr), tc), perm=perm)
-
 def default_tile_layout(shape:tuple[sint, ...], ts:tuple[int, int]) -> TileLayout|None:
   """Minimal byte-efficient storage layout for a concrete non-empty tensor shape, or None if untiled."""
   if not shape or not all_int(shape) or 0 in shape: return None
@@ -140,8 +112,7 @@ def default_tile_layout(shape:tuple[sint, ...], ts:tuple[int, int]) -> TileLayou
   # 3. Partition s into (*B, R, C):
   #    - Full-width last dim (>=tc): C = s[-1]; keep R = s[-2] if >=tr (never straddles BMM/attn),
   #      only widen R leftwards if s[-2] < tr (avoids 2x-8x bloat on KV caches & SWA).
-  #    - Narrow last dim (<tc): prefer channels-last `(*sp, B, C)` when all trailing spatial dims are <tc
-  #      (conv weights, dW, small-spatial conv activations), else pick trailing C minimizing phys_numel.
+  #    - Narrow last dim (<tc): pick the trailing C minimizing phys_numel.
   def make(k:int) -> TileLayout:
     c, j = prod(s[k:]), k - 1
     h = s[j]
@@ -149,12 +120,7 @@ def default_tile_layout(shape:tuple[sint, ...], ts:tuple[int, int]) -> TileLayou
       while h < tr and j > 0: j -= 1; h *= s[j]
     return TileLayout(ishape, (*s[:j], h, c), (row_tile(h, tr), tc))
   if s[-1] >= tc: return make(len(s) - 1)
-  best = min((make(k) for k in range(1, len(s))), key=lambda l: (l.phys_numel, -len(l.view_shape)))
-  sp_start = 3 if (len(ishape) >= 4 and ishape[0] == 1 and ishape[1] >= tc and ishape[2] >= tc) else 2
-  if len(ishape) >= 3 and all(d < tc for d in ishape[sp_start:]):
-    if (cl := channels_last_tile_layout(ishape, ts)) is not None and cl.phys_numel <= best.phys_numel * 1.15:
-      return cl
-  return best
+  return min((make(k) for k in range(1, len(s))), key=lambda l: (l.phys_numel, -len(l.view_shape)))
 
 def choose_tile_layout(shape:tuple[sint, ...], dev:str|tuple[str, ...]|None) -> TileLayout|None:
   if (ts := dev_tile_shape(dev)) is None: return None

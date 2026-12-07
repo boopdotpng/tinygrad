@@ -94,42 +94,9 @@ def broadcast_and_devec_wmma(b:UOp):
     src.append(b.replace(src=tuple([x.index(*idx) for x in src_expanded])))
   return UOp.stack(*src).reshape(b.shape)
 
-def flatten_wmma_upcast(sink:UOp) -> UOp:
-  """For tile renderers (`devectorize=False`), collapse WMMA's binary bit-ranges into 2D (M,K), (K,N), (M,N) UPCAST ranges
-  so WMMA flows through standard reduce, load, symbolic, dtype-decomp, and gate lowering unchanged."""
-  if not sink.op_in_backward_slice_with_self(Ops.WMMA): return sink
-  nodes = list(sink.toposort())
-  uid = itertools.count(max((r.axis_id[0] for r in nodes if r.op is Ops.RANGE), default=-1) + 1)
-  ranges = {r.arg: r for r in nodes if r.op is Ops.RANGE}
-  subs: dict[UOp, UOp] = {}
-  for w in (u for u in nodes if u.op is Ops.WMMA and u.arg[3] is not None):
-    (N, M, K), _, threads, (af, bf, cf) = w.arg
-    assert threads == 1, "devectorize=False WMMA requires single-thread (tile) tensor core"
-    def make_2d(f, rows:int, cols:int):
-      axes = [r for r, n in f if n > 1]
-      r_hi, r_lo = UOp.range(rows, next(uid), AxisType.UPCAST), UOp.range(cols, next(uid), AxisType.UPCAST)
-      lo_bits = cols.bit_length() - 1
-      bmap = {ranges[r]: ((r_lo // (1 << i)) % 2 if i < lo_bits else (r_hi // (1 << (i - lo_bits))) % 2)
-              for i, r in enumerate(reversed(axes)) if r in ranges}
-      return (r_hi, r_lo), bmap
-    (m_a, k_a), sub_a = make_2d(af, M, K)
-    (k_b, n_b), sub_b = make_2d(bf, K, N)
-    (m_c, n_c), sub_c = make_2d(cf, M, N)
-    acc = w.src[2]
-    if acc.op is Ops.STACK and all_same(acc.src): new_c = acc.src[0].after(m_c, n_c)
-    else:
-      new_c = acc.substitute(sub_c)
-      if m_c not in new_c.ranges or n_c not in new_c.ranges: new_c = new_c.after(m_c, n_c)
-    new_arg = (*w.arg[:3], (((m_a.arg, M), (k_a.arg, K)), ((k_b.arg, K), (n_b.arg, N)), ((m_c.arg, M), (n_c.arg, N))))
-    subs[w] = w.replace(src=(w.src[0].substitute(sub_a), w.src[1].substitute(sub_b), new_c), arg=new_arg)
-    subs.update(sub_c)
-  return sink.substitute(subs, extra_pm=pm_flatten_range) if subs else sink
-
 pm_wmma_add = PatternMatcher([
   (UPat(Ops.WMMA, name="wmma") + UPat.var("add"),
-   lambda add, wmma: UOp(wmma.op, src=(wmma.src[0], wmma.src[1],
-     add if wmma.src[2].op is Ops.AFTER and wmma.src[2].src[0].vmin == wmma.src[2].src[0].vmax == 0
-            and all(r in add.ranges for r in wmma.src[2].src[1:]) else wmma.src[2]+add), arg=wmma.arg)),
+   lambda add, wmma: UOp(wmma.op, src=(wmma.src[0], wmma.src[1], wmma.src[2]+add), arg=wmma.arg)),
   # push permute/reshape to the other side of the add
   (UPat(Ops.PERMUTE, src=(UPat(Ops.WMMA, name="wmma"), UPat()), name="permute") + UPat.var("add"),
     lambda wmma,permute,add: (wmma + add.permute(argsort(permute.marg))).permute(permute.marg)),
@@ -316,7 +283,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   # first we optimize
   if optimize:
     # collapse loads reduce (indexing by a tensor)
-    sink = graph_rewrite(sink, pm_load_collapse, ctx=ren, name="load collapse")
+    sink = graph_rewrite(sink, pm_load_collapse, name="load collapse")
 
     # lower first-class buffer tile layouts (unravel -> pad tiled ranges -> physical tile index)
     sink = apply_tile_layout(sink, pad=True)
@@ -343,7 +310,6 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   if ren.devectorize:
     sink = graph_rewrite(sink, expander, ctx=build_range_map(sink), name="expander")
   else:
-    sink = flatten_wmma_upcast(sink)
     sink = graph_rewrite(sink, pm_reduce_simplify, name="collapse index reductions")
 
   slots = itertools.count(max([u.arg.slot+1 for u in sink.toposort() if u.op in {Ops.ALLOC, Ops.BUFFER}], default=0))
@@ -549,9 +515,7 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
     if isinstance(renderer, ISARenderer):
       slots = itertools.count(min([0]+[u.arg.slot for u in full_sink.toposort() if u.op is Ops.BUFFER])-1, -1)
       full_sink = graph_rewrite(full_sink, renderer.pre_isel_matcher, ctx=slots, name="pre instruction selection", bottom_up=True)
-      kernel_sink, full_sink = full_sink, graph_rewrite(full_sink, renderer.isel_matcher, name="instruction selection", bottom_up=True)
-      # do not remove or change: refuse pathological lowerings at compile time instead of discovering them on hardware
-      renderer.check_budget(kernel_sink, full_sink)
+      full_sink = graph_rewrite(full_sink, renderer.isel_matcher, name="instruction selection", bottom_up=True)
     prg = UOp(Ops.PROGRAM, src=(full_sink,), arg=prog_info)
   else: raise RuntimeError(f"can't call to_program on {ast.op}")
   if not isinstance(prg.arg, ProgramInfo): prg = prg.replace(arg=ProgramInfo.from_sink(prg.src[0], renderer.target))

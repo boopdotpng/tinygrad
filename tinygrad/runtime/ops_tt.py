@@ -99,6 +99,8 @@ class TTQueue(HWQueue): # the CP and the DMA core take the same 64 byte packets,
     self.pkt(PKT_TIMESTAMP, 0, addr + UOp.const(8, dtypes.uint64) if self.queue.startswith("COMPUTE") else addr)
 
   def copy(self, dst:UOp, src:UOp, sz:int):
+    # HCQ gives whole-tensor copies their logical size. The last physical tile may contain both padding and live data.
+    if sz == src.max_numel()*src.dtype.itemsize and src.storage_nbytes() == dst.storage_nbytes(): sz = src.storage_nbytes()
     for off in range(0, sz, MAX_COPY):
       self.pkt(PKT_COPY, 0, *(a + UOp.const(off, dtypes.uint64) if off else a for a in (dst.getaddr(self.devs), src.getaddr(self.devs))),
                min(sz - off, MAX_COPY))

@@ -10,13 +10,16 @@ from tinygrad.codegen.opt import OptOps
 from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.codegen.hcq2 import unwrap_view
 from tinygrad.codegen.tile import apply_tile_layout, default_tile_layout, tile_layout_for
-from tinygrad.renderer.tt import TTRenderer
-from tinygrad.renderer.tt.lower import L1_BUDGET, Access, dram_b_per_cyc, choose_grid, grid_axes, grid_choices, grid_size
+from tinygrad.renderer.tt import TTRenderer, KernelBudget
+from tinygrad.renderer.tt.lower import Access, dram_b_per_cyc, choose_grid, grid_axes, grid_choices, grid_size
 from tinygrad.renderer.tt.lower import mcast_axes, stage_bytes
 from tinygrad.renderer.tt.lower import tt_stage1, tt_stage2, tt_stage3_grid, tt_stage4_stage
+from tinygrad.renderer.tt.roles import tt_stage5_dst, tt_stage6_materialize, lower_roles, riscv_work
+from tinygrad.renderer.tt.rv32 import RVOps
+from tinygrad.runtime.autogen.tt import hw
 from tinygrad.renderer.tt.sim import eval_uop_sink, pack_tiled, unpack_tiled, _np_dtype
 
-def _run_uop_sim(fn, *arrs, stage=lambda sink: sink, physical:bool, training:int=0, poison:bool=True) -> list[np.ndarray]:
+def _run_uop_sim(fn, *arrs, stage=lambda sink: sink, physical:bool, training:int=0, poison:bool=True, role_seed:int|None=None) -> list[np.ndarray]:
   """Run each staged kernel against logical row-major or physical tiled storage."""
   schedule_cache.clear()
   with patch.object(Device.get_class("NULL"), "tile_shape", (16, 16)), Context(DEV="NULL", TRAINING=training, NO_MEMORY_PLANNER=1):
@@ -63,7 +66,7 @@ def _run_uop_sim(fn, *arrs, stage=lambda sink: sink, physical:bool, training:int
           scalar_args[p.arg.slot] = int(a.arg.val) if a.is_bound_var else int(a.arg)
         else:
           call_bufs[p.arg.slot] = get_buf(a, p.dtype, p.arg.tile)
-      eval_uop_sink(sink, call_bufs, scalar_args)
+      eval_uop_sink(sink, call_bufs, scalar_args, role_seed=role_seed)
 
     res: list[np.ndarray] = []
     for o in outs:
@@ -402,6 +405,49 @@ class TestTTStages(unittest.TestCase):
     self.assertEqual(out[0], a.sum())
     self.assertEqual([r.vmax+1 for r in ast.toposort() if r.op is Ops.RANGE and r.axis_type is AxisType.UPCAST], [16, 16])
 
+  def test_materialized_matmul(self):
+    ren = TTRenderer(Target("TT"))
+    rng = np.random.default_rng(43)
+    for m,k,n,dt in [(77,300,200,dtypes.float), (1024,1024,1024,dtypes.float), (1024,1024,1024,dtypes.bfloat16), (1,4096,4096,dtypes.float)]:
+      with self.subTest(m=m, k=k, n=n, dtype=dt):
+        i,j,r = [UOp.range(size, axis, AxisType.WEAK) for axis,size in enumerate((m,n,k))]
+        a,b = [rng.integers(-4, 5, size=shape, dtype=np.int8).astype(np.float32) for shape in ((m,k),(k,n))]
+        tls = [default_tile_layout(shape,(16,16)) for shape in (a.shape,b.shape,(m,n))]
+        x,y,o = [UOp.param(s, dtype, tl.logical_numel, tile=tl) for s,(tl,dtype) in enumerate(zip(tls,(dt,dt,dtypes.float)))]
+        val = (x.index(i*k+r)*y.index(r*n+j)).cast(dtypes.float).reduce(r, arg=Ops.ADD)
+        logical = o.index(i*n+j).store(val).end(i,j).sink()
+        staged = tt_stage5_dst(tt_stage4_stage(tt_stage2(tt_stage1(logical), ren), ren))
+        ast = tt_stage6_materialize(staged)
+        self.assertFalse(any(u.op is Ops.STAGE for u in ast.toposort()))
+        self.assertEqual({b.arg.name for b in ast.toposort() if b.op is Ops.BUFFER and b.addrspace is AddrSpace.REG}, {"SrcA","SrcB","Dst"})
+        out = np.full(tls[2].phys_numel, np.nan, np.float32)
+        inputs = {0:pack_tiled(a,tls[0]), 1:pack_tiled(b,tls[1]), 2:out}
+        expected = a@b
+        for seed in (None, 31):
+          out.fill(np.nan)
+          eval_uop_sink(ast, inputs, {}, role_seed=seed)
+          np.testing.assert_array_equal(unpack_tiled(out,tls[2],(m,n)), expected)
+        programs, _ = lower_roles(ast)
+        fills = [u for u in programs["brisc"].toposort() if u.op is Ops.CALL and u.body.arg.code is RVOps.CALL_KAPI
+                 and u.src[1].vmin == u.src[1].vmax == hw.KAPI_STREAM_FILL]
+        self.assertGreaterEqual(len(fills), 1 if m == 1 else 2)
+        # A window is filled by whole strided rows, never tile by tile: the RISC work stays far below one instruction per element.
+        self.assertLessEqual(len(fills), 4)
+        self.assertLess(max(map(riscv_work, programs.values())), m*k+k*n)
+        with patch("tinygrad.renderer.tt.MAX_RISCV_WORK", 100), self.assertRaises(KernelBudget): lower_roles(ast)
+
+  def test_materialized_row_sum(self):
+    ren = TTRenderer(Target("TT"))
+    x = np.arange(77*300, dtype=np.float32).reshape(77,300)%37
+    def stage(s): return tt_stage6_materialize(tt_stage5_dst(tt_stage4_stage(tt_stage2(tt_stage1(s), ren), ren)))
+    for seed in (None, 17, 31):
+      (got,) = _run_uop_sim(lambda a:a.sum(-1), x, stage=stage, physical=True, role_seed=seed)
+      np.testing.assert_array_equal(got, x.sum(-1))
+    def check(fn, *arrays):
+      (got,) = _run_uop_sim(fn, *arrays, stage=stage, physical=True, role_seed=17)
+      np.testing.assert_allclose(got, _run_cpu_ref(fn,*arrays)[0], rtol=1e-5, atol=1e-6)
+    _elementwise_and_broadcast(check)
+
   def test_mixed_precision_padded_matmul(self):
     m,k,n = 5,19,17
     i,j,r = [UOp.range(size, axis, AxisType.WEAK) for axis,size in enumerate((m,n,k))]
@@ -632,8 +678,8 @@ class TestTTStages(unittest.TestCase):
     self.assertAlmostEqual(dram_b_per_cyc(14,7), 426.7/1.35*7/8)
     # Eight M tiles, four N blocks. A fits once at the smaller K, streams four times at the larger K.
     panel = Access(1024, (0,2), 1)
-    self.assertEqual(panel.read_bytes((8,16,8), (1,4), L1_BUDGET), 8*8*1024)
-    self.assertEqual(panel.read_bytes((8,16,512), (1,4), L1_BUDGET), 4*8*512*1024)
+    self.assertEqual(panel.read_bytes((8,4,8), (1,4,1)), 8*8*1024)
+    self.assertEqual(panel.read_bytes((8,4,8), (1,4,64)), 4*8*512*1024)
     self.assertEqual(choose_grid((), 0, (), (), (), frozenset(), frozenset(), ((),), 8), ((), ()))
 
   def test_store_traffic_and_launch_cost(self):

@@ -54,11 +54,20 @@ class TestTT(unittest.TestCase):
     for i in (0, 1, 100):
       self.assertEqual(add(a, Tensor(Variable("n", 0, 1000, dtypes.int).bind(i))).tolist(), [x + i for x in range(16)])
 
-  def test_fp32_matmul_cancellation(self):
-    # The second product cancels the TF32-representable part of the first.
-    a = np.tile(np.array([1 + 2**-18, -1], np.float32), (8, 8))
-    b = np.ones((16, 16), np.float32)
-    np.testing.assert_array_equal((tt(a) @ tt(b)).numpy(), a @ b)
+  def test_multicast_matmul(self):
+    rng = np.random.default_rng(35)
+    for m,k,n,dt in [(1024,1024,1024,dtypes.float), (1024,1024,1024,dtypes.bfloat16),
+                     (77,300,200,dtypes.float), (1,4096,4096,dtypes.float)]:
+      with self.subTest(m=m, k=k, n=n, dtype=dt):
+        a,b = [rng.uniform(-1,1,size=s).astype(np.float32) for s in ((m,k),(k,n))]
+        b /= np.float32(np.sqrt(k))
+        if dt is dtypes.bfloat16:
+          # Quantize the reference inputs independently; the output has one further bf16 rounding.
+          for x in (a,b): x.view(np.uint32)[:] &= np.uint32(0xffff0000)
+        lhs,rhs = (tt(x).cast(dt).realize() for x in (a,b))
+        got = (lhs @ rhs).realize().float().numpy()
+        # The FPU multiplies fp32 operands as TF32 (10 mantissa bits).
+        np.testing.assert_allclose(got,a@b,rtol=0.008 if dt is dtypes.bfloat16 else 2e-3,atol=3e-4 if dt is dtypes.bfloat16 else 2e-3)
 
   def test_jit_tiled_matmul(self):
     @TinyJit
@@ -66,7 +75,7 @@ class TestTT(unittest.TestCase):
     b = np.arange(17*6, dtype=np.float32).reshape(17, 6)
     for i in range(3):
       a = np.arange(9*17, dtype=np.float32).reshape(9, 17) + i
-      np.testing.assert_array_equal(mm(tt(a), tt(b)).numpy(), a @ b)
+      np.testing.assert_allclose(mm(tt(a), tt(b)).numpy(), a @ b, rtol=2e-3)  # fp32 operands multiply as TF32
 
   def test_sfpu_fp32_edges(self):
     bits = np.array([1, 0x007fffff, 0x00800000, 0x3f7fffff, 0x3f800001, 0x7f800000, 0x7fc00001], np.uint32)

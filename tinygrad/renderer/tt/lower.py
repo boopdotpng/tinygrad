@@ -10,9 +10,9 @@ from tinygrad.codegen.opt.postrange import Scheduler, split_targets
 from tinygrad.codegen.simplify import pm_flatten_range, pm_reduce_unparented, mark_range_mod
 from tinygrad.codegen.tile import apply_tile_layout, has_unsafe_val_op, view_coords
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import DISABLE_FAST_IDIV, ceildiv, prod, round_up
+from tinygrad.helpers import DISABLE_FAST_IDIV, ceildiv, prod
 from tinygrad.renderer.tt import TTRenderer
-from tinygrad.renderer.tt.roles import RING_DEPTH
+from tinygrad.renderer.tt.roles import ring_bytes, SCRATCH_BYTES, PACK_TAIL_BYTES
 from tinygrad.runtime.autogen.tt import hw
 from tinygrad.uop.ops import AxisType, BottomUpGate, KernelInfo, GroupOp, Ops, PatternMatcher, StageOpts, UOp, UPat, graph_rewrite, identity_element
 from tinygrad.uop.symbolic import sym, symbolic_simple
@@ -93,10 +93,10 @@ class Access(NamedTuple):
   outer: int
 
   def size(self, window:tuple[int, ...]) -> int: return self.per_tile * prod(window[i] for i in self.axes)
-  def read_bytes(self, extent:tuple[int,...], output_trips:tuple[int,...], available:int) -> int:
-    panel = self.size(extent)*self.outer
-    if ring_bytes(panel) <= available: return panel
-    return panel * prod(n for i,n in enumerate(output_trips) if i not in self.axes)
+  def read_bytes(self, window:tuple[int,...], trips:tuple[int,...]) -> int:
+    # Each step through the innermost changing axis visits a new window. Inner independent loops reuse that window.
+    last = max((i for i in self.axes if trips[i] > 1), default=-1)
+    return self.size(window) * self.outer * prod(trips[:last+1])
 
 @dataclass(frozen=True)
 class TTKernelInfo(KernelInfo):
@@ -112,9 +112,8 @@ def dram_b_per_cyc(readers:int, banks:int=8) -> float:
     if readers <= r1: return (b0 + (b1-b0)*(max(1, readers)-r0)/(r1-r0)) / AICLK_GHZ * banks/8
   return DRAM_GBPS_BY_READERS[-1][1] / AICLK_GHZ * banks/8
 
-L1_BUDGET = hw.L1_SIZE - hw.CTRL_BASE - hw.CTRL_MAX
+L1_BUDGET = hw.L1_SIZE - hw.CTRL_BASE - hw.CTRL_MAX - SCRATCH_BYTES - PACK_TAIL_BYTES
 SLAB_TILES = 8  # blackhole-py-archive/examples/prefill/summa_projection.ttrv: SG = 8 K tiles per slab
-def ring_bytes(n:int) -> int: return RING_DEPTH * round_up(max(1, n), 64)
 
 def contraction(r:UOp) -> bool:
   if r.arg[0] is not Ops.ADD: return False
@@ -157,8 +156,7 @@ def choose_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...], writes
         if free < 0: continue
         trips = tuple(n//d for n,d in zip(output,block)) + tuple(ceildiv(n,d) for n,d in zip(ks,slab))
         extent = tuple(d*t for d,t in zip(window,trips))
-        # A panel larger than the worker's available storage is streamed again for each independent output block.
-        local = tuple(ld.read_bytes(extent, trips[:nout], free + ring_bytes(ld.size(window))) for ld in reads)
+        local = tuple(ld.read_bytes(window, trips) for ld in reads)
         compute = sum(w.size(extent)*w.outer for w in work)/1024  # work is in MAC-equivalent cycles * 1024
         # One ring handoff per resident block/slab. Cost independent reductions separately.
         handoffs = sum(prod(trips[i] for i in w.axes) * w.outer for w in work if any(i >= nout for i in w.axes))
@@ -213,7 +211,8 @@ def tt_stage3_grid(sink:UOp, ren:TTRenderer) -> UOp:
   loads = tuple(access(set(s.ranges), s.dtype.itemsize) for s in reads)
   writes = tuple(access(set(u.src[0].ranges), u.src[0].dtype.itemsize) for u in stores)
   macs = {r for r in sched.reduceops if contraction(r)}
-  work = tuple(access(set(r.ranges)|set(r.src[1:]), 1 if r in macs else 8) for r in sched.reduceops) + tuple(access(set(u.ranges), 8) for u in stores)
+  # MVMUL runs 512 MACs per cycle at four fidelity phases. Other work is costed as one lane per eighth of a cycle.
+  work = tuple(access(set(r.ranges)|set(r.src[1:]), 2 if r in macs else 8) for r in sched.reduceops) + tuple(access(set(u.ranges), 8) for u in stores)
   blockable = frozenset(i for i,r in enumerate(out) if r.axis_type is AxisType.WEAK and any(r in m.ranges for m in macs))
   unsafe = has_unsafe_val_op(sink)
   no_pad = frozenset(i for i,r in enumerate(ranges) if unsafe or any(u.op is Ops.CALL and r in u.ranges for u in topo))

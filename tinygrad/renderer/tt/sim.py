@@ -1,10 +1,11 @@
 """Reference numpy evaluator for plain tinygrad kernel SINKs (`eval_uop_sink`): one numpy axis per RANGE, NaN-poisoned tiled buffers."""
 from __future__ import annotations
+import itertools, random
 import numpy as np
 from dataclasses import dataclass
 from tinygrad.dtype import AddrSpace, DType, dtypes, _to_np_dtype
 from tinygrad.uop import GroupOp, Ops
-from tinygrad.uop.ops import UOp, identity_element
+from tinygrad.uop.ops import AxisType, UOp, identity_element
 from tinygrad.codegen.tile import TileLayout
 
 @dataclass
@@ -125,16 +126,20 @@ def unpack_tiled(raw:np.ndarray, tl:TileLayout|None, shape:tuple[int, ...]) -> n
     arr = arr.reshape(pshape).transpose(tuple(np.argsort(tl.perm)))
   return arr.reshape(shape).copy()
 
-def eval_uop_sink(sink:UOp, bufs:dict[int, np.ndarray], scalar_args:dict[int, int]) -> None:
+def eval_uop_sink(sink:UOp, bufs:dict[int, np.ndarray], scalar_args:dict[int, int], *, role_seed:int|None=None) -> None:
   """Execute a plain kernel SINK, with one NumPy axis per RANGE and one flat array per buffer PARAM."""
   cache: dict[UOp, LaneVal] = {}
   written: set[int] = set()
   kernel = getattr(sink.arg, "name", None) or sink.key.hex()[:12]
 
+  temps: dict[UOp, np.ndarray] = {}
+  coords: dict[UOp, int] = {}
   def access(idx:UOp, *values:LaneVal):
-    if idx.op is not Ops.INDEX or len(idx.src) != 2 or idx.src[0].op is not Ops.PARAM: raise NotImplementedError(f"eval_uop_sink: {idx.op}")
+    if idx.op is not Ops.INDEX or len(idx.src) != 2: raise NotImplementedError(f"eval_uop_sink: {idx.op}")
     param, off = idx.src
-    buf = bufs[slot:=param.arg.slot]
+    while param.op is Ops.AFTER: param = param.src[0]
+    slot = param.arg.slot
+    buf = temps[param] if param.op is Ops.BUFFER else bufs[slot]
     # A bare Invalid has no numeric offset, and its validity mask is false.
     offset = value(UOp.const(0) if off.is_invalid else off.get_idx())
     (offsets, valid, *data), axes = _align([offset, value(off.get_valid()), *values])
@@ -150,13 +155,15 @@ def eval_uop_sink(sink:UOp, bufs:dict[int, np.ndarray], scalar_args:dict[int, in
     elif u.op is Ops.PARAM and u.arg.addrspace is AddrSpace.ALU:
       res = LaneVal(np.asarray(scalar_args[u.arg.slot], dtype=_np_dtype(u.dtype)), ())
     elif u.op is Ops.RANGE:
-      res = LaneVal(np.arange(u.src[0].arg, dtype=_np_dtype(u.dtype)), (u,))
+      if u in coords: res = LaneVal(np.asarray(coords[u]), ())
+      else: res = LaneVal(np.arange(u.src[0].arg, dtype=_np_dtype(u.dtype)), (u,))
     elif u.op is Ops.INDEX and u.src[0].op is Ops.STAGE: res = value(u.src[0].src[0])
     elif u.op is Ops.INDEX:
       buf, indices, valid, _, axes = access(u)
       arr = np.zeros(valid.shape, dtype=buf.dtype)
       if len(indices):
-        if any(np.shares_memory(buf, bufs[s]) for s in written): raise NotImplementedError(f"eval_uop_sink: {u.op} after STORE to the same buffer")
+        if not temps and any(np.shares_memory(buf, bufs[s]) for s in written):
+          raise NotImplementedError(f"eval_uop_sink: {u.op} after STORE to the same buffer")
         arr[valid] = buf[indices]
       res = LaneVal(arr, axes)
     elif u.op in (Ops.CAST, Ops.BITCAST):
@@ -184,6 +191,81 @@ def eval_uop_sink(sink:UOp, bufs:dict[int, np.ndarray], scalar_args:dict[int, in
     return res
 
   if sink.op is not Ops.SINK: raise NotImplementedError(f"eval_uop_sink: {sink.op}")
+  # A worker owns its local and register files. AFTER sequences their writes, END runs its LOOPs in order.
+  # Resident ranges are array dimensions. A register update can address the same accumulator from every resident K tile.
+  if buffers := [b for b in sink.toposort() if b.op is Ops.BUFFER]:
+    def store(st:UOp):
+      dst, expr = st.src
+      cache.clear()
+      if expr.op in GroupOp.Reduce and dst in expr.src:
+        contribution = expr.src[int(expr.src[0] is dst)]
+        buf, indices, valid, (arr,), _ = access(dst, value(contribution))
+        {Ops.ADD:np.add, Ops.MAX:np.maximum, Ops.MUL:np.multiply}[expr.op].at(buf, indices, arr[valid])
+      else:
+        buf, indices, valid, (arr,), _ = access(dst, value(expr))
+        buf[indices] = arr[valid]
+    def iterations(axes):
+      return itertools.product(*(range(r.src[0].arg) for r in axes))
+    globals_ = tuple(r for r in sink.toposort() if r.op is Ops.RANGE and r.axis_type is AxisType.GLOBAL)
+    from tinygrad.renderer.tt.roles import role_schedule, RING_DEPTH
+    schedule = role_schedule(sink) if role_seed is not None else None
+    rng = random.Random(role_seed)
+    for core in iterations(globals_):
+      coords.update(zip(globals_, core))
+      visited: dict[UOp, tuple[int, ...]] = {}
+      for b in buffers:
+        dt = _np_dtype(b.dtype)
+        temps[b] = np.full(b.max_numel(), np.nan if np.issubdtype(dt, np.floating) else 0, dtype=dt)
+      def execute(u:UOp):
+        key = tuple(coords[r] for r in u.ranges if r.axis_type is AxisType.LOOP)
+        if visited.get(u) == key: return
+        visited[u] = key
+        if u.op is Ops.END:
+          loops = tuple(r for r in u.src[1:] if r.axis_type is AxisType.LOOP)
+          for step in iterations(loops):
+            coords.update(zip(loops, step))
+            execute(u.src[0])
+          for r in loops: del coords[r]
+        else:
+          for src in u.src: execute(src)
+          if u.op is Ops.STORE: store(u)
+      if schedule is None:
+        execute(sink)
+        continue
+      # Different versions of an L1 window occupy different ring slots. Src and Dst are single-buffered.
+      slots = {b:[v.copy() for _ in range(RING_DEPTH if b.addrspace is AddrSpace.LOCAL else 1)] for b,v in temps.items()}
+      published, released = dict.fromkeys(buffers,0), dict.fromkeys(buffers,0)
+      def actions(program):
+        for flat, step in enumerate(iterations(schedule.loops)):
+          for ins in program:
+            if flat % ins.period == ins.phase: yield ins, flat//ins.period, step
+      threads = [actions(p) for p in schedule.programs.values()]
+      heads = [next(t,None) for t in threads]
+      bindings: list[dict[UOp,np.ndarray]] = [{} for _ in threads]
+      while any(heads):
+        ready = [i for i,h in enumerate(heads) if h is not None and
+                 (h[0].op != "wait" or published[h[0].node] > h[1]) and
+                 (h[0].op != "reserve" or released[h[0].node] + len(slots[h[0].node]) > h[1])]
+        assert ready, f"deadlocked TT roles at {[(h[0].op,h[1],h[2]) if h else None for h in heads]}"
+        i = rng.choice(ready)
+        head = heads[i]
+        assert head is not None
+        ins, version, step = head
+        b = ins.node
+        if ins.op == "store":
+          coords.update(zip(schedule.loops, step))
+          temps.update(bindings[i])
+          store(b)
+        elif ins.op in ("wait","reserve"): bindings[i][b] = slots[b][version % len(slots[b])]
+        elif ins.op == "publish":
+          assert published[b] == version
+          published[b] += 1
+        elif ins.op == "release":
+          assert released[b] == version
+          released[b] += 1
+        heads[i] = next(threads[i],None)
+      assert published == released, "unconsumed TT handoff"
+    return
   structure = (Ops.END, Ops.NOOP, Ops.SINK)
   supported = GroupOp.Elementwise | {Ops.RANGE, Ops.CONST, Ops.REDUCE, Ops.STORE, Ops.INDEX, Ops.STAGE, *structure}
   # PARAM sources describe buffer shapes, not executable values.

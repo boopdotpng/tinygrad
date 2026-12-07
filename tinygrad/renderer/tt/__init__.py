@@ -1,7 +1,7 @@
 import struct
 from dataclasses import dataclass, replace
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.helpers import DEBUG, Target, dedup
+from tinygrad.helpers import DEBUG, Target, dedup, getenv
 from tinygrad.renderer import Compiler, Estimates
 from tinygrad.uop.ops import Ops, UOp, ProgramInfo
 from tinygrad.renderer.x86 import ISARenderer
@@ -10,6 +10,11 @@ from tinygrad.renderer.x86 import ISARenderer
 ROLES = ("brisc", "ncrisc", "trisc0", "trisc1", "trisc2")
 ARG_BASE, MAX_ARGS = 0x0, 16 # an arg is 8 bytes
 PROG_HDR, MAX_CODE = 64, 0x10000 # the L1 a worker runs a program from
+# What one role of one core may cost per launch: RISC-V instructions it runs (firmware calls count as their usual latency in cycles),
+# and bytes of code. The defaults are about a second of RISC work and half of the L1 a worker runs programs from.
+MAX_RISCV_WORK, MAX_ROLE_CODE = getenv("TT_MAX_RISCV_WORK", 1 << 30), getenv("TT_MAX_ROLE_CODE", MAX_CODE // 2)
+class KernelBudget(RuntimeError):
+  """The lowered kernel is refused before launch: a role would run too many RISC-V instructions, or its code is too large."""
 RET = struct.pack("<3I", 0xFFB002B7, 0x7F02A283, 0x00028067) # back to the worker firmware: lui t0, 0xffb00; lw t0, 0x7f0(t0); jr t0
 
 def pack_program(code:dict[str, bytes], ctrl_bytes:int=0) -> bytes:
@@ -61,9 +66,9 @@ class TTRenderer(ISARenderer):
   def lower_logical_sink(self, sink:UOp) -> tuple[UOp, tuple[int, int, int]]:
     """Lower a preprocessed logical SINK (ParamArg.tile, logical RANGE bounds, intact Ops.REDUCE) to (role_sink, global_size)."""
     from tinygrad.renderer.tt.lower import tt_stage1, tt_stage2, tt_stage3_grid, tt_stage4_stage, grid_size
-    from tinygrad.renderer.tt.roles import tt_stage5_dst, lower_roles
+    from tinygrad.renderer.tt.roles import tt_stage5_dst, tt_stage6_materialize, lower_roles
     staged = tt_stage5_dst(tt_stage4_stage(tt_stage3_grid(tt_stage2(tt_stage1(sink), self), self), self))
-    progs, ctrl_bytes = lower_roles(staged)
+    progs, ctrl_bytes = lower_roles(tt_stage6_materialize(staged))
     gs = grid_size(staged)
     roles = tuple(UOp.ins(Role(role, ctrl_bytes, gs[1] > 1), prog.src, dtypes.void) for role, prog in progs.items())
     return UOp(Ops.SINK, src=roles, arg=sink.arg), gs
@@ -97,6 +102,8 @@ class TTRenderer(ISARenderer):
       elif isinstance(op, str): role = op
       else: streams.setdefault(role, []).append(u)
     rv = RV32Renderer(self.target)
-    lib = pack_program({r: struct.pack(f"<{len(words)}I", *words) for r, stream in streams.items() if (words:=rv.encode_uops(stream))}, ctrl_bytes)
+    code = {r: struct.pack(f"<{len(words)}I", *words) for r, stream in streams.items() if (words:=rv.encode_uops(stream))}
+    if (big:={r:len(c) for r,c in code.items() if len(c) > MAX_ROLE_CODE}): raise KernelBudget(f"TT role code {big} exceeds {MAX_ROLE_CODE} bytes")
+    lib = pack_program(code, ctrl_bytes)
     if DEBUG >= 5: self.compiler.disassemble(lib)
     return lib

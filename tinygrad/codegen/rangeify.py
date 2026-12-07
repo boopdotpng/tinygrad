@@ -9,7 +9,7 @@ from tinygrad.helpers import prod, dedup, VIZ, MAX_KERNEL_BUFFERS, SPEC, get_sin
 from tinygrad.codegen.simplify import pm_flatten_range, pm_reduce_simplify
 from tinygrad.codegen.indexing import run_rangeify, apply_movement_op
 from tinygrad.codegen.prepare import pm_mops
-from tinygrad.codegen.tile import choose_tile_layout, assign_spatial_layouts
+from tinygrad.codegen.tile import choose_tile_layout
 
 # creation can recurse a lot
 import sys
@@ -343,7 +343,6 @@ def get_kernel_graph(tsink:UOp) -> UOp:
   paramarg_start: int = max([-1]+slots) + 1
   tsink = graph_rewrite(tsink, pm_add_buffers, ctx=itertools.count(paramarg_start), bottom_up=True, name="stage to store")
   tsink = graph_rewrite(tsink, pm_no_indexing_calls, name="remove indexing from call args")
-  tsink = assign_spatial_layouts(tsink)
   tsink = graph_rewrite(tsink, split_kernels, bottom_up=True, name="split kernels")
   tsink = graph_rewrite(tsink, pm_no_views, name="remove views from the kernel graph")
 

@@ -67,7 +67,12 @@ class TestTiledStorage(unittest.TestCase):
 
   def test_layout_policy(self):
     ts = (16, 16)
-    self.assertEqual(tiled_dims((2, 3), ts)[1], (1, 1, 16, 16))  # keep the compute tile for multi-axis reductions
+    self.assertEqual(tiled_dims((2, 3), ts)[1], (1, 1, 2, 16))
+    # small-batch rows use the smallest power-of-two row tile (r in {1, 2, 4, 8, 16}), not a full 16-row tile
+    self.assertEqual(tiled_dims((2, 4096), ts)[1], (1, 256, 2, 16))
+    self.assertEqual(tiled_dims((3, 77), ts)[1], (1, 5, 4, 16))
+    self.assertEqual(tiled_dims((8, 4096), ts)[1], (1, 256, 8, 16))
+    self.assertEqual(tiled_dims((15, 300), ts)[1], (1, 19, 16, 16))
     self.assertEqual(tiled_dims((77, 1, 1), ts)[1], (1, 5, 1, 16))
     self.assertEqual(tiled_dims((2, 4, 1, 77), ts)[1], (2, 4, 1, 5, 1, 16))
     self.assertEqual(tiled_dims((4, 50, 300), ts), ((4, 64, 304), (4, 4, 19, 16, 16)))
@@ -85,38 +90,7 @@ class TestTiledStorage(unittest.TestCase):
       self.assertEqual((tl.view_shape, tl.perm), (exp_view, exp_perm))
       self.assertEqual(tl.phys_numel, tl.logical_numel)
 
-  def test_channels_last_conv_layout(self):
-    # Graph-level spatial layout pass gives large-spatial Conv2d/BatchNorm/MaxPool2d 1.00x padding, 0 div/mod, and WMMA
-    NullDev = Device.get_class("NULL")
-    ren = TTRenderer(Target("TT", arch="p150a"))
-    with patch.object(NullDev, "tile_shape", (16, 16)), Context(DEV="NULL", TRAINING=1):
-      x = Tensor.empty(32, 32, 24, 24).realize()
-      w = Tensor.empty(32, 32, 5, 5).realize()
-      b = Tensor.empty(32).realize()
-      bn = nn.BatchNorm(32)
-      for p in nn.state.get_parameters(bn): p.replace(Tensor.empty(*p.shape)).realize()
-      y = bn(x.conv2d(w, b)).relu().max_pool2d((2, 2))
-      lin = y.schedule_linear()
-    sinks = [c.src[0] for c in lin.src if c.src[0].op is Ops.SINK]
-    # Intermediate (32, 32, 20, 20) ALLOCs must get channels-last HWBC (20, 20, 32, 32) = 1.00x padding (not 2.56x!)
-    p20 = [p.arg.tile for s in sinks for p in s.toposort() if p.op is Ops.PARAM and p.arg.tile and p.arg.tile.logical_shape == (32, 32, 20, 20)]
-    self.assertTrue(len(p20) > 0 and all(tl.view_shape == (20, 20, 32, 32) and tl.perm == (2, 3, 0, 1) for tl in p20))
-    # First kernel (Conv2d) must hit WMMA with 0 div/mod
-    ast = apply_tile_layout(graph_rewrite(sinks[0], pm_load_collapse), pad=True)
-    ast = graph_rewrite(ast, pm_split_ranges+pm_flatten_range, init_ctx=dict)
-    ast = graph_rewrite(ast, sym+pm_flatten_range)
-    ast = graph_rewrite(ast, pm_flatten_range+pm_simplify_ranges, init_ctx=dict)
-    opt = apply_opts(ast, ren)
-    self.assertTrue(any(u.op is Ops.WMMA for u in opt.toposort()))
-    # Every kernel after Conv2d (BatchNorm + ReLU + MaxPool2d) must have 0 div/mod
-    for s in sinks[1:]:
-      a = apply_tile_layout(graph_rewrite(s, pm_load_collapse), pad=True)
-      a = graph_rewrite(a, pm_split_ranges+pm_flatten_range, init_ctx=dict)
-      a = graph_rewrite(a, sym+pm_flatten_range)
-      a = graph_rewrite(a, pm_flatten_range+pm_simplify_ranges, init_ctx=dict)
-      o = apply_opts(a, ren)
-      self.assertEqual(sum(1 for u in o.toposort() if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD)), 0)
-
+  def test_conv_batchnorm_pool_backward_poisoned(self):
     # NaN-poisoned execution of odd-shaped (19, 19, 20, 20) Conv2d + BatchNorm + MaxPool2d + backward
     rng = np.random.default_rng(99)
     arrs = [rng.standard_normal(sh).astype(np.float32) for sh in ((19, 19, 20, 20), (19, 19, 3, 3), (19,), (19, 19, 10, 10))]

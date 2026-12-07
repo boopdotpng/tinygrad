@@ -3,7 +3,8 @@
 Layout belongs to buffers (`ParamArg.tile: TileLayout | None`), while the tensor graph, scheduling, and rangeify
 operate purely on logical shapes (identical to CPU/GPU):
   - Every tiled buffer has logical shape `logical_shape` and physical storage shape `(*B, rt, ct, r, tc)` where
-    `r = 1` for 1D vectors, `keepdim=True` reduction outputs, and `H == 1` decode rows, else `r = tr`.
+    `r = row_tile(R, tr)`: the smallest power of two >= R capped at `tr` (r=1 for 1D vectors / decode rows, r=2..8
+    for small-batch rows like (2, 4096), r=tr otherwise).
   - Buffer allocation (`new_buffer`, `bufferize_buf`, `memory_plan_rewrite`) allocates `layout.phys_numel()` elements.
   - Cross-device copies between different tile layouts stage a 1-kernel tilize/untilize on the compute-capable host so
     the cross-device transfer is always a raw contiguous DMA of `phys_numel()` bytes.
@@ -12,17 +13,16 @@ operate purely on logical shapes (identical to CPU/GPU):
     partial-slice writes), and lowers every tiled `INDEX` to its physical tile offset.
 """
 from __future__ import annotations
-from dataclasses import dataclass, replace
-from tinygrad.dtype import AddrSpace, dtypes
+from dataclasses import dataclass
 from tinygrad.helpers import all_int, ceildiv, prod, strides_for_shape
-from tinygrad.uop.ops import GroupOp, Ops, PatternMatcher, UOp, UPat, graph_rewrite, identity_element, sint
+from tinygrad.uop.ops import Ops, UOp, graph_rewrite, identity_element, sint
 from tinygrad.uop.symbolic import sym
 
 @dataclass(frozen=True, order=True)
 class TileLayout:
   logical_shape: tuple[int, ...]
   view_shape: tuple[int, ...]          # (*B, R, C) with prod(view_shape) == prod(logical_shape)
-  tile: tuple[int, int]                # (r, tc) with r in {1, tr}
+  tile: tuple[int, int]                # (r, tc) with r a power of two <= tr (see row_tile)
   perm: tuple[int, ...] = ()           # optional dim permute before reshaping to view_shape (empty = identity)
 
   @property
@@ -85,6 +85,12 @@ def _ravel(coords:tuple[UOp, ...], shape:tuple[int, ...], dtype) -> UOp:
   for t in terms[1:]: out = out + t
   return out
 
+def row_tile(h:int, tr:int) -> int:
+  """Rows per tile for a view with `h` rows: the smallest power of two >= h, capped at `tr` (so r in {1, 2, 4, ..., tr})."""
+  r = 1
+  while r < h and r < tr: r *= 2
+  return r
+
 def dev_tile_shape(dev:str|tuple[str, ...]|None) -> tuple[int, int]|None:
   if dev is None: return None
   d = dev[0] if isinstance(dev, tuple) else dev
@@ -118,7 +124,7 @@ def channels_last_tile_layout(shape:tuple[sint, ...], ts:tuple[int, int]) -> Til
   if not s: return TileLayout(ishape, (1, c), (1, tc), perm=perm)
   h = s.pop()
   while h < tr and s: h *= s.pop()
-  return TileLayout(ishape, (*s, h, c), (1 if h == 1 else tr, tc), perm=perm)
+  return TileLayout(ishape, (*s, h, c), (row_tile(h, tr), tc), perm=perm)
 
 def default_tile_layout(shape:tuple[sint, ...], ts:tuple[int, int]) -> TileLayout|None:
   """Minimal byte-efficient storage layout for a concrete non-empty tensor shape, or None if untiled."""
@@ -151,7 +157,7 @@ def default_tile_layout(shape:tuple[sint, ...], ts:tuple[int, int]) -> TileLayou
     h = s[j]
     if h > 1:
       while h < tr and j > 0: j -= 1; h *= s[j]
-    return TileLayout(ishape, (*s[:j], h, c), (1 if h == 1 else tr, tc))
+    return TileLayout(ishape, (*s[:j], h, c), (row_tile(h, tr), tc))
   if s[-1] >= tc: return make(len(s) - 1)
   best = min((make(k) for k in range(1, len(s))), key=lambda l: (l.phys_numel, -len(l.view_shape)))
   sp_start = 3 if (len(ishape) >= 4 and ishape[0] == 1 and ishape[1] >= tc and ishape[2] >= tc) else 2
@@ -173,99 +179,6 @@ def _can_compute(dev:str|tuple[str, ...]|None) -> bool:
   if not isinstance(dev, str): return False
   from tinygrad.device import Device
   return bool(Device.get_class(dev).renderers)
-
-def assign_spatial_layouts(tsink:UOp) -> UOp:
-  """Pre-split graph pass: assign channels-last `TileLayout.perm` to intermediate spatial `Ops.ALLOC`s
-  (Conv1d/2d/Transpose, MaxPool/AvgPool, BatchNorm/InstanceNorm/LayerNorm2d and their elementwise/backward DAGs)."""
-  topo = tsink.toposort()
-  tiled_allocs = {u for u in topo if u.op is Ops.ALLOC and getattr(u.arg, "tile", None) is not None}
-  if not tiled_allocs: return tsink
-
-  # Never change layout of ALLOCs involved in cross-device copies or passed directly to nested CALLs
-  protected: set[UOp] = set()
-  stores: list[UOp] = []
-  for u in topo:
-    if u.op is Ops.CALL:
-      for s in u.src[1:]:
-        b = s.buf_uop
-        if b in tiled_allocs: protected.add(b)
-    elif u.op is Ops.STORE:
-      stores.append(u)
-
-  store_info: list[tuple[UOp, list[tuple[UOp, UOp]], list[UOp]]] = []
-  for st in stores:
-    dst = st.src[0].buf_uop
-    idxs: list[tuple[UOp, UOp]] = []
-    reds: list[UOp] = []
-    def _gate(x:UOp) -> bool:
-      if x.op is Ops.INDEX:
-        b = x.buf_uop
-        if b.op in GroupOp.Defines or b.op is Ops.EXTERN: idxs.append((b, x))
-      if x.op is Ops.AFTER: return False
-      if x.op is Ops.REDUCE: reds.append(x)
-      return True
-    st.src[1].toposort(gate=_gate)
-    # Cross-device copy protection
-    if any(b.device != dst.device for b, _ in idxs):
-      if dst in tiled_allocs: protected.add(dst)
-      for b, _ in idxs:
-        if b in tiled_allocs: protected.add(b)
-    store_info.append((dst, idxs, reds))
-
-  spatial: set[UOp] = set()
-  # Seed 1 & 2: sliding-window spatial access (Conv / Pool fwd & bwd) and 4D channel-preserving reductions (BatchNorm / IN / LN2d)
-  for dst, idxs, reds in store_info:
-    if not reds: continue
-    red_rngs = {r for red in reds for r in red.src[1:] if r.op is Ops.RANGE}
-    if not red_rngs: continue
-    dst_tl = getattr(dst.arg, "tile", None)
-    found_slide = False
-    for b, idx_u in idxs:
-      btl = getattr(b.arg, "tile", None)
-      if btl is None or len(btl.logical_shape) < 3: continue
-      sh = btl.logical_shape
-      raw = idx_u.src[1].get_idx() if len(idx_u.src) == 2 else None
-      if raw is None: continue
-      lcoords = tuple(graph_rewrite(c, sym) for c in _unravel(raw, sh))
-      # Criterion A: any spatial dim (d >= 2) mixes a reduce range and a non-reduce range (oh+kh, stride*oh+kh, etc.)
-      if any((set(c.ranges) & red_rngs) and (set(c.ranges) - red_rngs) for c in lcoords[2:]):
-        found_slide = True
-        if b in tiled_allocs and b not in protected: spatial.add(b)
-      # Criterion B: 4D reduction over both spatial dims H and W while preserving channel dim 1 (BatchNorm / IN / LN2d)
-      elif len(sh) == 4 and b in tiled_allocs and b not in protected:
-        c1_r, c2_r, c3_r = set(lcoords[1].ranges), set(lcoords[2].ranges), set(lcoords[3].ranges)
-        if not (c1_r & red_rngs) and (c2_r & red_rngs) and (c3_r & red_rngs):
-          spatial.add(b)
-    if found_slide and dst in tiled_allocs and dst not in protected and dst_tl is not None and len(dst_tl.logical_shape) >= 3:
-      spatial.add(dst)
-
-  # Seed 3 + fixpoint propagation across matching-shape elementwise / norm / residual / backward STOREs
-  changed = True
-  while changed:
-    changed = False
-    for dst, idxs, _ in store_info:
-      dst_tl = getattr(dst.arg, "tile", None)
-      if dst_tl is None or len(dst_tl.logical_shape) < 3: continue
-      dsh = dst_tl.logical_shape
-      dst_is_sp = (dst in spatial) or bool(dst_tl.perm)
-      for b, _ in idxs:
-        btl = getattr(b.arg, "tile", None)
-        if btl is None or btl.logical_shape != dsh: continue
-        b_is_sp = (b in spatial) or bool(btl.perm)
-        if b_is_sp and not dst_is_sp and dst in tiled_allocs and dst not in protected:
-          spatial.add(dst); dst_is_sp = True; changed = True
-        elif dst_is_sp and not b_is_sp and b in tiled_allocs and b not in protected:
-          spatial.add(b); changed = True
-
-  if not spatial: return tsink
-  subs: dict[UOp, UOp] = {}
-  for alloc in spatial:
-    old_tl: TileLayout = alloc.arg.tile
-    if old_tl.perm or (ts := dev_tile_shape(alloc.device)) is None: continue
-    cl = channels_last_tile_layout(old_tl.logical_shape, ts)
-    if cl is not None and cl.phys_numel <= old_tl.phys_numel * 1.15:
-      subs[alloc] = alloc.replace(arg=replace(alloc.arg, tile=cl))
-  return tsink.substitute(subs, walk=True) if subs else tsink
 
 # **** post-rangeify kernel layout lowering ****
 

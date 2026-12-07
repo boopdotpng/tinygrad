@@ -74,7 +74,12 @@ class TestTiledStorage(unittest.TestCase):
     self.assertEqual(tiled_dims((8, 4096), ts)[1], (1, 256, 8, 16))
     self.assertEqual(tiled_dims((15, 300), ts)[1], (1, 19, 16, 16))
     self.assertEqual(tiled_dims((77, 1, 1), ts)[1], (1, 5, 1, 16))
-    self.assertEqual(tiled_dims((2, 4, 1, 77), ts)[1], (2, 4, 1, 5, 1, 16))
+    self.assertEqual(tiled_dims((2, 4, 1, 77), ts)[1], (1, 5, 8, 16))
+    # size-1 dims never change the layout, so reshapes that only add/remove 1s are free
+    for a, b in [((77, 1, 300), (77, 300)), ((77, 300, 1), (77, 300)), ((4, 77, 1), (4, 77)), ((2, 8, 1, 64), (2, 8, 64)),
+                 ((1, 77, 512), (77, 512))]:
+      self.assertEqual(default_tile_layout(a, ts).view_shape, default_tile_layout(b, ts).view_shape)
+      self.assertEqual(default_tile_layout(a, ts).tile, default_tile_layout(b, ts).tile)
     self.assertEqual(tiled_dims((4, 50, 300), ts), ((4, 64, 304), (4, 4, 19, 16, 16)))
     self.assertEqual(tiled_dims((4, 77, 300), ts), ((4, 80, 304), (4, 5, 19, 16, 16)))
     self.assertEqual(tiled_dims((32, 2, 64), ts)[0], (64, 64))
@@ -89,6 +94,12 @@ class TestTiledStorage(unittest.TestCase):
       tl = default_tile_layout(sh, ts)
       self.assertEqual((tl.view_shape, tl.perm), (exp_view, exp_perm))
       self.assertEqual(tl.phys_numel, tl.logical_numel)
+
+  def test_int_div_no_trap_on_padding(self):
+    # padded lanes load 0: integer division must not run on them (SIGFPE on CPU)
+    a = np.random.default_rng(0).integers(1, 9, (19, 21)).astype(np.int32)
+    with patch.object(Device.get_class("CPU"), "tile_shape", (16, 16)), Context(DEV="CPU"):
+      np.testing.assert_equal(((Tensor(7) // Tensor(a)) + Tensor(a) % 3).numpy(), 7 // a + a % 3)
 
   def test_conv_batchnorm_pool_backward_poisoned(self):
     # NaN-poisoned execution of odd-shaped (19, 19, 20, 20) Conv2d + BatchNorm + MaxPool2d + backward

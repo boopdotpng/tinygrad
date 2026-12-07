@@ -134,22 +134,12 @@ def default_tile_layout(shape:tuple[sint, ...], ts:tuple[int, int]) -> TileLayou
   # 1. Pure 1D / single-axis vector -> flat 1x16 rows (at most tc-1 elements padded)
   if prod(ishape) == max(ishape):
     return TileLayout(ishape, (1, prod(ishape)), (1, tc))
-  # 2. Strip layout-irrelevant size-1 dims (groups=1, trailing 1s), preserving decode shape[-2]==1
-  had_t1 = (ishape[-1] == 1)
-  s = ishape
-  while len(s) > 1 and s[-1] == 1: s = s[:-1]
-  if prod(s) == max(s):
-    return TileLayout(ishape, (1, prod(s)), (1, tc))
-  if had_t1 and s[-1] >= tc:
-    # keepdim=True reductions like (4, 77, 1) -> (*B, 1, C) with r=1 (zero batch bloat)
-    return TileLayout(ishape, (*s[:-1], 1, s[-1]), (1, tc))
-  if s[-1] >= tc and s[-2] == 1:
-    s = (*(d for d in s[:-2] if d != 1), 1, s[-1])
-  else:
-    s = tuple(d for d in s if d != 1)
+  # 2. Size-1 dims never affect layout: (77,1,300) == (77,300), (4,77,1) == (4,77), (2,8,1,64) == (2,8,64),
+  #    so reshapes that only add/remove 1s are always free (same physical bytes).
+  s = tuple(d for d in ishape if d != 1)
   # 3. Partition s into (*B, R, C):
-  #    - Full-width last dim (>=tc): C = s[-1]; keep R = s[-2] if ==1 or >=tr (never straddles BMM/attn),
-  #      only widen R leftwards if 1 < s[-2] < tr (avoids 2x-8x bloat on KV caches & SWA).
+  #    - Full-width last dim (>=tc): C = s[-1]; keep R = s[-2] if >=tr (never straddles BMM/attn),
+  #      only widen R leftwards if s[-2] < tr (avoids 2x-8x bloat on KV caches & SWA).
   #    - Narrow last dim (<tc): prefer channels-last `(*sp, B, C)` when all trailing spatial dims are <tc
   #      (conv weights, dW, small-spatial conv activations), else pick trailing C minimizing phys_numel.
   def make(k:int) -> TileLayout:
@@ -331,13 +321,14 @@ def apply_tile_layout(sink:UOp, pad:bool=True) -> UOp:
   pad_map: dict[UOp, tuple[UOp, int]] = {}  # old_rng -> (new_rng, old_size)
   reduce_rngs = {r for u in topo if u.op is Ops.REDUCE for r in u.src[1:] if r.op is Ops.RANGE}
   backedge_rngs = {r for u in topo if u.op is Ops.BACKEDGE for r in u.ranges}
-  # Check if any value computation (outside INDEX addressing) uses unsafe int div/mod
+  # Integer div/mod in the value computation (outside INDEX addressing) can trap on padded lanes: gated loads read 0, so
+  # `x // y` divides by zero. Those kernels keep their logical loop bounds (still physically tiled, just not padded).
   idx_subtree: set[UOp] = set()
   for u in topo:
     if u.op is Ops.INDEX: idx_subtree.update(u.src[1].toposort())
   has_unsafe_val_op = any(u.op in _UNSAFE_PAD_ALU and u not in idx_subtree for u in topo)
 
-  if pad:
+  if pad and not has_unsafe_val_op:
     # Gather candidate (rng, step) pairs from tiled INDEX row/col coords
     cand_steps: dict[UOp, int] = {}
     for u, (tl, vcoords, _) in idx_meta.items():
@@ -390,9 +381,8 @@ def apply_tile_layout(sink:UOp, pad:bool=True) -> UOp:
   valid_for = {old: (new < L) for old, (new, L) in pad_map.items()}
 
   def _idx_needs_gate(idx_u:UOp, old_rng:UOp) -> bool:
-    """Return True if padding `old_rng` -> `new_rng` could read/write out-of-bounds or trigger unsafe int div/mod."""
+    """Return True if padding `old_rng` -> `new_rng` could read/write out-of-bounds."""
     if idx_u in st_idx_set: return False  # stores were already verified storage-padding-only (or old_rng wasn't padded)
-    if has_unsafe_val_op: return True
     if idx_u not in idx_meta: return True
     tl, vcoords, _ = idx_meta[idx_u]
     # Check that substituting old_rng -> new_rng keeps every view coord strictly inside padded_view bounds!

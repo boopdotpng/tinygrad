@@ -4,6 +4,7 @@ from tinygrad.codegen.opt import Opt, OptOps
 from tinygrad.codegen.opt.postrange import Scheduler, split_targets
 from tinygrad.codegen.simplify import pm_flatten_range, pm_reduce_unparented
 from tinygrad.codegen.tile import apply_tile_layout
+from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import ceildiv, prod
 from tinygrad.renderer.tt import TTRenderer
 from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, UOp, UPat, graph_rewrite
@@ -31,8 +32,34 @@ def tt_stage2(sink:UOp, ren:TTRenderer) -> UOp:
   return graph_rewrite(sched.ast, sym + pm_flatten_range, name="tt stage2 sym")
 
 GridAxis = tuple[int, int]|None
+GridLoad = tuple[int, tuple[int, ...], int]
 
-def choose_grid(sizes:tuple[int, ...], limits:tuple[int, int, int]=TTRenderer.global_max,
+AICLK_GHZ = 1.35
+DRAM_PAGE = 2048        # research.md §1: the reader-scaling measurements use 2 KiB pages
+# blackhole-py-archive/research.md §1 reader scaling (GB/s by DRAM readers, spread over columns, paced): few readers can't hide DRAM latency
+DRAM_GBPS_BY_READERS = ((0, 0.0), (14, 426.7), (28, 448.1), (42, 493.2), (56, 496.5), (64, 503.1), (138, 506.0))
+def dram_b_per_cyc(readers:int) -> float:
+  for (r0,b0),(r1,b1) in zip(DRAM_GBPS_BY_READERS, DRAM_GBPS_BY_READERS[1:]):
+    if readers <= r1: return (b0 + (b1-b0)*(readers-r0)/(r1-r0)) / AICLK_GHZ
+  return DRAM_GBPS_BY_READERS[-1][1] / AICLK_GHZ
+MAC_PER_CYC = 1024      # research.md §1: HiFi2 delivers 2048 FLOP/cycle/core, two FLOPs per MAC.
+ELW_PER_CYC = 128       # blackhole-py-archive/compiler/DESIGN.md: FPU ELW processes 8x16 datums/cycle.
+NOC_B_PER_CYC = 64      # tt-isa-documentation/BlackholeA0/NoC/README.md: one 512-bit flit per link per cycle.
+
+def grid_cycles(extents:tuple[int, ...], parts:tuple[int, ...], loads:tuple[GridLoad, ...], store_bytes:int,
+                work_other:int, contraction:bool) -> tuple[float, float, float]:
+  """Compute, chip DRAM and busiest core's inbound NoC cycles, assuming multicast on every independent grid axis."""
+  inbound, dram = 0, store_bytes
+  for elem_bytes,deps,other_elems in loads:
+    local = elem_bytes * other_elems * prod(extents[i] for i in deps)
+    inbound += local
+    dram += local * prod(parts[i] for i in deps)
+  # a shared input's reader rotates within its multicast group, so every core reads; one with less than a page adds no bandwidth
+  readers = max(1, min(prod(parts), dram // DRAM_PAGE))
+  return prod(extents)*work_other / (MAC_PER_CYC if contraction else ELW_PER_CYC), dram / dram_b_per_cyc(readers), inbound / NOC_B_PER_CYC
+
+def choose_grid(sizes:tuple[int, ...], loads:tuple[GridLoad, ...], store_bytes:int, work_other:int, contraction:bool,
+                limits:tuple[int, int, int]=TTRenderer.global_max,
                 no_pad:frozenset[int]=frozenset()) -> tuple[GridAxis, GridAxis]:
   """Return (axis, cores) for x and y. Input extents are in axis-id order, and None denotes a single core along that dimension."""
   def choices(limit:int) -> list[GridAxis]:
@@ -45,8 +72,9 @@ def choose_grid(sizes:tuple[int, ...], limits:tuple[int, int, int]=TTRenderer.gl
     for i,g in axes: parts[i] *= g
     extents = [ceildiv(t, g) for t,g in zip(sizes, parts)]
     if any(t % g and (i in no_pad or t <= e*g//4) for i,(t,g,e) in enumerate(zip(sizes, parts, extents))): continue
-    makespan, cores = prod(extents), prod(parts)
-    cost = (makespan, cores, makespan*cores-work, tuple(i for i,_ in axes), x is None, -(x[1] if x else 1))
+    time = max(grid_cycles(tuple(extents), tuple(parts), loads, store_bytes, work_other, contraction))
+    cores = prod(parts)
+    cost = (time, cores, prod(extents)*cores-work, tuple(i for i,_ in axes), x is None, -(x[1] if x else 1))
     if best is None or cost < best: best, result = cost, (x, y)
   return result
 
@@ -58,8 +86,20 @@ def tt_stage3_grid(sink:UOp, ren:TTRenderer) -> UOp:
   ranges = sorted((r for r in common if r.axis_type in split_targets[AxisType.GLOBAL] and r.src[0].op is Ops.CONST and r.src[0].arg > 1),
                   key=lambda r: r.axis_id)
   if not ranges: return sink
+  other = {r:int(r.src[0].vmax) for r in sched.ast.backward_slice if r.op is Ops.RANGE and r not in ranges}
+  def global_buffer(s:UOp) -> bool: return s.src[0].op is Ops.PARAM and s.src[0].arg.addrspace is AddrSpace.GLOBAL
+  reads = dict.fromkeys(s for u in sched.ast.toposort() for s in (u.src[1:] if u.op is Ops.STORE else u.src) if s.op is Ops.INDEX)
+  loads = tuple((s.dtype.itemsize, tuple(i for i,r in enumerate(ranges) if r in s.ranges), prod(other[r] for r in s.ranges if r in other))
+                for s in reads if global_buffer(s))
+  store_bytes = sum(s.dtype.itemsize * prod(int(r.src[0].vmax) for r in s.ranges) for s in stores if global_buffer(s))
+  def is_mul(u:UOp) -> bool:
+    if u.op is Ops.CAST: return is_mul(u.src[0])
+    if u.op is Ops.WHERE: return any(is_mul(s) for s in u.src[1:])
+    return u.op is Ops.MUL
+  contraction = any(r.arg[0] is Ops.ADD and is_mul(r.src[0]) for r in sched.reduceops)
   no_pad = frozenset(i for u in sched.ast.backward_slice if u.op is Ops.CALL for i,r in enumerate(ranges) if r in u.ranges)
-  axes = [a for a in reversed(choose_grid(tuple(r.src[0].arg for r in ranges), ren.global_max, no_pad)) if a is not None]
+  grid = choose_grid(tuple(r.src[0].arg for r in ranges), loads, store_bytes, prod(other.values()), contraction, ren.global_max, no_pad)
+  axes = [a for a in reversed(grid) if a is not None]
   # For a shared axis, pad once to gx*gy, then split off y and split x from its contiguous remainder.
   for i,r in enumerate(ranges):
     multiple = prod(g for axis,g in axes if axis == i)

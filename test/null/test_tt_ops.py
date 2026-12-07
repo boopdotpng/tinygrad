@@ -11,7 +11,7 @@ from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.codegen.hcq2 import unwrap_view
 from tinygrad.codegen.tile import apply_tile_layout, default_tile_layout
 from tinygrad.renderer.tt import TTRenderer
-from tinygrad.renderer.tt.lower import choose_grid, grid_size, tt_stage1, tt_stage2, tt_stage3_grid
+from tinygrad.renderer.tt.lower import dram_b_per_cyc, choose_grid, grid_cycles, grid_size, tt_stage1, tt_stage2, tt_stage3_grid
 from tinygrad.renderer.tt.ops import tt_lower_to_ops, tt_plan_stats
 from tinygrad.renderer.tt.sim import eval_uop_sink, pack_tiled, unpack_tiled, sim_tt_sink, _np_dtype
 
@@ -640,56 +640,85 @@ class TestTTStages(unittest.TestCase):
           self.assertIs(lanes[1][1], lanes[2][0])
         else: self.assertEqual((lanes[1], lanes[2]), ((row, col), (row, col)))
 
-  def test_choose_grid(self):
-    for sizes, axes, makespan in [((1, 256), ((1, 13), (1, 10)), 2), ((32, 32), ((0, 11), (1, 8)), 12),
-                                  ((5,), ((0, 5), None), 1), ((), (None, None), 1)]:
-      with self.subTest(sizes=sizes):
-        choice = choose_grid(sizes)
-        self.assertEqual(choice, axes)
-        parts = [1] * len(sizes)
-        for a in choice:
-          if a is not None: parts[a[0]] *= a[1]
-        self.assertEqual(prod((t+g-1)//g for t,g in zip(sizes, parts)), makespan)
+  def test_choose_grid_matmul(self):
+    model = (((4, (0,), 16*1024), (4, (1,), 16*1024)), 4*1024**2, 16*16*1024, True)
+    x,y = choose_grid((64, 64), *model)
+    assert x is not None and y is not None
+    self.assertEqual({x[0], y[0]}, {0, 1})
+    def dram_bytes(parts): return grid_cycles(tuple((64+g-1)//g for g in parts), parts, *model)[1] * dram_b_per_cyc(max(1, min(parts[0]*parts[1], (3*4*1024**2) // 2048)))
+    chosen = tuple(dict((x, y))[i] for i in (0, 1))
+    self.assertAlmostEqual(dram_bytes(chosen), 3*4*1024**2)
+    # An exact N split multicasts all of A. Padding N to 65 tiles adds one panel of B.
+    self.assertAlmostEqual(dram_bytes((1, 8)), 3*4*1024**2)
+    self.assertAlmostEqual(dram_bytes((1, 13)), 3*4*1024**2 + 4*16*1024)
+
+  def test_choose_grid_decode(self):
+    # DRAM-bound: the read rate grows with the number of readers (research.md reader scaling), so decode spreads wide
+    model = (((4, (1,), 16*4096), (4, (), 4096)), 4*4096, 16*4096, True)
+    x,y = choose_grid((1, 256), *model)
+    self.assertGreaterEqual(x[1] * (y[1] if y else 1), 64)  # 64 readers already reach 503 of 506 GB/s
+    self.assertEqual({x[0], *([y[0]] if y else [])}, {1})
+    compute,dram,inbound = grid_cycles((1, 256 // (x[1] * (y[1] if y else 1))), (1, x[1] * (y[1] if y else 1)), *model)
+    self.assertGreater(dram, max(compute, inbound))
+
+  def test_choose_grid_empty(self):
+    self.assertEqual(choose_grid((), (), 4, 1, False), (None, None))
 
   def test_stage3_matmul_grid(self):
     ren = TTRenderer(Target("TT"))
-    for m,k,n in ((1,4096,4096), (512,512,512)):
+    for m,k,n in ((1,4096,4096), (1024,1024,1024)):
       with self.subTest(m=m), patch.object(Device.get_class("NULL"), "tile_shape", (16, 16)), Context(DEV="NULL", NO_MEMORY_PLANNER=1):
         schedule_cache.clear()
         a,b = (Tensor.empty(*s, dtype=dtypes.float32, device="NULL").realize() for s in ((m,k), (k,n)))
         lin = create_linear((a @ b).export()[0])
         (tiles,) = (tt_stage2(tt_stage1(preprocess_logical_sink(c.body)), ren) for c in lin.src if c.op is Ops.CALL and c.body.op is Ops.SINK)
         grid = tt_stage3_grid(tiles, ren)
-        axes = choose_grid(((m+15)//16, n//16))
+        row = min(m, 16)
+        loads = ((4, (0,) if m > 1 else (), row*k), (4, (1,), 16*k))
+        axes = choose_grid(((m+15)//16, n//16), loads, 4*m*n, row*16*k, True)
         self.assertEqual(grid_size(grid), (*[a[1] if a else 1 for a in axes], 1))
         self.assertEqual(sum(r.op is Ops.RANGE and r.axis_type is AxisType.GLOBAL for r in grid.backward_slice), sum(a is not None for a in axes))
         opts = grid.arg.applied_opts
-        self.assertEqual([o.arg for o in opts if o.op is OptOps.PADTO], [130 if m == 1 else 11])
+        self.assertEqual([o.arg for o in opts if o.op is OptOps.PADTO], [])
         self.assertEqual([o.arg for o in opts if o.op is OptOps.SPLIT], [(a[1], AxisType.GLOBAL, True) for a in reversed(axes) if a])
         replay = Scheduler(tiles, ren)
         for opt in opts: replay.apply_opt(opt)
         self.assertIs(replay.ast, grid)
         def lanes(s): return {u.src[0].arg.slot:self.lane_coefficients(u) for u in s.toposort() if u.op is Ops.INDEX}
         self.assertEqual(lanes(tiles), lanes(grid))
+        if m > 1:
+          axes_by_param = {u.src[0].arg.slot:{r for r in u.ranges if r.axis_type is AxisType.GLOBAL} for u in grid.toposort() if u.op is Ops.INDEX}
+          self.assertEqual([len(axes_by_param[i]) for i in (1, 2)], [1, 1])
+          self.assertTrue(axes_by_param[1].isdisjoint(axes_by_param[2]))
 
   def test_stage3_common_store_ranges(self):
     ren = TTRenderer(Target("TT"))
-    i,j = UOp.range(3, 0, AxisType.WEAK), UOp.range(5, 1, AxisType.WEAK)
-    p,q = UOp.param(0, dtypes.int, 15), UOp.param(1, dtypes.int, 5)
+    J = 4096  # enough traffic that splitting pays off
+    i,j = UOp.range(3, 0, AxisType.WEAK), UOp.range(J, 1, AxisType.WEAK)
+    p,q = UOp.param(0, dtypes.int, 3*J), UOp.param(1, dtypes.int, J)
     store = q.index(j).store(2).end(j)
-    self.assertEqual(grid_size(tt_stage3_grid(store.sink(p.index(i*5+j).store(1).end(i, j)), ren)), (5, 1, 1))
+    idx = p.index(i*J+j)
+    grid = tt_stage3_grid(store.sink(idx.store(idx + 1).end(i, j)), ren)
+    self.assertGreater(prod(grid_size(grid)), 1)
+    # only j is common to both stores, so every GLOBAL axis was split off j
+    self.assertTrue(all(u.axis_id[0] != 0 for u in grid.backward_slice if u.op is Ops.RANGE and u.axis_type is AxisType.GLOBAL))
+    self.assertTrue(any(u.op is Ops.RANGE and u.axis_id == (0,) and u.src[0].arg == 3 for u in grid.backward_slice))
+    tiny = store.sink(p.index(i*J+j).store(1).end(i, j)).substitute({j: UOp.range(5, 1, AxisType.WEAK)})
+    self.assertEqual(grid_size(tt_stage3_grid(tiny, ren)), (1, 1, 1))  # less than a DRAM page: one core
     disjoint = store.sink(p.index(i).store(1).end(i))
     self.assertIs(tt_stage3_grid(disjoint, ren), disjoint)
     self.assertEqual(grid_size(disjoint), (1, 1, 1))
 
   def test_stage3_padded_store(self):
-    i = UOp.range(256, 0, AxisType.WEAK)
-    dst = UOp.param(0, dtypes.int, 260)
-    grid = tt_stage3_grid(dst.index(i).store(i.cast(dtypes.int)).end(i).sink(), TTRenderer(Target("TT")))
-    buf = np.full(260, -1, np.int32)
-    eval_uop_sink(grid, {0: buf}, {})
-    np.testing.assert_array_equal(buf[:256], np.arange(256))
-    np.testing.assert_array_equal(buf[256:], -1)
+    n = 100003  # prime, so any multi-core split pads
+    i = UOp.range(n, 0, AxisType.WEAK)
+    dst, src = UOp.param(0, dtypes.int, n+130), UOp.param(1, dtypes.int, n)
+    grid = tt_stage3_grid(dst.index(i).store(src.index(i)).end(i).sink(), TTRenderer(Target("TT")))
+    self.assertTrue(any(o.op is OptOps.PADTO for o in grid.arg.applied_opts))
+    buf = np.full(n+130, -1, np.int32)
+    eval_uop_sink(grid, {0: buf, 1: np.arange(n, dtype=np.int32)}, {})
+    np.testing.assert_array_equal(buf[:n], np.arange(n))
+    np.testing.assert_array_equal(buf[n:], -1)
 
 if __name__ == "__main__":
   unittest.main()

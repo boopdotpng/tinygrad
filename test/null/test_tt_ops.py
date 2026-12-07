@@ -3,10 +3,13 @@ from unittest.mock import patch
 import numpy as np
 from tinygrad import Device, Tensor, Variable, dtypes, nn
 from tinygrad.dtype import _from_np_dtype
-from tinygrad.helpers import Context, prod
+from tinygrad.helpers import Context, Target, prod
 from tinygrad.uop.ops import Ops, GroupOp, UOp, AxisType
 from tinygrad.codegen import preprocess_logical_sink, create_linear, schedule_cache
 from tinygrad.codegen.hcq2 import unwrap_view
+from tinygrad.codegen.tile import apply_tile_layout, default_tile_layout
+from tinygrad.renderer.tt import TTRenderer
+from tinygrad.renderer.tt.lower import tt_stage1, tt_stage2
 from tinygrad.renderer.tt.ops import tt_lower_to_ops, tt_plan_stats
 from tinygrad.renderer.tt.sim import eval_uop_sink, pack_tiled, unpack_tiled, sim_tt_sink, _np_dtype
 
@@ -482,9 +485,13 @@ class TestTTOps(unittest.TestCase):
 class TestUopSim(unittest.TestCase):
   def check(self, fn, *arrs, atol=1e-4, rtol=1e-4, training:int=0):
     refs = _run_cpu_ref(fn, *arrs, training=training)
-    gots = _run_uop_sim(fn, *arrs, physical=False, training=training)
-    self.assertEqual(len(gots), len(refs))
-    for g, r in zip(gots, refs): np.testing.assert_allclose(g, r, atol=atol, rtol=rtol)
+    ren = TTRenderer(Target("TT"))
+    for name, stage, physical in [("logical", lambda s: s, False), ("stage1", tt_stage1, False),
+                                  ("stage2", lambda s: tt_stage2(tt_stage1(s), ren), True)]:
+      with self.subTest(stage=name):
+        gots = _run_uop_sim(fn, *arrs, stage=stage, physical=physical, training=training, poison=True)
+        self.assertEqual(len(gots), len(refs))
+        for g, r in zip(gots, refs): np.testing.assert_allclose(g, r, atol=atol, rtol=rtol)
 
   def test_elementwise_and_broadcast_poisoned(self):
     _elementwise_and_broadcast(self.check)
@@ -565,6 +572,67 @@ class TestUopSim(unittest.TestCase):
     for u in (UOp.range(Variable("n", 1, 5), 0), UOp.stack(UOp.const(1), UOp.const(2)), UOp(Ops.BACKEDGE)):
       with self.subTest(op=u.op), self.assertRaisesRegex(NotImplementedError, f"eval_uop_sink: {u.op}"):
         eval_uop_sink(u.sink(), {}, {})
+
+class TestTTStages(unittest.TestCase):
+  def setUp(self):
+    self.i, self.j = UOp.range(3, 0), UOp.range(5, 1)
+    self.x = UOp.param(0, dtypes.float32, 15).index(self.i * 5 + self.j)
+
+  def test_nested_sum(self):
+    inner = self.x.reduce(self.j, arg=Ops.ADD)
+    self.assertIs(tt_stage1(inner.reduce(self.i, arg=Ops.ADD).sink()).src[0], self.x.reduce(self.j, self.i, arg=Ops.ADD))
+    cast_sum = inner.cast(dtypes.float16).reduce(self.i, arg=Ops.ADD)
+    self.assertIs(tt_stage1(cast_sum.sink()).src[0], cast_sum)
+
+  def test_gated_nested_sum(self):
+    inner = self.x.reduce(self.j, arg=Ops.ADD)
+    for g, dependent in [(self.i < 2, False), (self.j < 2, True)]:
+      outer = g.where(inner, 0).reduce(self.i, arg=Ops.ADD)
+      self.assertIs(tt_stage1(outer.sink()).src[0], outer if dependent else g.where(self.x, 0).reduce(self.j, self.i, arg=Ops.ADD))
+
+  def test_tile_step_conflict(self):
+    i, j = UOp.range(7, 0, AxisType.WEAK), UOp.range(32, 1, AxisType.WEAK)
+    dst, src = (UOp.param(slot, dtypes.float32, 224, tile=default_tile_layout(shape, (16, 16))) for slot, shape in enumerate(((7, 32), (32, 7))))
+    sink = dst.index(i * 32 + j).store(src.index(j * 7 + i)).end(i, j).sink()
+    steps = {}
+    physical = apply_tile_layout(sink, tile_steps=steps)
+    self.assertIs(physical, apply_tile_layout(sink))
+    self.assertEqual(steps, {UOp.range(8, 0, AxisType.WEAK):8, j:16})
+    self.assertTrue(steps.keys() <= physical.toposort().keys())
+
+  def tile_lanes(self, idx, tc):
+    offset = idx.src[1].get_idx()
+    lanes = {r for r in offset.ranges if r.axis_type is AxisType.UPCAST}
+    self.assertEqual(len(lanes), 2)
+    for u in offset.toposort():
+      if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD): self.assertTrue(lanes.isdisjoint(u.ranges), offset.render(simplify=False))
+    coeffs = {}
+    for term in offset.split_uop(Ops.ADD):
+      if lanes.isdisjoint(term.ranges): continue
+      lane, coef = (term.src[0], term.src[1].arg) if term.op is Ops.MUL and term.src[1].op is Ops.CONST else (term, 1)
+      self.assertIn(lane, lanes)
+      coeffs[lane] = coeffs.get(lane, 0) + coef
+    self.assertCountEqual(coeffs.values(), (tc, 1))
+    return tuple(sorted(lanes, key=coeffs.__getitem__, reverse=True))
+
+  def test_stage2_tile_indices(self):
+    for matmul, shapes in [(False, ((77, 1000), (77, 1000))), (True, ((77, 300), (300, 200)))]:
+      with self.subTest(matmul=matmul), patch.object(Device.get_class("NULL"), "tile_shape", (16, 16)), Context(DEV="NULL", NO_MEMORY_PLANNER=1):
+        schedule_cache.clear()
+        a, b = (Tensor.empty(*shape, dtype=dtypes.float32, device="NULL").realize() for shape in shapes)
+        out = a @ b if matmul else a + b
+        lin = create_linear(out.export()[0])
+        (logical,) = (preprocess_logical_sink(c.body) for c in lin.src if c.op is Ops.CALL and c.body.op is Ops.SINK)
+        tiles = {p.arg.slot:p.arg.tile for p in logical.toposort() if p.op is Ops.PARAM}
+        staged = tt_stage2(tt_stage1(logical), TTRenderer(Target("TT")))
+        indices = [u for u in staged.toposort() if u.op is Ops.INDEX]
+        self.assertCountEqual([idx.src[0].arg.slot for idx in indices], (0, 1, 2))
+        lanes = {idx.src[0].arg.slot:self.tile_lanes(idx, tiles[idx.src[0].arg.slot].tile[1]) for idx in indices}
+        row, col = lanes[0]
+        if matmul:
+          self.assertEqual((lanes[1][0], lanes[2][1]), (row, col))
+          self.assertIs(lanes[1][1], lanes[2][0])
+        else: self.assertEqual((lanes[1], lanes[2]), ((row, col), (row, col)))
 
 if __name__ == "__main__":
   unittest.main()

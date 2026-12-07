@@ -289,9 +289,11 @@ def _merge_view_ranges(sink:UOp, tiled_idxs:list[tuple[UOp, TileLayout]]) -> UOp
       memo[u] = u
   return graph_rewrite(memo[sink], sym)
 
-def apply_tile_layout(sink:UOp, pad:bool=True) -> UOp:
+def apply_tile_layout(sink:UOp, pad:bool=True, tile_steps:dict[UOp, int]|None=None) -> UOp:
   """Post-rangeify pass: lower `ParamArg.tile` on all global `PARAM`s in `sink` to physical tile indexing,
-  padding tiled row/col/reduce ranges cleanly without tensor-graph `pad_undef` or `untile` movement ops."""
+  padding tiled row/col/reduce ranges cleanly without tensor-graph `pad_undef` or `untile` movement ops.
+  If requested, record the smallest storage tile step for each surviving row/column RANGE."""
+  if tile_steps is not None: tile_steps.clear()
   topo = sink.toposort()
   tiled_params = [u for u in topo if u.op is Ops.PARAM and u.arg.tile is not None]
   if not tiled_params: return sink
@@ -451,7 +453,16 @@ def apply_tile_layout(sink:UOp, pad:bool=True) -> UOp:
     else:
       memo[u] = u
 
-  return graph_rewrite(memo[sink], sym, name="tile layout sym")
+  sink = graph_rewrite(memo[sink], sym, name="tile layout sym")
+  if tile_steps is not None:
+    live = sink.toposort()
+    for tl, coords, _ in idx_meta.values():
+      for coord, step in zip(coords[-2:], tl.tile):
+        if coord.op is not Ops.RANGE: continue
+        rng = memo.get(coord, coord)
+        if rng not in live: rng = graph_rewrite(rng, sym, name="tile step sym")
+        if rng.op is Ops.RANGE and rng in live: tile_steps[rng] = min(step, tile_steps.get(rng, step))
+  return sink
 
 # **** logical-to-view coordinate unraveling ****
 

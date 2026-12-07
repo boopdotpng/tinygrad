@@ -15,14 +15,19 @@ def tt_matmul_optimizations(tk:Scheduler) -> Scheduler:
   batch = [r for r in tk.rngs if r in left & right & output and r.axis_type is AxisType.WEAK]
   ms,ns = ([r for r in tk.rngs if r in axes & output and r.axis_type is AxisType.WEAK] for axes in (left-right,right-left))
   workers = cols*10-2
-  if len(batch)==len(ns)==1 and prod(int(r.vmax)+1 for r in ms)<=2:
-    # Flatten split and N blocks onto the dense worker IDs, including the eight workers of the last column.
+  major_m = [r for r in ms if int(r.vmax)+1>=16]
+  tile_grid = not batch and len(major_m)==1 and len(ns)==1 and int(ns[0].vmax)+1>=16
+  if tile_grid or (len(batch)==len(ns)==1 and prod(int(r.vmax)+1 for r in ms)<=2):
+    # Flatten the output blocks onto dense worker IDs, including the eight workers of the last column.
     # A partial final wave computes a valid block and suppresses its store.
-    b,nr = batch[0],ns[0]
+    b,nr = (major_m if tile_grid else batch)[0],ns[0]
     width = int(nr.vmax)+1
     group = 4 if width%4==0 else 1
     blocks = width//group
-    jobs = blocks*(int(b.vmax)+1)
+    height = int(b.vmax)+1
+    tile_rows = next(g for g in (4,2,1) if g==1 or (tile_grid and height%g==0 and blocks*height//g>=min(128,workers)))
+    jobs = blocks*(height//tile_rows)
+    if tile_grid: workers = next((v for v in range(workers,workers-workers//8,-1) if jobs%v==0),workers)
     if jobs >= workers:
       from tinygrad.codegen.simplify import pm_flatten_range
       core = UOp.range(workers,next(tk.opt_range),AxisType.GLOBAL)
@@ -32,9 +37,11 @@ def tt_matmul_optimizations(tk:Scheduler) -> Scheduler:
       if group>1: column = column+UOp.range(group,next(tk.opt_range),AxisType.WEAK)
       stores = {u:u.replace(src=(u.src[0].replace(src=(u.src[0].src[0],u.src[0].src[1].valid(job<jobs))),*u.src[1:]))
                 for u in tk.ast.toposort() if u.op is Ops.STORE}
-      tk.ast = tk.ast.substitute(stores).substitute({b:(job%jobs)//blocks,nr:column},extra_pm=pm_flatten_range)
+      row = ((job%jobs)//blocks)*tile_rows
+      if tile_rows>1: row = row+UOp.range(tile_rows,next(tk.opt_range),AxisType.WEAK)
+      tk.ast = tk.ast.substitute(stores).substitute({b:row,nr:column},extra_pm=pm_flatten_range)
       return tk
-  for operand,limit in ((0,8),(1,cols)):
+  for operand,limit in ((0,10),(1,cols)):
     axes = w.src[operand].ranges.keys() - w.src[1-operand].ranges.keys()
     if operand == 0:
       # Partial GEMMs also have a batch/split axis. Use it for rows when M supplies too few independent faces.
@@ -70,7 +77,8 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
     for axis in range(3):
       tk = k.copy()
       # check TC first and apply hand-coded opts if successful
-      try: rngs = tk.apply_opt(Opt(OptOps.TC, axis, (TC_SELECT.value, TC_OPT.value, USE_TC.value)))
+      tc_opt = 2 if tk.ren.target.device=="TT" and not tk.ren.devectorize and len(tk.reduce_ranges)==1 else TC_OPT.value
+      try: rngs = tk.apply_opt(Opt(OptOps.TC, axis, (TC_SELECT.value, tc_opt, USE_TC.value)))
       except KernelOptError: continue
       def split(idx, size, atype): rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
       if tk.ren.target.device == "TT" and not tk.ren.devectorize: return tt_matmul_optimizations(tk)

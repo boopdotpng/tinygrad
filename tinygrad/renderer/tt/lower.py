@@ -80,9 +80,9 @@ def _write_mop_cfg(words:tuple[int|UOp, ...], dep:UOp|None=None) -> UOp:
   for i, w in enumerate(words): dep = _sw_abs(immediate(w), MOP_CFG_BASE + 4 * i, dep)
   return _fence(dep)
 
-def _record_replay(body:list[UOp], dep:UOp|None=None) -> UOp:
+def _record_replay(body:list[UOp], dep:UOp|None=None, start:int=0) -> UOp:
   """Record `body` into TRISC replay buffer (pushed via INSTRN_BUF store, never fused .ttinsn per FPU.md)."""
-  dep = _push_tt_reg(immediate(ins(tensix.REPLAY, start=0, length=len(body), execute=0, record=1)), dep)
+  dep = _push_tt_reg(immediate(ins(tensix.REPLAY, start=start, length=len(body), execute=0, record=1)), dep)
   for w in body: dep = _tt_word(w, dep)
   return dep
 
@@ -357,6 +357,7 @@ class TileLayout:
   uid: itertools.count
 
   store_gate: UOp|None = None
+  resident_inputs: bool = False
 
   @property
   def loads(self): return self.in_accs.keys()
@@ -387,6 +388,19 @@ class TileLayout:
 
   def stage_lanes(self, u:UOp, local:UOp, deps:UOp, smap:dict[UOp,UOp], write:bool=False) -> UOp:
     scratch = self.rings.data + (64 if write else 0)
+    if not write and u.op is Ops.LOAD and len(u.src)==1 and len(self.canon_ups)==1 and self.tile_elems%16==0 and u.dtype.itemsize in (2,4):
+      mem,idx = u.src[0].src
+      lane = self.canon_ups[0]
+      base = idx.substitute({lane:_cc(0)}).simplify()
+      varying = [t for t in idx.split_uop(Ops.ADD) if lane in t.ranges]
+      if len(varying)==1 and (row:=varying[0]).op is Ops.AND and row.src[0] is lane and _const_int(row.src[1])==15 and \
+         _is_divisible(base,16) and not base.op_in_backward_slice_with_self(Ops.LOAD):
+        size = 16*u.dtype.itemsize
+        off = idx.substitute({**smap,lane:_cc(0)})*u.dtype.itemsize
+        tmp = _cc(scratch)+(off & 63)
+        dep = _kapi(hw.KAPI_DMA,(off,S0+8*mem.arg.slot,tmp,_cc(size),_cc(0),_cc(0),_cc(0)),deps)
+        dep = _kapi(hw.KAPI_L1_COPY,(local,tmp,_cc(size),_cc(1),_cc(0)),dep)
+        return _kapi(hw.KAPI_L1_COPY,(local+size,local,_cc(size),_cc(self.tile_elems//16-1),_cc(size)),dep)
     broadcast = None
     if not write and u.op is Ops.LOAD and (acc:=self.in_accs[u]).is_bcast and not u.src[0].src[1].op_in_backward_slice_with_self(Ops.LOAD):
       mem = u.src[0].src[0]
@@ -448,14 +462,12 @@ class TileLayout:
 
 class TTOps(FastEnum):
   DMA_LOAD = auto(); DMA_BCAST = auto(); DMA_STAGE = auto(); UNPACK_DST = auto()
-  UNPACK_SRCA = auto(); UNPACK_SRCB = auto(); FPU_MVMUL = auto()
   SFPU_EXEC = auto(); PACK = auto(); DMA_STORE = auto()
   RING_WAIT = auto(); RING_SPACE = auto(); RING_PUBLISH = auto(); RING_RELEASE = auto()
   SEM_WAIT = auto(); SEM_POST = auto(); SEM_GET = auto()
   SETUP = auto(); TILE_DRAIN = auto(); BATCH_DRAIN = auto(); DMA_READ_WAIT = auto(); DMA_ACK_WAIT = auto(); FENCE = auto()
 
 _OWNER = {TTOps.DMA_LOAD:"brisc", TTOps.DMA_BCAST:"brisc", TTOps.DMA_STAGE:"brisc", TTOps.UNPACK_DST:"trisc0",
-          TTOps.UNPACK_SRCA:"trisc0",TTOps.UNPACK_SRCB:"trisc0",TTOps.FPU_MVMUL:"trisc1",
           TTOps.SFPU_EXEC:"trisc1", TTOps.PACK:"trisc2", TTOps.DMA_STORE:"ncrisc"}
 
 def tile_graph(layout:TileLayout, guards:tuple[UOp,...]=(), *, enclosed:bool=False) -> UOp:
@@ -540,11 +552,6 @@ def _dma_load(ctx:Selection, x:UOp) -> UOp:
     br_dep = _kapi(hw.KAPI_DMA, (byte_off + sr * _cc(rstr_b), ext_ptr, l1_dst + sr * _cc(chk_b), _cc(chk_b), tid, _cc(0), _cc(0)), sr).end(sr)
   return br_dep
 
-def _unpack_matrix(ctx:Selection,x:UOp) -> UOp:
-  from tinygrad.renderer.tt.wmma import unpack_src
-  addr,mem,count,transpose = x.src_without_body
-  return unpack_src(int(x.body.arg.code is TTOps.UNPACK_SRCB),addr,int(count.vmax),mem.dtype,bool(transpose.vmax),ctx.dep)
-
 def _unpack(ctx:Selection, x:UOp) -> UOp:
   l, t0_dep = ctx.layout, ctx.dep
   ld = ctx.layout.ring_inputs[x.src_without_body[1]]
@@ -604,9 +611,9 @@ def _math(ctx:Selection,x:UOp) -> UOp:
   if sfpu_epi_nops: dep = _tt_seq([ins(tensix.SFPNOP)] * sfpu_epi_nops, dep)
   return dep
 
-def _pack_setup(layout:TileLayout, start:UOp) -> UOp:
+def _pack_setup(layout:TileLayout, start:UOp, from_fp32:bool=False) -> UOp:
   pk, pc = cfg.PACK, cfg.PACK.ctx[0]
-  width = layout.dst_alloc.width(layout.st)*2
+  width = 4 if from_fp32 else layout.dst_alloc.width(layout.st)*2
   dst_dt = layout.dst_alloc.dtypes[layout.st]
   in_fmt = _storage_fmt(dst_dt) if width == 2 else cfg.DataFormat.FLOAT32
   out_fmt = cfg.DataFormat.UINT16 if layout.out_acc.dtype.itemsize == 1 else _storage_fmt(layout.out_acc.dtype)
@@ -628,18 +635,21 @@ def _pack_setup(layout:TileLayout, start:UOp) -> UOp:
     dep = _write_mop_cfg((1, n_pacr, nop, nop, nop, p_step, nop, p_last, p_last), dep)
   return dep
 
-def _pack(ctx:Selection,x:UOp) -> UOp:
+def _pack(ctx:Selection,out_row:int|UOp) -> UOp:
   layout, dep = ctx.layout, ctx.dep
   pc, n_pacr = cfg.PACK.ctx[0], ceildiv(layout.tile_elems,64)
-  out_row = x.src_without_body[1].arg.slot
-  if layout.double_buf:
-    half2 = ctx.half
-    # SETADC W = (out_row // 64) + half2 * 4 (half 0: W=0..3, half 1: W=4..7)
-    w_base = ins(tensix.SETADC, counters=tensix.Adc.PACK, channel=0, dim=3, value=out_row // 64)
-    dep = _push_tt_reg(immediate(w_base) + (half2 << _cc(3 if layout.dst_alloc.width(layout.st) == 1 else 2)), dep)
+  if isinstance(out_row,UOp):
+    for dim,value in ((3,out_row>>6),(1,out_row&63)):
+      dep = _push_tt_reg(immediate(ins(tensix.SETADC,counters=tensix.Adc.PACK,dim=dim))+value,dep)
   else:
-    dep = _tt_word(ins(tensix.SETADC, counters=tensix.Adc.PACK, channel=0, dim=3, value=out_row // 64), dep)
-  dep = _tt_word(ins(tensix.SETADC, counters=tensix.Adc.PACK, channel=0, dim=1, value=out_row % 64), dep)
+    if layout.double_buf:
+      half2 = ctx.half
+      # SETADC W = (out_row // 64) + half2 * 4 (half 0: W=0..3, half 1: W=4..7)
+      w_base = ins(tensix.SETADC, counters=tensix.Adc.PACK, channel=0, dim=3, value=out_row // 64)
+      dep = _push_tt_reg(immediate(w_base) + (half2 << _cc(3 if layout.dst_alloc.width(layout.st) == 1 else 2)), dep)
+    else:
+      dep = _tt_word(ins(tensix.SETADC, counters=tensix.Adc.PACK, channel=0, dim=3, value=out_row // 64), dep)
+    dep = _tt_word(ins(tensix.SETADC, counters=tensix.Adc.PACK, channel=0, dim=1, value=out_row % 64), dep)
   slot2 = ctx.flat & _cc(RING_DEPTH - 1)
   l1_out = layout.out_ring.address + slot2 * _cc(layout.out_ring.slot_bytes) + ctx.tile * layout.out_tile_bytes
   dep = _runtime_dma_addr(l1_out, 6, dep)
@@ -711,16 +721,13 @@ _ISEL = {
   "brisc":PatternMatcher([(_pattern(op),_dma_load) for op in (TTOps.DMA_LOAD,TTOps.DMA_BCAST,TTOps.DMA_STAGE)] + [
     (_pattern(TTOps.SETUP),lambda ctx,x: _kapi(hw.KAPI_NOC_INIT,(_cc(0),),ctx.dep)),
     (_pattern(TTOps.DMA_READ_WAIT),lambda ctx,x: _kapi(hw.KAPI_DMA_WAIT,(_async_tid(ctx.flat),_cc(0),_cc(0)),ctx.dep))]),
-  "trisc0":PatternMatcher([(_pattern(TTOps.UNPACK_SRCA),_unpack_matrix),(_pattern(TTOps.UNPACK_SRCB),_unpack_matrix),
-                           (_pattern(TTOps.UNPACK_DST),_unpack),
+  "trisc0":PatternMatcher([(_pattern(TTOps.UNPACK_DST),_unpack),
                            (_pattern(TTOps.SETUP),lambda ctx,x: _unpack_setup(ctx)),
                            (_pattern(TTOps.TILE_DRAIN),lambda ctx,x: _drain(ctx,tensix.Wait.UNPACK0))]),
-  "trisc1":PatternMatcher([(_pattern(TTOps.FPU_MVMUL),lambda ctx,x: _tt_seq([ins(tensix.MOP,template=1),
-                                                                                 ins(tensix.CLEARDVALID,release=3)],ctx.dep)),
-                           (_pattern(TTOps.SFPU_EXEC),_math),
+  "trisc1":PatternMatcher([(_pattern(TTOps.SFPU_EXEC),_math),
                            (_pattern(TTOps.SETUP),lambda ctx,x: _math_setup(ctx.layout,ctx.dep,x.src_without_body[0])),
                            (_pattern(TTOps.TILE_DRAIN),lambda ctx,x: _drain(ctx,tensix.Wait.MATH|tensix.Wait.SFPU))]),
-  "trisc2":PatternMatcher([(_pattern(TTOps.PACK),_pack),
+  "trisc2":PatternMatcher([(_pattern(TTOps.PACK),lambda ctx,x: _pack(ctx,x.src_without_body[1].arg.slot)),
                            (_pattern(TTOps.SETUP),lambda ctx,x: _pack_setup(ctx.layout,ctx.dep))]),
   "ncrisc":PatternMatcher([(_pattern(TTOps.DMA_STORE),_dma_store),
                            (_pattern(TTOps.SETUP),lambda ctx,x: _kapi(hw.KAPI_NOC_INIT,(_cc(1),),ctx.dep)),
@@ -734,13 +741,6 @@ def project(graph:UOp, l:TileLayout, role:str, start:UOp|None, enclosing:dict[UO
   ops = {x:_OWNER[x.body.arg.code] for x in graph.toposort() if x.op is Ops.CALL and x.body.arg.code in _OWNER}
   body = [x for x,owner in ops.items() if owner == role]
   if not body: return start
-  if any(x.body.arg.code is TTOps.FPU_MVMUL for x in ops):
-    # These crossing edges are the two hardware dvalid banks. UNPACR hands each bank to math and CLEARDVALID releases it.
-    assert start is not None
-    for x in body:
-      args = () if x.body.arg.code is TTOps.FPU_MVMUL else x.src_without_body
-      start = UOp.ins(x.body.arg.code,(UOp(Ops.NOOP,src=(start,_cc(0),_cc(0))),*args),dtypes.void)
-    return start
   before:list[UOp] = []
   after:list[UOp] = []
   tile_before:list[UOp] = []
@@ -754,6 +754,7 @@ def project(graph:UOp, l:TileLayout, role:str, start:UOp|None, enclosing:dict[UO
     for edge in consumer.src_without_body:
       producer = edge.src[0] if edge.op is Ops.END else edge
       if producer not in ops or (src:=ops[producer]) == dst: continue
+      if src=="brisc" and l.resident_inputs: continue
       buf = producer.src_without_body[0]
       if buf.addrspace is AddrSpace.LOCAL:
         ring, size = local[buf]
@@ -796,9 +797,10 @@ def project(graph:UOp, l:TileLayout, role:str, start:UOp|None, enclosing:dict[UO
     ctx.smap.update(enclosing)
     for r,nr in enclosing.items(): ctx.flat = ctx.flat*(int(r.vmax)+1)+nr
     if batch_index is not None: ctx.flat = batch_index
-    if role == "trisc1": ctx.dep = _math_setup(l,ctx.dep,body[0].src_without_body[1],False)
-    if role == "trisc0": ctx.dep = _unpack_setup(ctx,False)
-    if role == "trisc2": ctx.dep = _pack_setup(l,ctx.dep)
+    if batch_index is None:
+      if role == "trisc1": ctx.dep = _math_setup(l,ctx.dep,body[0].src_without_body[1],False)
+      if role == "trisc0": ctx.dep = _unpack_setup(ctx,False)
+      if role == "trisc2": ctx.dep = _pack_setup(l,ctx.dep)
     emit(before)
   else:
     emit([UOp.ins(TTOps.SETUP,setup_args,dtypes.void)])
@@ -839,7 +841,7 @@ def project(graph:UOp, l:TileLayout, role:str, start:UOp|None, enclosing:dict[UO
   if enclosing is not None:
     if role == "brisc": publish(ctx.flat)
     elif after: emit([*after,_sync(TTOps.FENCE)])
-    if role == "ncrisc": emit([UOp.ins(TTOps.DMA_ACK_WAIT,(_async_tid(ctx.flat),),dtypes.void)])
+    if role == "ncrisc" and batch_index is None: emit([UOp.ins(TTOps.DMA_ACK_WAIT,(_async_tid(ctx.flat),),dtypes.void)])
     return ctx.dep
   lag = min(l.total_batches,RING_DEPTH)-1
   if role == "brisc":

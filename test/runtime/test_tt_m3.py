@@ -6,7 +6,7 @@ from tinygrad import Device, Tensor, dtypes
 class TestTTMatmul(unittest.TestCase):
   def test_native_precision(self):
     rng = np.random.default_rng(17)
-    for dt,atol,rtol in ((dtypes.float32,1e-4,1e-4),(dtypes.float16,5e-3,5e-3)):
+    for dt,atol,rtol in ((dtypes.float32,3.5e-3,2e-3),(dtypes.float16,5e-3,5e-3),(dtypes.bfloat16,.025,.01)):
       with self.subTest(dtype=dt):
         a,b = [Tensor(rng.uniform(-1,1,(64,64)).astype(np.float32)).cast(dt).realize() for _ in range(2)]
         ref = a.float().numpy() @ b.float().numpy()

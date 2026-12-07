@@ -334,8 +334,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   else:
     if sink.op_in_backward_slice_with_self(Ops.WMMA):
       from tinygrad.renderer.tt.wmma import lower_fragments
-      # An automatic TC candidate may have masked or strided operands after movement simplification.
-      # Reschedule those reductions with the normal TT tiler so their original index domains are preserved.
+      # Automatic TC selection can also match compound reductions outside the native matrix kernel contract.
       if (lowered:=lower_fragments(sink,automatic=bool(USE_TC) and optimize and not ast.arg.applied_opts and ast.arg.opts_to_apply is None)) is None:
         with Context(TC=0): return full_rewrite_to_sink(ast,ren,optimize)
       sink = lowered

@@ -152,7 +152,7 @@ class TestTiledStorage(unittest.TestCase):
           if dt is dtypes.bfloat16: result = (result+Tensor.empty(512,dtype=dt).realize()).silu()
           sink, = [c.body for c in result.schedule_linear().src if c.body.op is Ops.SINK]
           sink = full_rewrite_to_sink(sink,TTRenderer(Target("TT")))
-          self.assertEqual({u.arg for u in sink.toposort() if u.op is Ops.SPECIAL},{"gidx0","gidx1"})
+          self.assertEqual([(u.arg,u.vmax+1) for u in sink.toposort() if u.op is Ops.SPECIAL],[("gidx0",128)])
           roles,_ = stage_kernel(sink)
           def words(role):
             return [u.body.arg.code for u in roles[role].toposort() if u.op is Ops.CALL and isinstance(u.body.arg.code,TensixInsn)]
@@ -164,15 +164,19 @@ class TestTiledStorage(unittest.TestCase):
           self.assertGreaterEqual(len({w.field("dst") for w in block}),6)
           self.assertEqual([w.field("addr_mod") for w in block].count(4),1)  # only the last face advances the phase
           self.assertEqual(block[-1].field("addr_mod"),4)
-          self.assertLess(next(i for i,w in enumerate(math) if w.op is ops.ZEROACC),math.index(block[0]))
+          if dt is not dtypes.bfloat16: self.assertFalse(any(w.op in (ops.SFPLOAD,ops.SFPSTORE) for w in math))
           self.assertTrue(any(w.op is ops.REPLAY and w.field("length")==len(block) for w in math))
           self.assertIn(ops.MOP,[w.op for w in math])
           self.assertIn(ops.PACR,[w.op for w in words("trisc2")])
           if dt is dtypes.bfloat16: self.assertTrue(any(w.op in (ops.SFPMAD,ops.SFPMUL) for w in math))
           kapi = [u.src_without_body for u in roles["brisc"].toposort() if u.op is Ops.CALL and u.body.arg.code is RVOps.CALL_KAPI]
-          fills = [args for args in kapi if _imm_val(args[0])==hw.KAPI_STREAM_FILL]
-          self.assertEqual({_imm_val(args[4]) & 0xffffff for args in fills},{128*dt.itemsize,256*dt.itemsize})
-          if dt is not dtypes.bfloat16: self.assertFalse(any(_imm_val(args[0])==hw.KAPI_DMA for args in kapi))
+          dma = [args for args in kapi if _imm_val(args[0])==hw.KAPI_DMA]
+          bursts = [_imm_val(args[4]) for args in dma]
+          bursts += [_imm_val(args[4]) & 0xffffff for args in kapi if _imm_val(args[0])==hw.KAPI_STREAM_FILL]
+          self.assertGreaterEqual(max(bursts),4096)
+          if dt is dtypes.bfloat16: self.assertTrue(any(_imm_val(args[0])==hw.KAPI_L1_COPY for args in kapi))
+          self.assertTrue(any(u.op is Ops.CALL and u.body.arg.code is RVOps.LW_ABS and _imm_val(u.src_without_body[0])==hw.PC_BUF+4
+                              for u in roles["trisc0"].toposort()))
 
   def test_tt_wmma(self):
     NullDev = Device.get_class("NULL")

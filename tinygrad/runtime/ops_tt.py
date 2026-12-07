@@ -335,6 +335,8 @@ class TTDevice(Compiled):
     elif TT_PMC and DEBUG >= 1: print(colored("TT_PMC needs PROFILE=1 (or VIZ=1): the counters are read per profiled launch", "yellow"))
 
   def collect_prof(self):
+    # ARC may still be ramping from idle when the device is opened. Sample the operating clock after execution.
+    if self.prof_ents: self.timestamp_divider = float(self.iface.telemetry(TAG_AICLK))
     if self.pmc is not None: self._collect_pmc()
     super().collect_prof()
 

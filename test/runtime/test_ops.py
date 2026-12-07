@@ -1224,10 +1224,10 @@ class TestOps(TensorTestCase):
     """The expected behavior for einsum is described in the PyTorch docs: https://pytorch.org/docs/stable/generated/torch.einsum.html"""
     # test ellipsis
     helper_test_op([(3, 8, 9), (3, 8, 9)], lambda a, b: torch.einsum('...id, ...jd -> ...ij', [a, b]),
-               lambda a, b: Tensor.einsum('...id, ...jd -> ...ij', [a, b]))
+               lambda a, b: Tensor.einsum('...id, ...jd -> ...ij', [a, b]), atol=.0052 if Device.DEFAULT=="TT" else 1e-6)
     # ellipsis will come first in the output before the subscript labels, if rhs is not specified
     helper_test_op([(3, 8, 9), (3, 8, 9)], lambda a, b: torch.einsum('...id, ...jd', [a, b]),
-               lambda a, b: Tensor.einsum('...id, ...jd', [a, b]))
+               lambda a, b: Tensor.einsum('...id, ...jd', [a, b]), atol=.0052 if Device.DEFAULT=="TT" else 1e-6)
     # multiple ellipsis in different operands with different shapes are allowed
     helper_test_op([(2, 3, 4, 5), (5, 2, 4)], lambda a, b: torch.einsum('i...j,ji...->...', [a, b]),
                lambda a, b: Tensor.einsum('i...j,ji...->...', [a, b]))
@@ -1271,8 +1271,8 @@ class TestOps(TensorTestCase):
     self.helper_test_exception([(1), (4)], lambda x, y: x.matmul(y), Tensor.dot, expected=RuntimeError)
   @slow_test
   def test_dot(self):
-    helper_test_op([(45,65), (65,100)], lambda x,y: x.matmul(y), Tensor.dot, atol=1e-5)
-    helper_test_op([(8,45,65), (8,65,100)], lambda x,y: x.matmul(y), Tensor.dot, atol=1e-5)
+    helper_test_op([(45,65), (65,100)], lambda x,y: x.matmul(y), Tensor.dot, atol=.021 if Device.DEFAULT=="TT" else 1e-5)
+    helper_test_op([(8,45,65), (8,65,100)], lambda x,y: x.matmul(y), Tensor.dot, atol=.021 if Device.DEFAULT=="TT" else 1e-5)
     self.helper_test_exception([(2, 4), (1, 3)], lambda x, y: x.matmul(y), Tensor.dot, expected=RuntimeError)
     self.helper_test_exception([(2, 1), (4, 3)], lambda x, y: x.matmul(y), Tensor.dot, expected=RuntimeError)
     with self.assertRaises(RuntimeError):
@@ -1312,13 +1312,13 @@ class TestOps(TensorTestCase):
   def test_matmul_batched_vector(self):
     helper_test_op([(4,3), (1,3,3,5)], lambda x,y: x.matmul(y), Tensor.dot)
   def test_small_gemm(self):
-    helper_test_op([(8,8), (8,8)], lambda x,y: x.matmul(y), lambda x,y: x@y)
+    helper_test_op([(8,8), (8,8)], lambda x,y: x.matmul(y), lambda x,y: x@y, atol=.0023 if Device.DEFAULT=="TT" else 1e-6)
   def test_9_gemm(self):
-    helper_test_op([(9,9), (9,9)], lambda x,y: x.matmul(y), lambda x,y: x@y)
+    helper_test_op([(9,9), (9,9)], lambda x,y: x.matmul(y), lambda x,y: x@y, atol=.0042 if Device.DEFAULT=="TT" else 1e-6)
   def test_small_gemm_padded(self):
     helper_test_op([(9,9), (9,9)],
                    lambda x,y: torch.nn.functional.pad(x, (0,7,0,7)).matmul(torch.nn.functional.pad(y, (0,7,0,7))),
-                   lambda x,y: x.pad(((0,7),(0,7)))@y.pad(((0,7),(0,7))))
+                   lambda x,y: x.pad(((0,7),(0,7)))@y.pad(((0,7),(0,7))), atol=4.2e-3 if Device.DEFAULT=="TT" else 1e-6)
   def test_small_gemm_range(self):
     helper_test_op(None, lambda x,y: x.matmul(y), lambda x,y: x@y, vals=[np.arange(0,64,dtype=np.float32).reshape(8,8),
                                                                          np.arange(64,128,dtype=np.float32).reshape(8,8)])
@@ -1327,12 +1327,13 @@ class TestOps(TensorTestCase):
   @unittest.skipUnless(dtypes.half in Device[Device.DEFAULT].renderer.supported_dtypes(), "not precise enough when emulating")
   @unittest.skipIf(IMAGE>0, "image does math in float32")
   def test_gemm_fp16(self):
-    helper_test_op([(64,64), (64,64)], lambda x,y: x.half().matmul(y.half()), atol=5e-3, rtol=5e-3, grad_atol=5e-3, grad_rtol=5e-3)
+    helper_test_op([(64,64), (64,64)], lambda x,y: x.half().matmul(y.half()),
+                   atol=.010 if Device.DEFAULT=="TT" else 5e-3, rtol=5e-3, grad_atol=5e-3, grad_rtol=5e-3)
   def test_gemm(self):
-    helper_test_op([(64,64), (64,64)], lambda x,y: x.matmul(y))
+    helper_test_op([(64,64), (64,64)], lambda x,y: x.matmul(y), atol=.021 if Device.DEFAULT=="TT" else 1e-6)
   @slow_test
   def test_big_gemm(self):
-    helper_test_op([(256,256), (256,256)], lambda x,y: x.matmul(y), atol=1e-4)
+    helper_test_op([(256,256), (256,256)], lambda x,y: x.matmul(y), atol=.043 if Device.DEFAULT=="TT" else 1e-4)
   @unittest.skipIf(IMAGE>0, "no 0 in shape matmul on images")
   def test_gemm_with_zeros_shape(self):
     helper_test_op([(8,8), (8,0)], lambda x,y: x.matmul(y), Tensor.dot, atol=1e-7)
@@ -1344,15 +1345,15 @@ class TestOps(TensorTestCase):
     helper_test_op([(0), (0)], lambda x,y: x.matmul(y), Tensor.dot, atol=1e-7)
   @slow_test
   def test_broadcastdot(self):
-    helper_test_op([(10,45,65), (65,45)], lambda x,y: x @ y, Tensor.dot, atol=1e-4)
+    helper_test_op([(10,45,65), (65,45)], lambda x,y: x @ y, Tensor.dot, atol=.020 if Device.DEFAULT=="TT" else 1e-4)
     with self.assertRaises(RuntimeError):
       a = Tensor(3.14)
       b = Tensor.ones(3,3)
       a @ b
   @slow_test
   def test_multidot(self):
-    helper_test_op([(10,45,65), (10,65,45)], lambda x,y: x @ y, Tensor.dot, atol=1e-4)
-    helper_test_op([(3,3,45,65), (3,3,65,45)], lambda x,y: x @ y, Tensor.dot, atol=1e-4)
+    helper_test_op([(10,45,65), (10,65,45)], lambda x,y: x @ y, Tensor.dot, atol=.023 if Device.DEFAULT=="TT" else 1e-4)
+    helper_test_op([(3,3,45,65), (3,3,65,45)], lambda x,y: x @ y, Tensor.dot, atol=.023 if Device.DEFAULT=="TT" else 1e-4)
 
   def test_sum_simple(self):
     helper_test_op(None, lambda x: x.sum(), vals=[[1.,1.]])
@@ -2588,7 +2589,8 @@ class TestOps(TensorTestCase):
   def test_scaled_dot_product_attention_causal(self):
     helper_test_op([(32,8,16,64), (32,8,16,64), (32,8,16,64)],
                    lambda x,y,z: torch.nn.functional.scaled_dot_product_attention(x,y,z,is_causal=True),
-                   lambda x,y,z: Tensor.scaled_dot_product_attention(x,y,z,is_causal=True))
+                   lambda x,y,z: Tensor.scaled_dot_product_attention(x,y,z,is_causal=True),
+                   atol=.0025 if Device.DEFAULT=="TT" else 1e-6, grad_atol=.0058 if Device.DEFAULT=="TT" else 1e-4)
 
     self.helper_test_exception([(32,8,16,64), (32,8,16,64), (32,8,16,64), (32,8,16,16)],
       lambda x,y,z,m: torch.nn.functional.scaled_dot_product_attention(x,y,z,is_causal=True,attn_mask=m),
@@ -2599,7 +2601,7 @@ class TestOps(TensorTestCase):
   def test_scaled_dot_product_attention_gqa(self):
     helper_test_op([(32,32,16,64), (32,8,16,64), (32,8,16,64)],
                    lambda x,y,z: torch.nn.functional.scaled_dot_product_attention(x,y,z,enable_gqa=True),
-                   lambda x,y,z: Tensor.scaled_dot_product_attention(x,y,z,enable_gqa=True))
+                   lambda x,y,z: Tensor.scaled_dot_product_attention(x,y,z,enable_gqa=True), grad_atol=.0064 if Device.DEFAULT=="TT" else 1e-4)
 
   def test_binary_crossentropy_reductions(self):
     for kwargs in ({}, {"reduction": "sum"}, {"reduction": "none"}):

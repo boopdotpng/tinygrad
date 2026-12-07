@@ -13,10 +13,10 @@ operate purely on logical shapes (identical to CPU/GPU):
     partial-slice writes), and lowers every tiled `INDEX` to its physical tile offset.
 """
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dc_replace
 from tinygrad.helpers import all_int, ceildiv, prod, strides_for_shape, getenv
-from tinygrad.uop.ops import Ops, UOp, graph_rewrite, identity_element, sint
-from tinygrad.uop.symbolic import sym
+from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, graph_rewrite, identity_element, sint
+from tinygrad.uop.symbolic import sym, uop_given_valid, parse_valid
 
 @dataclass(frozen=True, order=True)
 class TileLayout:
@@ -102,6 +102,19 @@ def dev_tile_shape(dev:str|tuple[str, ...]|None) -> tuple[int, int]|None:
   from tinygrad.device import Device
   return Device.get_class(d).tile_shape
 
+def tile_layout_for(ishape:tuple[int, ...], ri:int, ci:int, ts:tuple[int, int]) -> TileLayout:
+  """The layout tiling logical dims (ri rows, ci cols); every other dim is an unpadded outer dim, in order."""
+  outer = [i for i in range(len(ishape)) if i not in (ri, ci)]
+  perm = (*outer, ri, ci)
+  view = (*(ishape[i] for i in outer if ishape[i] != 1), ishape[ri], ishape[ci])
+  return TileLayout(ishape, view, (row_tile(ishape[ri], ts[0]), ts[1]), perm=() if perm == tuple(range(len(ishape))) else perm)
+
+def candidate_tile_layouts(shape:tuple[int, ...], ts:tuple[int, int]) -> list[TileLayout]:
+  """Every layout a buffer of this shape could use: each ordered pair of non-1 dims as the tile."""
+  dims = [i for i, d in enumerate(shape) if d != 1]
+  if len(dims) < 2: return [tl] if (tl := default_tile_layout(shape, ts)) is not None else []
+  return [tile_layout_for(shape, ri, ci, ts) for ci in dims for ri in dims if ri != ci]
+
 def default_tile_layout(shape:tuple[sint, ...], ts:tuple[int, int]) -> TileLayout|None:
   """Minimal byte-efficient storage layout for a concrete non-empty tensor shape, or None if untiled."""
   if not shape or not all_int(shape) or 0 in shape: return None
@@ -115,11 +128,7 @@ def default_tile_layout(shape:tuple[sint, ...], ts:tuple[int, int]) -> TileLayou
   dims = [i for i, d in enumerate(ishape) if d != 1]
   # 3. The tile covers exactly two logical dims (R rows, C cols); every other dim is an unpadded outer (batch) dim, so a
   #    tile never mixes batches. Like XLA's compact TPU layout, the two tiled dims may be any pair, the others keep order.
-  def make(ri:int, ci:int) -> TileLayout:
-    outer = [i for i in range(len(ishape)) if i not in (ri, ci)]
-    perm = (*outer, ri, ci)
-    view = (*(ishape[i] for i in outer if ishape[i] != 1), ishape[ri], ishape[ci])
-    return TileLayout(ishape, view, (row_tile(ishape[ri], tr), tc), perm=() if perm == tuple(range(len(ishape))) else perm)
+  def make(ri:int, ci:int) -> TileLayout: return tile_layout_for(ishape, ri, ci, ts)
   row_major = make(dims[-2], dims[-1])
   if TILE_LAYOUT_RULE == "rowmajor" or (TILE_LAYOUT_RULE == "narrow" and ishape[dims[-1]] >= tc): return row_major
   # fewest padded bytes, then fuller row tiles, then closest to row-major (C as late as possible, then R)
@@ -283,9 +292,7 @@ def apply_tile_layout(sink:UOp, pad:bool=True) -> UOp:
   idx_meta: dict[UOp, tuple[TileLayout, tuple[UOp, ...], UOp|bool]] = {}
   for u in topo:
     if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and (tl := u.src[0].arg.tile) is not None:
-      raw, valid = u.src[1].get_idx(), u.src[1].get_valid()
-      vcoords = tuple(graph_rewrite(c, sym) for c in tl.logical_to_view_coords(raw))
-      idx_meta[u] = (tl, vcoords, valid)
+      idx_meta[u] = (tl, view_coords(u.src[1], tl), u.src[1].get_valid())
 
   # 2. Decide which ranges to pad to tile multiples (when pad=True)
   pad_map: dict[UOp, tuple[UOp, int]] = {}  # old_rng -> (new_rng, old_size)
@@ -429,3 +436,158 @@ def apply_tile_layout(sink:UOp, pad:bool=True) -> UOp:
       memo[u] = u
 
   return graph_rewrite(memo[sink], sym, name="tile layout sym")
+
+# **** layout assignment: choose each intermediate buffer's layout from the kernels that read and write it ****
+
+_DIVMOD = {Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD}
+TILE_ASSIGN = getenv("TILE_ASSIGN", 1)
+
+def _bounds_given_valid(e:UOp, valid:UOp|bool) -> tuple[int, int]|None:
+  lo, hi = e.vmin, e.vmax
+  if not isinstance(lo, int) or not isinstance(hi, int): return None
+  if isinstance(valid, UOp):
+    for stmt in valid.split_uop(Ops.AND):
+      if (res := parse_valid(stmt)) is not None and res[0] is e:
+        if res[1]: hi = min(hi, int(res[2]))
+        else: lo = max(lo, int(res[2]))
+  return lo, hi
+
+def _unravel_affine(flat:UOp, shape:tuple[int, ...], valid:UOp|bool) -> tuple[UOp, ...]|None:
+  """Split an affine flat index into per-dim coords by stride, instead of `(flat // stride) % dim`. A constant offset such
+  as `-15 = -1*14 + -1` (a padded conv window) is split per dim so each coord stays in [0, dim) wherever the access is valid.
+  None if a term does not belong to one dim."""
+  strides = [prod(shape[k+1:]) for k in range(len(shape))]
+  parts: list[list[UOp]] = [[] for _ in shape]
+  const = 0
+  for t in flat.split_uop(Ops.ADD):
+    if t.op is Ops.CONST: const += int(t.arg); continue
+    coef, x = (int(t.src[1].arg), t.src[0]) if t.op is Ops.MUL and t.src[1].op is Ops.CONST else (1, t)
+    k = next((k for k, st in enumerate(strides) if shape[k] != 1 and coef % st == 0), None)
+    if k is None: return None
+    parts[k].append(x * (coef // strides[k]) if coef // strides[k] != 1 else x)
+  coords: list[UOp] = []
+  outermost = next(k for k, d in enumerate(shape) if d != 1)
+  for k in range(len(shape)-1, -1, -1):
+    if shape[k] == 1: coords.append(flat.const_like(0)); continue
+    e = UOp.usum(*parts[k]) if parts[k] else flat.const_like(0)
+    outer = strides[k] * shape[k] if k > outermost else None
+    if (bounds := _bounds_given_valid(e, valid)) is None: return None
+    for c in ((const % outer) // strides[k], (const % outer) // strides[k] - shape[k]) if outer is not None else (const // strides[k],):
+      if outer is None or (0 <= bounds[0] + c and bounds[1] + c < shape[k]): break
+    else: return None
+    ce = graph_rewrite(e + c if c else e, sym)
+    const -= c * strides[k]
+    coords.append(ce)
+  return tuple(reversed(coords)) if const == 0 else None
+
+def view_coords(idx:UOp, tl:TileLayout) -> tuple[UOp, ...]:
+  """`(*B, row, col)` coords of `tl.view_shape` for a logical INDEX src (simplified given its valid: masked lanes never access)."""
+  raw, valid = idx.get_idx(), idx.get_valid()
+  pshape = tuple(tl.logical_shape[i] for i in tl.perm) if tl.perm else tl.logical_shape
+  if tuple(d for d in pshape if d != 1) == tl.view_shape and (lc := _unravel_affine(raw, tl.logical_shape, valid)) is not None:
+    return tuple(lc[i] for i in (tl.perm or range(len(lc))) if tl.logical_shape[i] != 1)
+  coords = tuple(graph_rewrite(c, sym) for c in tl.logical_to_view_coords(raw))
+  return tuple(graph_rewrite(uop_given_valid(valid, c), sym) for c in coords) if isinstance(valid, UOp) else coords
+
+def _dense_chain(c:UOp) -> int|None:
+  """If `c` is `sum(r_i * stride_i)` over distinct ranges with strides forming an exact mixed radix, the size it spans."""
+  terms = []
+  for t in c.split_uop(Ops.ADD):
+    if t.op is Ops.RANGE and t.src[0].op is Ops.CONST: terms.append((1, t))
+    elif t.op is Ops.MUL and t.src[0].op is Ops.RANGE and t.src[0].src[0].op is Ops.CONST and t.src[1].op is Ops.CONST:
+      terms.append((int(t.src[1].arg), t.src[0]))
+    else: return None
+  if len(terms) < 2: return None
+  size = 1
+  for coef, rng in sorted(terms, key=lambda x: x[0]):
+    if coef != size: return None
+    size *= int(rng.vmax) + 1
+  return size
+
+def tile_interior_coords(idx:UOp, tl:TileLayout) -> tuple[UOp, UOp]:
+  """The (row % r, col % tc) position inside the tile that a logical INDEX touches, with every range split at the tile size.
+  Whole-tile access (contiguous DMA, maybe transposed) means both are plain affine functions of ranges; div/mod or a
+  shifted window here is a real gather. div/mod in the outer (tile index) coords only picks which whole tile to read."""
+  *_, row, col = view_coords(idx, tl)
+  r, tc = tl.tile
+  # a dense mixed-radix chain like `r7*4 + r0` (r0 < 4) is one contiguous range: check it as a single range
+  row, col = (UOp.range(n, -1-i, dtype=c.dtype) if (n:=_dense_chain(c)) is not None else c for i, c in enumerate((row, col)))
+  splits: dict[UOp, UOp] = {}
+  for rng in {x for c in (row, col) for x in c.toposort() if x.op is Ops.RANGE and x.src[0].op is Ops.CONST}:
+    n = int(rng.vmax) + 1
+    if n >= tc:  # split at the tile size, padded up like apply_tile_layout pads tiled ranges
+      hi = UOp.range(ceildiv(n, tc), rng.axis_id[0]*1000+1, rng.axis_type, dtype=rng.dtype)
+      lo = UOp.range(tc, rng.axis_id[0]*1000+2, rng.axis_type, dtype=rng.dtype)
+      splits[rng] = hi*tc + lo
+  row, col = (c.substitute(splits) if splits else c for c in (row, col))
+  return graph_rewrite(row % r if r > 1 else row.const_like(0), sym), graph_rewrite(col % tc, sym)
+
+def kernel_gathers(ast:UOp) -> int:
+  """Tiled accesses in a kernel that are not whole tiles: each one is a gather/scatter, which on Tensix means many small NoC
+  transactions or an unpack/repack shuffle instead of contiguous DMA."""
+  n = 0
+  for u in ast.toposort():
+    if u.op is not Ops.INDEX or u.src[0].op is not Ops.PARAM or (tl:=u.src[0].arg.tile) is None: continue
+    if any(x.op in _DIVMOD for c in tile_interior_coords(u.src[1], tl) for x in c.toposort()): n += 1
+  return n
+
+def _kernel_param(body:UOp, slot:int) -> UOp|None:
+  return next((p for p in body.toposort() if p.op is Ops.PARAM and p.arg.slot == slot and p.arg.tile is not None), None)
+
+def assign_tile_layouts(tsink:UOp) -> UOp:
+  """After the kernel split, every intermediate buffer's readers and writers are known. Give each intermediate ALLOC the
+  layout that leaves the fewest gathers in those kernels (padded bytes break ties). It only moves away from the
+  shape default (choose_tile_layout) on a strict improvement. Storage that outlives the schedule keeps its default."""
+  if not TILE_ASSIGN: return tsink
+  calls = [u for u in tsink.toposort() if u.op is Ops.CALL]
+  uses: dict[UOp, list[tuple[UOp, int]]] = {}
+  protected: set[UOp] = set()
+  for c in calls:
+    bufs = [(i, a.buf_uop) for i, a in enumerate(c.src[1:]) if a.op in (Ops.ALLOC, Ops.BUFFER, Ops.AFTER)]
+    cross_device = len({b.device for _, b in bufs}) > 1
+    for i, b in bufs:
+      if c.src[0].op is not Ops.SINK or cross_device or _kernel_param(c.src[0], i) is None: protected.add(b)
+      uses.setdefault(b, []).append((c, i))
+  cands = [b for b in uses if b.op is Ops.ALLOC and b.arg.tile is not None and not b.arg.bind_on_realize and b not in protected
+           and isinstance(b.device, str) and dev_tile_shape(b.device) is not None]
+  if not cands: return tsink
+
+  layout: dict[UOp, TileLayout] = {b: b.arg.tile for b in cands}
+  cache: dict[tuple, int] = {}
+  def call_cost(c:UOp) -> int:
+    key = (c, tuple(layout.get(a.buf_uop) for a in c.src[1:] if a.op in (Ops.ALLOC, Ops.AFTER)))
+    if key not in cache:
+      subs = {p: p.replace(arg=dc_replace(p.arg, tile=layout[b])) for i, a in enumerate(c.src[1:])
+              if a.op in (Ops.ALLOC, Ops.AFTER) and (b:=a.buf_uop) in layout and (p:=_kernel_param(c.src[0], i)) is not None}
+      cache[key] = kernel_gathers(c.src[0].substitute(subs) if subs else c.src[0])
+    return cache[key]
+  for _ in range(2):
+    changed = False
+    for b in cands:
+      cur = layout[b]
+      base = sum(call_cost(c) for c, _ in uses[b])
+      if base == 0: continue
+      best, best_key = cur, (base, cur.phys_numel)
+      for tl in candidate_tile_layouts(cur.logical_shape, dev_tile_shape(b.device)):
+        if tl == cur: continue
+        layout[b] = tl
+        if (k := (sum(call_cost(c) for c, _ in uses[b]), tl.phys_numel)) < best_key: best, best_key = tl, k
+      layout[b] = best
+      changed |= best != cur
+    if not changed: break
+
+  # rewrite children-first: chosen ALLOCs get their layout, then every kernel's PARAM is synced to the buffer in its slot
+  # (per call: identical PARAMs are shared between kernels, so a global substitute would be wrong)
+  new_tile = {b.arg.slot: layout[b] for b in cands if layout[b] != b.arg.tile}
+  return graph_rewrite(tsink, pm_sync_tile_layouts, ctx=new_tile, name="assign tile layouts") if new_tile else tsink
+
+def _sync_call(c:UOp) -> UOp|None:
+  subs = {p: p.replace(arg=dc_replace(p.arg, tile=b.arg.tile)) for i, a in enumerate(c.src[1:]) if a.op in (Ops.ALLOC, Ops.AFTER)
+          and (b:=a.buf_uop).op is Ops.ALLOC and (p:=_kernel_param(c.src[0], i)) is not None and p.arg.tile != b.arg.tile}
+  return c.replace(src=(c.src[0].substitute(subs), *c.src[1:])) if subs else None
+
+pm_sync_tile_layouts = PatternMatcher([
+  (UPat(Ops.ALLOC, name="b"), lambda ctx, b: b.replace(arg=dc_replace(b.arg, tile=ctx[b.arg.slot]))
+   if b.arg.slot in ctx and b.arg.tile != ctx[b.arg.slot] else None),
+  (UPat(Ops.CALL, src=(UPat(Ops.SINK),), allow_any_len=True, name="c"), lambda c: _sync_call(c)),
+])

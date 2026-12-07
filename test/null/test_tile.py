@@ -90,6 +90,22 @@ class TestTiledStorage(unittest.TestCase):
     # full-width last dim stays row-major even when another pair would pad less: (4, 50, 300) must not put batch in rows
     self.assertEqual(default_tile_layout((4, 50, 300), ts).perm, ())
 
+  def test_layout_assignment_removes_gathers(self):
+    # intermediate buffers get the layout their kernels access as whole tiles (conv/pool chain: channels-last)
+    import tinygrad.codegen.tile as tile
+    from tinygrad.codegen import schedule_cache
+    def gathers():
+      schedule_cache.clear()
+      with patch.object(Device.get_class("NULL"), "tile_shape", (16, 16)), Context(DEV="NULL"):
+        # the intermediate (32, 32, 28, 28) defaults to NCHW (28 >= 16): the second conv's window would slide inside tiles
+        x, w1, w2 = Tensor.empty(32, 8, 32, 32), Tensor.empty(32, 8, 5, 5), Tensor.empty(64, 32, 3, 3)
+        y = x.conv2d(w1).relu().conv2d(w2).relu().sum((2, 3))
+        return sum(tile.kernel_gathers(c.src[0]) > 0 for c in y.schedule_linear().src if c.src[0].op is Ops.SINK)
+    with patch.object(tile, "TILE_ASSIGN", 0): off = gathers()
+    on = gathers()
+    self.assertLess(on, off)
+    self.assertLessEqual(on, 1)  # only the first conv's sliding window over the (boundary) input's tiled H, W
+
   def test_int_div_no_trap_on_padding(self):
     # padded lanes load 0: integer division must not run on them (SIGFPE on CPU)
     a = np.random.default_rng(0).integers(1, 9, (19, 21)).astype(np.int32)

@@ -2,8 +2,8 @@ import itertools
 from tinygrad.codegen import pm_cast_float_alu
 from tinygrad.codegen.opt import Opt, OptOps
 from tinygrad.codegen.opt.postrange import Scheduler, split_targets
-from tinygrad.codegen.simplify import pm_flatten_range, pm_reduce_unparented
-from tinygrad.codegen.tile import apply_tile_layout
+from tinygrad.codegen.simplify import pm_flatten_range, pm_reduce_unparented, mark_range_mod, do_substitute
+from tinygrad.codegen.tile import apply_tile_layout, view_coords
 from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import ceildiv, prod
 from tinygrad.renderer.tt import TTRenderer
@@ -22,7 +22,25 @@ pm_tt_logical = PatternMatcher([
 def tt_stage1(sink:UOp) -> UOp:
   return graph_rewrite(sink, sym + pm_reduce_unparented + pm_cast_float_alu + pm_tt_logical, name="tt stage1")
 
+pm_mark_mod = PatternMatcher([(UPat(Ops.RANGE, name="r")%UPat.cvar("c"), mark_range_mod)])
+
+def split_view_ranges(sink:UOp) -> UOp:
+  """A flat range indexing a tiled buffer unravels into its view dims with // and %: split it there (as pm_split_ranges does), so each
+  tile row and column has its own range."""
+  for _ in range(8):
+    coords = [c for u in sink.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and (tl:=u.src[0].arg.tile) is not None
+              for c in view_coords(u.src[1], tl)]
+    marks: dict[UOp, UOp|None] = {}
+    graph_rewrite(UOp.sink(*coords), pm_mark_mod, ctx=marks, name="tt mark view ranges")
+    # only output ranges: splitting a reduce range here interacts with the padded-reduce masks of apply_tile_layout
+    for r in {r for u in sink.toposort() if u.op is Ops.REDUCE for r in u.src[1:]}: marks.pop(r, None)
+    split = do_substitute(marks, sink, lambda k,v: k.replace(src=(k.src[0]//v,), arg=k.arg+(0,))*v + k.replace(src=(v,), arg=k.arg+(1,)))
+    if split is None: return sink
+    sink = graph_rewrite(split, sym + pm_flatten_range, name="tt split view ranges")
+  return sink
+
 def tt_stage2(sink:UOp, ren:TTRenderer) -> UOp:
+  sink = split_view_ranges(sink)
   tile_steps: dict[UOp, int] = {}
   sched = Scheduler(apply_tile_layout(sink, pad=True, tile_steps=tile_steps), ren)
   for rng, step in tile_steps.items():
@@ -139,7 +157,11 @@ def tt_stage4_stage(sink:UOp, ren:TTRenderer) -> UOp:
     sg = next((d for d in range(min(SLAB_TILES, tiles), 1, -1) if tiles % d == 0), 1)
     # A top split takes the outer extent. One slab already fits in the original WEAK range.
     if 1 < sg < tiles: sched.apply_opt(Opt(OptOps.SPLIT, sched.rngs.index(r), (tiles//sg, AxisType.LOOP, True)))
-  return graph_rewrite(sched.ast, pm_tt_stage_loads, bpm=pm_keep_stage, name="tt stage4")
+  # a core walks its output tiles in order: its WEAK output ranges become LOOPs, so each STAGE below is one tile (or one slab)
+  red = sched.reduce_ranges
+  ast = sched.ast.substitute({r:r.replace(arg=(AxisType.LOOP,)+r.axis_id) for r in sched.ast.backward_slice
+                              if r.op is Ops.RANGE and r.axis_type is AxisType.WEAK and r not in red}, name="tt output loops")
+  return graph_rewrite(ast, pm_tt_stage_loads, bpm=pm_keep_stage, name="tt stage4")
 
 def mcast_axes(stage:UOp, sink:UOp) -> tuple[UOp, ...]:
   return tuple(sorted((r for r in sink.backward_slice if r.op is Ops.RANGE and r.axis_type is AxisType.GLOBAL and r not in stage.src[0].ranges),

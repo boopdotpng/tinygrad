@@ -520,10 +520,9 @@ class TestTTStages(unittest.TestCase):
 
         staged = tt_stage4_stage(grid, ren)
         topo = staged.toposort()
-        loops = [r for r in topo if r.op is Ops.RANGE and r.axis_type is AxisType.LOOP]
-        self.assertEqual([r.src[0].arg for r in loops], [k//16//SLAB_TILES])
         (red,) = (r for r in topo if r.op is Ops.REDUCE)
-        self.assertIn(loops[0], red.src[1:])
+        loops = [r for r in red.src[1:] if r.axis_type is AxisType.LOOP]  # the K slab loop (output tile loops are LOOPs too)
+        self.assertEqual([r.src[0].arg for r in loops], [k//16//SLAB_TILES])
         self.assertEqual([r.src[0].arg for r in red.src[1:] if r.axis_type is AxisType.WEAK], [SLAB_TILES])
         stages = [s for s in topo if s.op is Ops.STAGE]
         self.assertCountEqual([s.src[0].src[0].arg.slot for s in stages], [1, 2])

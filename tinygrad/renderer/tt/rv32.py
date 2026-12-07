@@ -299,7 +299,8 @@ class RV32Renderer(ISARenderer):
 
   def prepare_linear(self, lst:list[UOp]) -> list[UOp]:
     from tinygrad.renderer.tt.dst import lower_config
-    return lower_config(lst)
+    # x0 always holds 0: define its register at entry for the allocator (branches lowered later compare against it; no code is emitted)
+    return [ZERO] + lower_config(lst)
 
   def lower_role(self, sink:UOp, grid_2d:bool) -> list[UOp]:
     selected = graph_rewrite(sink, self.isel_matcher, ctx=grid_2d, name="rv32 isel", bottom_up=True)

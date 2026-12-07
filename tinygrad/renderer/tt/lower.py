@@ -1,22 +1,34 @@
-import itertools
-from tinygrad.codegen import pm_cast_float_alu
+import functools, itertools
+from dataclasses import dataclass
+from collections.abc import Iterable, Iterator
+from typing import NamedTuple
+from tinygrad.codegen import devectorizer2, pm_cast_float_alu
+from tinygrad.codegen.decomp.op import get_simplifying_rewrite_patterns, get_late_rewrite_patterns
+from tinygrad.codegen.decomp.dtype import pm_dtype_decomps
 from tinygrad.codegen.opt import Opt, OptOps
 from tinygrad.codegen.opt.postrange import Scheduler, split_targets
-from tinygrad.codegen.simplify import pm_flatten_range, pm_reduce_unparented, mark_range_mod, do_substitute
-from tinygrad.codegen.tile import apply_tile_layout, view_coords
-from tinygrad.dtype import AddrSpace
-from tinygrad.helpers import ceildiv, prod
+from tinygrad.codegen.simplify import pm_flatten_range, pm_reduce_unparented, mark_range_mod
+from tinygrad.codegen.tile import apply_tile_layout, has_unsafe_val_op, view_coords
+from tinygrad.dtype import AddrSpace, dtypes
+from tinygrad.helpers import DISABLE_FAST_IDIV, ceildiv, prod, round_up
 from tinygrad.renderer.tt import TTRenderer
-from tinygrad.uop.ops import AxisType, BottomUpGate, GroupOp, Ops, PatternMatcher, StageOpts, UOp, UPat, graph_rewrite
-from tinygrad.uop.symbolic import sym
+from tinygrad.renderer.tt.roles import RING_DEPTH
+from tinygrad.runtime.autogen.tt import hw
+from tinygrad.uop.ops import AxisType, BottomUpGate, KernelInfo, GroupOp, Ops, PatternMatcher, StageOpts, UOp, UPat, graph_rewrite, identity_element
+from tinygrad.uop.symbolic import sym, symbolic_simple
+from tinygrad.uop.weak import pm_cast_const, pm_commit_weak, pm_lower_weak
 
-_inner = UPat.var("x").reduce(arg=Ops.ADD, allow_any_len=True, name="inner")
+def merge_reduces(x:UOp, inner:UOp, outer:UOp, g:UOp|None=None, alt:UOp|None=None) -> UOp|None:
+  if inner.arg != outer.arg or inner.arg[1] or inner.dtype != outer.dtype: return None
+  if g is not None and alt is not None:
+    if alt.val != identity_element(inner.arg[0], x.dtype) or any(r in g.ranges for r in inner.src[1:]): return None
+    x = g.where(x, alt)
+  return outer.replace(src=(x, *inner.src[1:], *outer.src[1:]))
+
+_inner = UPat.var("x").reduce(allow_any_len=True, name="inner")
 pm_tt_logical = PatternMatcher([
-  (_inner.reduce(arg=Ops.ADD, allow_any_len=True, name="outer"),
-   lambda x,inner,outer: outer.replace(src=(x, *inner.src[1:], *outer.src[1:])) if inner.dtype == outer.dtype else None),
-  (UPat.var("g").where(_inner, UPat.const(0)).reduce(arg=Ops.ADD, allow_any_len=True, name="outer"),
-   lambda g,x,inner,outer: outer.replace(src=(g.where(x, 0), *inner.src[1:], *outer.src[1:]))
-   if inner.dtype == outer.dtype and all(r not in g.ranges for r in inner.src[1:]) else None),
+  (_inner.reduce(allow_any_len=True, name="outer"), merge_reduces),
+  (UPat.var("g").where(_inner, UPat.cvar("alt")).reduce(allow_any_len=True, name="outer"), merge_reduces),
 ])
 
 def tt_stage1(sink:UOp) -> UOp:
@@ -32,12 +44,36 @@ def split_view_ranges(sink:UOp) -> UOp:
               for c in view_coords(u.src[1], tl)]
     marks: dict[UOp, UOp|None] = {}
     graph_rewrite(UOp.sink(*coords), pm_mark_mod, ctx=marks, name="tt mark view ranges")
-    # only output ranges: splitting a reduce range here interacts with the padded-reduce masks of apply_tile_layout
-    for r in {r for u in sink.toposort() if u.op is Ops.REDUCE for r in u.src[1:]}: marks.pop(r, None)
-    split = do_substitute(marks, sink, lambda k,v: k.replace(src=(k.src[0]//v,), arg=k.arg+(0,))*v + k.replace(src=(v,), arg=k.arg+(1,)))
-    if split is None: return sink
-    sink = graph_rewrite(split, sym + pm_flatten_range, name="tt split view ranges")
+    if not marks: break
+    subs = {k:k.replace(src=(k.src[0]//v,), arg=k.arg+(0,))*v + k.replace(src=(v,), arg=k.arg+(1,)) for k,v in marks.items() if v is not None}
+    sink = graph_rewrite(sink.substitute(subs, extra_pm=pm_flatten_range), sym + pm_flatten_range, name="tt split view ranges")
   return sink
+
+def keep_leaf(): raise BottomUpGate
+pm_value_leaves = PatternMatcher([(UPat((Ops.INDEX, Ops.PARAM, Ops.RANGE)), keep_leaf)])
+pm_fdiv = PatternMatcher([(UPat(Ops.FDIV, src=(UPat.var("a"), UPat.var("b"))), lambda a,b: a.div(b))])
+pm_bare_read = PatternMatcher([
+  (UPat(Ops.LOAD, src=(UPat(Ops.INDEX, name="idx"),)), lambda idx: idx),
+  (UPat(Ops.AFTER, src=(UPat(Ops.STACK, src=()),), allow_any_len=True, name="group"), lambda group: UOp.sink(*group.src[1:])),
+])
+
+def lower_values(sink:UOp, ren:TTRenderer) -> UOp:
+  # INDEX and RANGE identity is still needed by the scheduler. Only rewrite their consumers.
+  ops = tuple(ren.code_for_op)
+  early = get_simplifying_rewrite_patterns(ops)
+  late = early + get_late_rewrite_patterns(ops, bool(DISABLE_FAST_IDIV)) + pm_fdiv
+  sink = graph_rewrite(sink, pm_commit_weak, bpm=pm_value_leaves)
+  sink = graph_rewrite(sink, pm_lower_weak, bpm=pm_value_leaves)
+  sink = graph_rewrite(sink, symbolic_simple + late, bpm=pm_value_leaves, ctx=ren, name="tt value decompositions")
+  if unsupported := {u.dtype for u in sink.toposort() if u.dtype in dtypes.all} - ren.supported_dtypes():
+    if dtypes.double in unsupported: raise NotImplementedError("TT has no float64 decomposition")
+    # The standard word-splitting rules consume explicit loads and split both storage and arithmetic.
+    if any(r.op is Ops.REDUCE and r.dtype in unsupported for r in sink.toposort()):
+      raise NotImplementedError("TT cannot decompose a wide accumulator before reduction lowering")
+    sink = graph_rewrite(sink, pm_read_edges, ctx=lambda idx: idx.load())
+    sink = graph_rewrite(sink, pm_dtype_decomps, ctx=ren)
+    sink = graph_rewrite(sink, devectorizer2 + sym + pm_bare_read)
+  return graph_rewrite(sink, pm_cast_const, bpm=pm_value_leaves, name="tt value constants")
 
 def tt_stage2(sink:UOp, ren:TTRenderer) -> UOp:
   sink = split_view_ranges(sink)
@@ -47,121 +83,197 @@ def tt_stage2(sink:UOp, ren:TTRenderer) -> UOp:
     if step > 1 and rng.src[0].op is Ops.CONST and rng.src[0].arg % step == 0:
       sched.shift_to(rng, step, AxisType.UPCAST)
   # sym folds a one-tile outer RANGE to zero. Drop that constant from END and REDUCE range lists.
-  return graph_rewrite(sched.ast, sym + pm_flatten_range, name="tt stage2 sym")
+  return lower_values(graph_rewrite(sched.ast, sym + pm_flatten_range, name="tt stage2 sym"), ren)
 
-GridAxis = tuple[int, int]|None
-GridLoad = tuple[int, tuple[int, ...], int]
+# Range positions in a window are common output axes followed by reduction axes. A transfer describes
+# one tile, the window axes indexing it, and the serial iterations outside those axes.
+class Access(NamedTuple):
+  per_tile: int
+  axes: tuple[int, ...]
+  outer: int
+
+  def size(self, window:tuple[int, ...]) -> int: return self.per_tile * prod(window[i] for i in self.axes)
+  def read_bytes(self, extent:tuple[int,...], output_trips:tuple[int,...], available:int) -> int:
+    panel = self.size(extent)*self.outer
+    if ring_bytes(panel) <= available: return panel
+    return panel * prod(n for i,n in enumerate(output_trips) if i not in self.axes)
+
+@dataclass(frozen=True)
+class TTKernelInfo(KernelInfo):
+  grid_axes: tuple[tuple[int, ...], ...] = ()            # GLOBAL range ids in hardware x,y order
+  blocks: tuple[tuple[tuple[int, ...], int], ...] = ()   # remaining WEAK range id -> resident tiles
 
 AICLK_GHZ = 1.35
-DRAM_PAGE = 2048        # research.md §1: the reader-scaling measurements use 2 KiB pages
-# blackhole-py-archive/research.md §1 reader scaling (GB/s by DRAM readers, spread over columns, paced): few readers can't hide DRAM latency
-DRAM_GBPS_BY_READERS = ((0, 0.0), (14, 426.7), (28, 448.1), (42, 493.2), (56, 496.5), (64, 503.1), (138, 506.0))
-def dram_b_per_cyc(readers:int) -> float:
+DRAM_PAGE = 2048
+# LAYOUT.md: one BRISC streaming 16 KiB pages. research.md: chip bandwidth at 14..138 readers (2 KiB pages).
+DRAM_GBPS_BY_READERS = ((1, 63.2*AICLK_GHZ), (14, 426.7), (28, 448.1), (42, 493.2), (56, 496.5), (64, 503.1), (138, 506.0))
+def dram_b_per_cyc(readers:int, banks:int=8) -> float:
   for (r0,b0),(r1,b1) in zip(DRAM_GBPS_BY_READERS, DRAM_GBPS_BY_READERS[1:]):
-    if readers <= r1: return (b0 + (b1-b0)*(readers-r0)/(r1-r0)) / AICLK_GHZ
-  return DRAM_GBPS_BY_READERS[-1][1] / AICLK_GHZ
-MAC_PER_CYC = 1024      # research.md §1: HiFi2 delivers 2048 FLOP/cycle/core, two FLOPs per MAC.
-ELW_PER_CYC = 128       # blackhole-py-archive/compiler/DESIGN.md: FPU ELW processes 8x16 datums/cycle.
-NOC_B_PER_CYC = 64      # tt-isa-documentation/BlackholeA0/NoC/README.md: one 512-bit flit per link per cycle.
+    if readers <= r1: return (b0 + (b1-b0)*(max(1, readers)-r0)/(r1-r0)) / AICLK_GHZ * banks/8
+  return DRAM_GBPS_BY_READERS[-1][1] / AICLK_GHZ * banks/8
 
-def grid_cycles(extents:tuple[int, ...], parts:tuple[int, ...], loads:tuple[GridLoad, ...], store_bytes:int,
-                work_other:int, contraction:bool) -> tuple[float, float, float]:
-  """Compute, chip DRAM and busiest core's inbound NoC cycles, assuming multicast on every independent grid axis."""
-  inbound, dram = 0, store_bytes
-  for elem_bytes,deps,other_elems in loads:
-    local = elem_bytes * other_elems * prod(extents[i] for i in deps)
-    inbound += local
-    dram += local * prod(parts[i] for i in deps)
-  # a shared input's reader rotates within its multicast group, so every core reads; one with less than a page adds no bandwidth
-  readers = max(1, min(prod(parts), dram // DRAM_PAGE))
-  return prod(extents)*work_other / (MAC_PER_CYC if contraction else ELW_PER_CYC), dram / dram_b_per_cyc(readers), inbound / NOC_B_PER_CYC
+L1_BUDGET = hw.L1_SIZE - hw.CTRL_BASE - hw.CTRL_MAX
+SLAB_TILES = 8  # blackhole-py-archive/examples/prefill/summa_projection.ttrv: SG = 8 K tiles per slab
+def ring_bytes(n:int) -> int: return RING_DEPTH * round_up(max(1, n), 64)
 
-def choose_grid(sizes:tuple[int, ...], loads:tuple[GridLoad, ...], store_bytes:int, work_other:int, contraction:bool,
-                limits:tuple[int, int, int]=TTRenderer.global_max,
-                no_pad:frozenset[int]=frozenset()) -> tuple[GridAxis, GridAxis]:
-  """Return (axis, cores) for x and y. Input extents are in axis-id order, and None denotes a single core along that dimension."""
-  def choices(limit:int) -> list[GridAxis]:
-    return [None, *((i, g) for i, size in enumerate(sizes) if size > 1 for g in range(2, limit+1))]
-  work, best = prod(sizes), None
-  result:tuple[GridAxis, GridAxis] = (None, None)
-  for x,y in itertools.product(choices(limits[0]), choices(limits[1])):
-    parts = [1] * len(sizes)
-    axes = [a for a in (x,y) if a is not None]
-    for i,g in axes: parts[i] *= g
-    extents = [ceildiv(t, g) for t,g in zip(sizes, parts)]
-    if any(t % g and (i in no_pad or t <= e*g//4) for i,(t,g,e) in enumerate(zip(sizes, parts, extents))): continue
-    time = max(grid_cycles(tuple(extents), tuple(parts), loads, store_bytes, work_other, contraction))
+def contraction(r:UOp) -> bool:
+  if r.arg[0] is not Ops.ADD: return False
+  def operand_indices(x:UOp) -> set[UOp]:
+    return {u for u in x.toposort() if u.op is Ops.INDEX and any(k in u.ranges for k in r.src[1:])}
+  body = r.src[0]
+  while body.op in (Ops.CAST, Ops.WHERE):
+    if body.op is Ops.WHERE and not (body.src[2].vmin == body.src[2].vmax == 0): return False
+    body = body.src[1] if body.op is Ops.WHERE else body.src[0]
+  if body.op is not Ops.MUL: return False
+  a,b = map(operand_indices, body.src)
+  return bool(a and b and a != b)
+
+Grid = tuple[tuple[int, int], ...]
+
+def grid_choices(sizes:tuple[int, ...], cols:int) -> Iterator[Grid]:
+  def splits(limit:int): return [(i,g) for i,n in enumerate(sizes) for g in range(2, min(n,limit)+1)]
+  yield ()
+  yield from ((x,) for x in splits(cols*10-2))
+  yield from ((x,y) for x in splits(cols-1) for y in splits(10) if x[0] != y[0])
+
+def choose_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...], writes:tuple[Access,...], work:tuple[Access,...],
+                blockable:frozenset[int], no_pad:frozenset[int], grids:Iterable[Grid], banks:int) -> tuple[Grid, tuple[int, ...]]:
+  """Joint grid, output tile block and reduction slab search. Grid shapes use disjoint output axes."""
+  ks = sizes[nout:]
+  def widths(n:int): return sorted({n, *(1<<j for j in range(n.bit_length()))}, reverse=True)
+  # A reduction axis is either resident whole (its operands are read once) or streamed in slabs of at most SLAB_TILES.
+  slabs = list(itertools.product(*({n, next(d for d in widths(n) if d <= SLAB_TILES and (i not in no_pad or n%d == 0))}
+                                   for i,n in enumerate(ks,nout))))
+  @functools.cache
+  def windows(output:tuple[int, ...]):
+    candidates = []
+    blocks = [([d for d in widths(n) if d <= 16 and n%d == 0] if i in blockable else [1]) for i,n in enumerate(output)]
+    # at most sixteen full fp32 accumulator tiles in one Dst half, and no smaller block than fits
+    fit = [b for b in itertools.product(*blocks) if prod(b) <= 16]
+    for block in (b for b in fit if prod(b) == max(map(prod, fit))):
+      for slab in slabs:
+        window = block+slab
+        free = L1_BUDGET - sum(ring_bytes(ld.size(window)) for ld in reads+writes)
+        if free < 0: continue
+        trips = tuple(n//d for n,d in zip(output,block)) + tuple(ceildiv(n,d) for n,d in zip(ks,slab))
+        extent = tuple(d*t for d,t in zip(window,trips))
+        # A panel larger than the worker's available storage is streamed again for each independent output block.
+        local = tuple(ld.read_bytes(extent, trips[:nout], free + ring_bytes(ld.size(window))) for ld in reads)
+        compute = sum(w.size(extent)*w.outer for w in work)/1024  # work is in MAC-equivalent cycles * 1024
+        # One ring handoff per resident block/slab. Cost independent reductions separately.
+        handoffs = sum(prod(trips[i] for i in w.axes) * w.outer for w in work if any(i >= nout for i in w.axes))
+        candidates.append((window, local, compute, 24*handoffs, tuple(w.size(extent)*w.outer for w in writes)))
+    return candidates
+
+  best, choice = None, None
+  for grid in grids:
+    splits = dict(grid)
+    parts = tuple(splits.get(i,1) for i in range(nout))
+    if any(sizes[i]%g and i in no_pad for i,g in grid): continue
+    output = tuple(ceildiv(n,g) for n,g in zip(sizes,parts))
     cores = prod(parts)
-    cost = (time, cores, prod(extents)*cores-work, tuple(i for i,_ in axes), x is None, -(x[1] if x else 1))
-    if best is None or cost < best: best, result = cost, (x, y)
-  return result
+    # Multicast shares each read across all grid axes absent from its address.
+    groups = tuple(prod(parts[i] for i in ld.axes if i < nout) for ld in reads)
+    for window, local, compute, sync, stores in windows(output):
+      read = sum(n*g for n,g in zip(local,groups))
+      write = sum(stores)*cores
+      # Approximate writer scaling with the same curve, keeping store pages out of the active reader count.
+      dram = read/dram_b_per_cyc(min(cores,read//DRAM_PAGE), banks) + write/dram_b_per_cyc(min(cores,write//DRAM_PAGE), banks)
+      time = 1550 + 4*cores + sync + max(compute, dram, sum(local)/64, sum(stores)/64)
+      cost = (time, cores, prod(output)*cores, -prod(window))
+      if best is None or cost < best: best, choice = cost, (grid, window)
+  if choice is None: raise MemoryError("TT has no output block and K slab fitting worker L1")
+  return choice
 
 def tt_stage3_grid(sink:UOp, ren:TTRenderer) -> UOp:
+  if isinstance(sink.arg, TTKernelInfo): return sink
   sched = Scheduler(sink, ren)
-  stores = [u.src[0] for u in sched.ast.backward_slice if u.op is Ops.STORE]
-  if not stores or any(s.op is not Ops.INDEX for s in stores): return sink
-  common = set.intersection(*(set(s.ranges) for s in stores)) - sched.reduce_ranges
-  ranges = sorted((r for r in common if r.axis_type in split_targets[AxisType.GLOBAL] and r.src[0].op is Ops.CONST and r.src[0].arg > 1),
-                  key=lambda r: r.axis_id)
-  if not ranges: return sink
-  other = {r:int(r.src[0].vmax) for r in sched.ast.backward_slice if r.op is Ops.RANGE and r not in ranges}
-  def global_buffer(s:UOp) -> bool: return s.src[0].op is Ops.PARAM and s.src[0].arg.addrspace is AddrSpace.GLOBAL
-  reads = dict.fromkeys(s for u in sched.ast.toposort() for s in (u.src[1:] if u.op is Ops.STORE else u.src) if s.op is Ops.INDEX)
-  loads = tuple((s.dtype.itemsize, tuple(i for i,r in enumerate(ranges) if r in s.ranges), prod(other[r] for r in s.ranges if r in other))
-                for s in reads if global_buffer(s))
-  store_bytes = sum(s.dtype.itemsize * prod(int(r.src[0].vmax) for r in s.ranges) for s in stores if global_buffer(s))
-  def is_mul(u:UOp) -> bool:
-    if u.op is Ops.CAST: return is_mul(u.src[0])
-    if u.op is Ops.WHERE: return any(is_mul(s) for s in u.src[1:])
-    return u.op is Ops.MUL
-  contraction = any(r.arg[0] is Ops.ADD and is_mul(r.src[0]) for r in sched.reduceops)
-  no_pad = frozenset(i for u in sched.ast.backward_slice if u.op is Ops.CALL for i,r in enumerate(ranges) if r in u.ranges)
-  grid = choose_grid(tuple(r.src[0].arg for r in ranges), loads, store_bytes, prod(other.values()), contraction, ren.global_max, no_pad)
-  axes = [a for a in reversed(grid) if a is not None]
-  # For a shared axis, pad once to gx*gy, then split off y and split x from its contiguous remainder.
-  for i,r in enumerate(ranges):
-    multiple = prod(g for axis,g in axes if axis == i)
-    if r.src[0].arg % multiple: ranges[i] = sched.apply_opt(Opt(OptOps.PADTO, sched.rngs.index(r), multiple))
-  for i,g in axes:
-    ranges[i], _ = sched.apply_opt(Opt(OptOps.SPLIT, sched.rngs.index(ranges[i]), (g, AxisType.GLOBAL, True)))
-  return sched.ast
+  topo = sched.ast.toposort()
+  stores = [u for u in topo if u.op is Ops.STORE]
+  red = sched.reduce_ranges
+  common = set.intersection(*(set(u.src[0].ranges) for u in stores)) if stores else set()
+  axes = [r for r in sched.rngs if r.src[0].op is Ops.CONST]
+  out = [r for r in axes if r in common-red and r.axis_type in split_targets[AxisType.GLOBAL]]
+  ks = [r for r in axes if r in red and r.axis_type is AxisType.WEAK]
+  cols = ren.target.get("cols", 12 if ren.target.arch == "p100a" else 14)
+  banks = ren.target.get("banks", 7 if ren.target.arch == "p100a" else 8)
+  # A custom logical kernel can supply its own GLOBALs. Import its legacy y-then-x split order once.
+  assigned = sorted((r for r in topo if r.op is Ops.RANGE and r.axis_type is AxisType.GLOBAL), key=lambda r:r.axis_id, reverse=True)
+  if len(assigned) > 2 or any(r.vmax+1 > limit for r,limit in zip(assigned, (cols*10-2,) if len(assigned) == 1 else (cols-1,10))):
+    raise ValueError("TT kernel grid exceeds the card topology")
+  if not out and not ks and not assigned: return sink
+  ranges = out+ks
+  def access(rs:set[UOp], scale:int) -> Access:
+    fixed = rs-set(ranges)-set(assigned)
+    resident = {r for r in fixed if r.axis_type is AxisType.UPCAST}
+    return Access(scale*prod(int(r.src[0].vmax) for r in resident), tuple(i for i,r in enumerate(ranges) if r in rs),
+                  prod(int(r.src[0].vmax) for r in fixed-resident))
+  def global_index(u:UOp): return u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and u.src[0].addrspace is AddrSpace.GLOBAL
+  reads = dict.fromkeys(s for u in topo for s in u.src[int(u.op in (Ops.STORE, Ops.CALL)):] if global_index(s))
+  loads = tuple(access(set(s.ranges), s.dtype.itemsize) for s in reads)
+  writes = tuple(access(set(u.src[0].ranges), u.src[0].dtype.itemsize) for u in stores)
+  macs = {r for r in sched.reduceops if contraction(r)}
+  work = tuple(access(set(r.ranges)|set(r.src[1:]), 1 if r in macs else 8) for r in sched.reduceops) + tuple(access(set(u.ranges), 8) for u in stores)
+  blockable = frozenset(i for i,r in enumerate(out) if r.axis_type is AxisType.WEAK and any(r in m.ranges for m in macs))
+  unsafe = has_unsafe_val_op(sink)
+  no_pad = frozenset(i for i,r in enumerate(ranges) if unsafe or any(u.op is Ops.CALL and r in u.ranges for u in topo))
+  sizes = tuple(r.src[0].arg for r in ranges)
+  grids = ((),) if assigned else grid_choices(sizes[:len(out)], cols)
+  grid, block = choose_grid(sizes, len(out), loads, writes, work, blockable, no_pad, grids, banks)
+  ids = [r.axis_id for r in assigned]
+  for i,g in grid:
+    r = ranges[i]
+    if r.src[0].arg%g: r = sched.apply_opt(Opt(OptOps.PADTO, sched.rngs.index(r), g))
+    ranges[i], axis = sched.apply_opt(Opt(OptOps.SPLIT, sched.rngs.index(r), (g, AxisType.GLOBAL, True)))
+    ids.append(axis.axis_id)
+  info = TTKernelInfo(**vars(sched.ast.arg), grid_axes=tuple(ids), blocks=tuple((r.axis_id,d) for r,d in zip(ranges,block)))
+  return sched.ast.replace(arg=info)
+
+def grid_axes(sink:UOp) -> tuple[UOp, ...]:
+  axes = {r.axis_id:r for r in sink.backward_slice if r.op is Ops.RANGE and r.axis_type is AxisType.GLOBAL}
+  return tuple(axes[i] for i in sink.arg.grid_axes) if axes else ()
 
 def grid_size(sink:UOp) -> tuple[int, int, int]:
-  # GLOBAL ids increase with each split: y first, then x. A one-dimensional grid always uses x.
-  axes = sorted((r for r in sink.backward_slice if r.op is Ops.RANGE and r.axis_type is AxisType.GLOBAL), key=lambda r: r.axis_id, reverse=True)
-  assert len(axes) <= 2
-  gx,gy,*_ = [r.src[0].arg for r in axes] + [1, 1]
-  return gx, gy, 1
+  gx,gy,*_ = [r.src[0].arg for r in grid_axes(sink)] + [1,1]
+  return gx,gy,1
 
-SLAB_TILES = 8  # blackhole-py-archive/examples/prefill/summa_projection.ttrv: SG = 8 K tiles per slab
+def stage_axes(idx:UOp) -> tuple[UOp, ...]:
+  return tuple(sorted((r for r in idx.ranges if r.axis_type not in (AxisType.GLOBAL, AxisType.LOOP)), key=lambda r:r.axis_id))
 
 def stage_load(ld:UOp) -> UOp:
   if ld.op is not Ops.INDEX or (p:=ld.src[0]).op is not Ops.PARAM or p.arg.addrspace is not AddrSpace.GLOBAL: return ld
-  rs = sorted((r for r in ld.ranges if r.axis_type not in (AxisType.GLOBAL, AxisType.LOOP)), key=lambda r: r.axis_id)
+  rs = stage_axes(ld)
   return ld.stage(*rs, arg=StageOpts(None, AddrSpace.LOCAL)).index(*rs)
 
-def stage_reads(u:UOp) -> UOp:
-  # Stage value edges: the same INDEX can be both a read and a STORE destination.
+def rewrite_reads(ctx, u:UOp) -> UOp:
+  # Rewrite value edges: the same INDEX can be both a read and a STORE destination.
   start = int(u.op in (Ops.STORE, Ops.CALL))  # skip the destination or CALL body
-  return u.replace(src=u.src[:start]+tuple(stage_load(ld) for ld in u.src[start:]))
+  return u.replace(src=u.src[:start]+tuple(ctx(ld) if ld.op is Ops.INDEX else ld for ld in u.src[start:]))
 
-pm_tt_stage_loads = PatternMatcher([(UPat(GroupOp.All, custom_early_reject={Ops.INDEX}, name="u"), stage_reads)])
-def keep_stage(): raise BottomUpGate
-pm_keep_stage = PatternMatcher([(UPat(Ops.STAGE), keep_stage)])
+pm_read_edges = PatternMatcher([(UPat(GroupOp.All-{Ops.LOAD}, custom_early_reject={Ops.INDEX}, name="u"), rewrite_reads)])
+pm_keep_stage = PatternMatcher([(UPat(Ops.STAGE), keep_leaf)])
 
 def tt_stage4_stage(sink:UOp, ren:TTRenderer) -> UOp:
+  if not isinstance(sink.arg, TTKernelInfo): sink = tt_stage3_grid(sink, ren)
   sched = Scheduler(sink, ren)
-  for r in sorted(sched.reduce_ranges, key=lambda r: r.axis_id):
-    if r.axis_type is AxisType.UPCAST or r.src[0].op is not Ops.CONST: continue
-    tiles = r.src[0].arg
-    sg = next((d for d in range(min(SLAB_TILES, tiles), 1, -1) if tiles % d == 0), 1)
-    # A top split takes the outer extent. One slab already fits in the original WEAK range.
-    if 1 < sg < tiles: sched.apply_opt(Opt(OptOps.SPLIT, sched.rngs.index(r), (tiles//sg, AxisType.LOOP, True)))
-  # a core walks its output tiles in order: its WEAK output ranges become LOOPs, so each STAGE below is one tile (or one slab)
-  red = sched.reduce_ranges
-  ast = sched.ast.substitute({r:r.replace(arg=(AxisType.LOOP,)+r.axis_id) for r in sched.ast.backward_slice
-                              if r.op is Ops.RANGE and r.axis_type is AxisType.WEAK and r not in red}, name="tt output loops")
-  return graph_rewrite(ast, pm_tt_stage_loads, bpm=pm_keep_stage, name="tt stage4")
+  blocks = dict(sink.arg.blocks) if isinstance(sink.arg, TTKernelInfo) else {}
+  for r in sched.rngs:
+    if r.axis_type is not AxisType.WEAK: continue
+    d = blocks.get(r.axis_id, 1)
+    if r.src[0].op is not Ops.CONST:
+      sched.ast = sched.ast.substitute({r:r.replace(arg=(AxisType.LOOP,*r.axis_id))})
+      continue
+    n = r.src[0].arg
+    if n%d: r = sched.apply_opt(Opt(OptOps.PADTO, sched.rngs.index(r), d))
+    if (trips:=ceildiv(n,d)) > 1: sched.apply_opt(Opt(OptOps.SPLIT, sched.rngs.index(r), (trips, AxisType.LOOP, True)))
+  ast = graph_rewrite(sched.ast, sym + pm_flatten_range, name="tt block loops")
+  ast = graph_rewrite(ast, pm_cast_const, bpm=pm_value_leaves)
+  ast = graph_rewrite(ast, pm_read_edges, ctx=stage_load, bpm=pm_keep_stage, name="tt stage4")
+  used = sum(ring_bytes(stage_bytes(u)) for u in ast.backward_slice if u.op is Ops.STAGE)
+  used += sum(ring_bytes(st.src[0].dtype.itemsize * prod(int(r.src[0].vmax) for r in stage_axes(st.src[0])))
+              for st in ast.backward_slice if st.op is Ops.STORE)
+  if used > L1_BUDGET: raise MemoryError(f"TT staged inputs and outputs require {used} bytes of worker L1")
+  return ast
 
 def mcast_axes(stage:UOp, sink:UOp) -> tuple[UOp, ...]:
   return tuple(sorted((r for r in sink.backward_slice if r.op is Ops.RANGE and r.axis_type is AxisType.GLOBAL and r not in stage.src[0].ranges),

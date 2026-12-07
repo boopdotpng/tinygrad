@@ -169,6 +169,9 @@ def _can_compute(dev:str|tuple[str, ...]|None) -> bool:
 
 _UNSAFE_PAD_ALU = {Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD}
 
+def has_unsafe_val_op(sink:UOp) -> bool:
+  return any(u.op in _UNSAFE_PAD_ALU for u in sink.toposort(gate=lambda u: u.op not in (Ops.INDEX, Ops.PARAM, Ops.RANGE)))
+
 def _merge_view_ranges(sink:UOp, tiled_idxs:list[tuple[UOp, TileLayout]]) -> UOp:
   """If a merged dim of a tiled buffer's `view_shape` is indexed as a pure linear chain `r0*d1 + r1` (or more)
   and those ranges NEVER appear separately anywhere else in the kernel, collapse them into one range so padding
@@ -259,16 +262,6 @@ def _merge_view_ranges(sink:UOp, tiled_idxs:list[tuple[UOp, TileLayout]]) -> UOp
     for r, expr in zip(chain, unr): subs_all[r] = expr
     # In END / REDUCE range lists, replace the chain ranges with [new_r]
     for r in chain: end_subs[r] = new_r
-  def rewrite_sink(u:UOp) -> UOp|None:
-    if u.op in (Ops.END, Ops.REDUCE):
-      new_rngs, seen = [], set()
-      changed = False
-      for r in u.src[1:]:
-        nr = end_subs.get(r, r)
-        if nr is not r: changed = True
-        if nr not in seen: new_rngs.append(nr); seen.add(nr)
-      if changed: return u.replace(src=(u.src[0], *new_rngs))
-    return None
   # First substitute values inside non-range slots, then update END/REDUCE range lists
   # Do it in one clean bottom-up walk
   memo: dict[UOp, UOp] = {}
@@ -318,28 +311,18 @@ def apply_tile_layout(sink:UOp, pad:bool=True, tile_steps:dict[UOp, int]|None=No
   backedge_rngs = {r for u in topo if u.op is Ops.BACKEDGE for r in u.ranges}
   # Integer div/mod in the value computation (outside INDEX addressing) can trap on padded lanes: gated loads read 0, so
   # `x // y` divides by zero. Those kernels keep their logical loop bounds (still physically tiled, just not padded).
-  idx_subtree: set[UOp] = set()
-  for u in topo:
-    if u.op is Ops.INDEX: idx_subtree.update(u.src[1].toposort())
-  has_unsafe_val_op = any(u.op in _UNSAFE_PAD_ALU and u not in idx_subtree for u in topo)
-
-  if pad and not has_unsafe_val_op:
+  if pad and not has_unsafe_val_op(sink):
     # Gather candidate (rng, step) pairs from tiled INDEX row/col coords
     cand_steps: dict[UOp, int] = {}
-    for u, (tl, vcoords, _) in idx_meta.items():
-      r_step, c_step = tl.tile
-      row_c, col_c = vcoords[-2], vcoords[-1]
-      if row_c.op is Ops.RANGE and row_c.src[0].op is Ops.CONST and r_step > 1:
-        L = int(row_c.vmax) + 1
-        if L > 1 and L % r_step != 0: cand_steps.setdefault(row_c, r_step)
-      if col_c.op is Ops.RANGE and col_c.src[0].op is Ops.CONST and c_step > 1:
-        L = int(col_c.vmax) + 1
-        if L > 1 and L % c_step != 0: cand_steps.setdefault(col_c, c_step)
+    for tl, coords, _ in idx_meta.values():
+      for r, step in zip(coords[-2:], tl.tile):
+        if r.op is Ops.RANGE and r.src[0].op is Ops.CONST: cand_steps[r] = min(step, cand_steps.get(r, step))
 
     stores = [u for u in topo if u.op is Ops.STORE]
     for rng, step in cand_steps.items():
       if rng in backedge_rngs: continue
       L = int(rng.vmax) + 1
+      if L <= 1 or L % step == 0: continue
       L_pad = ceildiv(L, step) * step
       if rng in reduce_rngs:
         pad_map[rng] = (rng.replace(src=(rng.src[0].const_like(L_pad),)), L)
@@ -348,21 +331,15 @@ def apply_tile_layout(sink:UOp, pad:bool=True, tile_steps:dict[UOp, int]|None=No
         # (Protects partial slice assigns like buf[:10, :20].assign(zeros) from ever clobbering live lanes.)
         rng_stores = [st for st in stores if rng in st.ranges]
         if not rng_stores: continue
-        safe = True
         for st in rng_stores:
-          idx_u = st.src[0]
-          if idx_u not in idx_meta: safe = False; break
+          if (idx_u:=st.src[0]) not in idx_meta: break
           tl, vcoords, _ = idx_meta[idx_u]
-          *bcoords, row_c, col_c = vcoords
-          *_, view_R, view_C = tl.view_shape
-          r_step, c_step = tl.tile
-          if any(rng in bc.ranges for bc in bcoords): safe = False; break
-          in_row, in_col = (rng in row_c.ranges), (rng in col_c.ranges)
-          if in_row and in_col: safe = False; break
-          if in_row and not (row_c is rng and L == view_R and step == r_step): safe = False; break
-          if in_col and not (col_c is rng and L == view_C and step == c_step): safe = False; break
-          if not in_row and not in_col: safe = False; break
-        if safe:
+          *batch, row, col = vcoords
+          if any(rng in c.ranges for c in batch): break
+          if row is rng and rng not in col.ranges and L == tl.view_shape[-2] and L_pad <= tl.padded_view[-2]: continue
+          if col is rng and rng not in row.ranges and L == tl.view_shape[-1] and L_pad <= tl.padded_view[-1]: continue
+          break
+        else:
           pad_map[rng] = (rng.replace(src=(rng.src[0].const_like(L_pad),)), L)
 
   # 3. Build physical PARAMs (size = phys_numel, tile = None) and lower every INDEX + padded range

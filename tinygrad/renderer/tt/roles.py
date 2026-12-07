@@ -162,7 +162,6 @@ def read_kernel(sink:UOp, l1:L1Plan) -> TileKernel:
       raise NotImplementedError(f"TT stage 6: {r.axis_type} range")
   ends = [u for u in sink.toposort() if u.op is Ops.END]
   loops = [r for e in ends for r in e.src[1:] if r.op is Ops.RANGE and r.axis_type is AxisType.LOOP]
-  glob = sorted((r for r in sink.toposort() if r.op is Ops.RANGE and r.axis_type is AxisType.GLOBAL), key=lambda r: r.axis_id, reverse=True)
   # the output's lanes in the order of their strides in the stored buffer: the L1 tile is row-major in them
   idx = st.src[0].src[1].get_idx()
   def stride(r:UOp) -> int: return int(graph_rewrite(idx.substitute({r:r.const_like(1)}) - idx.substitute({r:r.const_like(0)}), sym).vmin)
@@ -180,8 +179,9 @@ def read_kernel(sink:UOp, l1:L1Plan) -> TileKernel:
       ld = l1_tile.src[0].src[0]
       inputs.append((u, _transfer(ld, lanes, l1.ring(n * ld.dtype.itemsize))))
   if len(inputs) > 4: raise NotImplementedError("TT stage 6: more than 4 tile operands")
-  return TileKernel(loops, {r:f"gidx{i}" for i, r in enumerate(glob)}, lanes, inputs, _transfer(st.src[0], lanes, l1.ring(n * st.src[0].dtype.itemsize)),
-                    value)
+  from tinygrad.renderer.tt.lower import grid_axes
+  cores = {r:f"gidx{i}" for i,r in enumerate(grid_axes(sink))}
+  return TileKernel(loops, cores, lanes, inputs, _transfer(st.src[0], lanes, l1.ring(n * st.src[0].dtype.itemsize)), value)
 
 def _unpack_sets(n:int, i:int, dt:DType, row:int) -> list[cfg.Set]:
   up, sz = cfg.UNPACK[0], dt.itemsize

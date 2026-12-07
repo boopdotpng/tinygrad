@@ -5,13 +5,14 @@ from tinygrad import Device, Tensor, Variable, dtypes
 from tinygrad.dtype import AddrSpace, _from_np_dtype
 from tinygrad.helpers import Context, Target, prod
 from tinygrad.uop.ops import Ops, GroupOp, UOp, AxisType, StageOpts, graph_rewrite
-from tinygrad.codegen import preprocess_logical_sink, create_linear, schedule_cache, pm_add_local_buffers
+from tinygrad.codegen import preprocess_logical_sink, create_linear, do_to_program, schedule_cache, pm_add_local_buffers
 from tinygrad.codegen.opt import OptOps
 from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.codegen.hcq2 import unwrap_view
-from tinygrad.codegen.tile import apply_tile_layout, default_tile_layout
+from tinygrad.codegen.tile import apply_tile_layout, default_tile_layout, tile_layout_for
 from tinygrad.renderer.tt import TTRenderer
-from tinygrad.renderer.tt.lower import SLAB_TILES, dram_b_per_cyc, choose_grid, grid_cycles, grid_size, mcast_axes, stage_bytes
+from tinygrad.renderer.tt.lower import L1_BUDGET, Access, dram_b_per_cyc, choose_grid, grid_axes, grid_choices, grid_size
+from tinygrad.renderer.tt.lower import mcast_axes, stage_bytes
 from tinygrad.renderer.tt.lower import tt_stage1, tt_stage2, tt_stage3_grid, tt_stage4_stage
 from tinygrad.renderer.tt.sim import eval_uop_sink, pack_tiled, unpack_tiled, _np_dtype
 
@@ -389,17 +390,108 @@ class TestTTStages(unittest.TestCase):
     self.i, self.j = UOp.range(3, 0), UOp.range(5, 1)
     self.x = UOp.param(0, dtypes.float32, 15).index(self.i * 5 + self.j)
 
+  def test_flat_sum_lanes(self):
+    a = np.arange(37*50, dtype=np.float32).reshape(37, 50)
+    tl = default_tile_layout(a.shape, (16, 16))
+    k = UOp.range(a.size, 0, AxisType.WEAK)
+    ld = UOp.param(0, dtypes.float, a.size, tile=tl).index(k)
+    out = np.empty(1, np.float32)
+    sink = UOp.param(1, dtypes.float, 1).index(0).store(ld.reduce(k, arg=Ops.ADD)).sink()
+    ast = tt_stage2(sink, TTRenderer(Target("TT")))
+    eval_uop_sink(ast, {0:pack_tiled(a, tl), 1:out}, {})
+    self.assertEqual(out[0], a.sum())
+    self.assertEqual([r.vmax+1 for r in ast.toposort() if r.op is Ops.RANGE and r.axis_type is AxisType.UPCAST], [16, 16])
+
+  def test_mixed_precision_padded_matmul(self):
+    m,k,n = 5,19,17
+    i,j,r = [UOp.range(size, axis, AxisType.WEAK) for axis,size in enumerate((m,n,k))]
+    a,b = np.arange(m*k, dtype=np.float32).reshape(m,k)%5, np.arange(k*n, dtype=np.float32).reshape(k,n)%7
+    tls = [default_tile_layout(x.shape, (16,16)) for x in (a,b)]
+    x,y = [UOp.param(s, dtypes.bfloat16, arr.size, tile=tl) for s,(arr,tl) in enumerate(zip((a,b), tls))]
+    out = np.empty(m*n, np.float32)
+    acc = (x.index(i*k+r)*y.index(r*n+j)).cast(dtypes.float).reduce(r, arg=Ops.ADD)
+    sink = UOp.param(2, dtypes.float, out.size).index(i*n+j).store(acc).end(i,j).sink()
+    ren = TTRenderer(Target("TT"))
+    physical = tt_stage2(tt_stage1(sink), ren)
+    for ast in (physical, tt_stage4_stage(tt_stage3_grid(physical, ren), ren)):
+      eval_uop_sink(ast, {0:pack_tiled(a, tls[0]), 1:pack_tiled(b, tls[1]), 2:out}, {})
+      np.testing.assert_array_equal(out.reshape(m,n), a@b)
+
+  def test_shared_tile_step_order(self):
+    i,j = UOp.range(7, 0, AxisType.WEAK), UOp.range(32, 1, AxisType.WEAK)
+    arrays = [np.full(shape, np.nan, np.float32) for shape in ((32,7), (7,32))]
+    tls = [tile_layout_for(a.shape, 0, 1, (16,16)) for a in arrays]
+    p,q = [UOp.param(s, dtypes.float, a.size, tile=tl) for s,(a,tl) in enumerate(zip(arrays,tls))]
+    x,y = p.index(j*7+i).store(2).end(i,j), q.index(i*32+j).store(3).end(i,j)
+    for sink in (x.sink(y), y.sink(x)):
+      steps = {}
+      ast = apply_tile_layout(sink, tile_steps=steps)
+      bufs = {s:pack_tiled(a, tl) for s,(a,tl) in enumerate(zip(arrays,tls))}
+      eval_uop_sink(ast, bufs, {})
+      for s,(a,tl) in enumerate(zip(arrays,tls)): np.testing.assert_array_equal(unpack_tiled(bufs[s], tl, a.shape), 2+s)
+      self.assertEqual(steps.get(UOp.range(8, 0, AxisType.WEAK)), 8)
+
+  def test_prime_grid_division(self):
+    n = 100003
+    i = UOp.range(n, 0, AxisType.WEAK)
+    dst,src = [UOp.param(s, dtypes.int, n).index(i) for s in (0,1)]
+    ren = TTRenderer(Target("TT"))
+    for op in (Ops.DIV, Ops.MOD):
+      sink = dst.store(UOp.const(-23, dtypes.int).alu(op, src)).end(i).sink()
+      ast = tt_stage4_stage(tt_stage3_grid(tt_stage2(sink, ren), ren), ren)
+      x,out = 1 + np.arange(n, dtype=np.int32)%11, np.empty(n, np.int32)
+      eval_uop_sink(ast, {0:out, 1:x}, {})
+      np.testing.assert_array_equal(out, -23//x if op is Ops.DIV else -23%x)
+      self.assertFalse(any(o.op is OptOps.PADTO for o in ast.arg.applied_opts))
+      self.assertFalse(any(u.op in (Ops.DIV, Ops.MOD) and u.dtype == dtypes.int for u in ast.toposort()))
+
+  def test_prime_k_and_multi_axis_l1(self):
+    for other in (1,7):
+      k,j,lane = UOp.range(503, 0, AxisType.WEAK), UOp.range(other, 1, AxisType.WEAK), UOp.range(256, 2, AxisType.UPCAST)
+      n = 503*other*256
+      x = UOp.param(0, dtypes.float, n).index((k*other+j)*256+lane)
+      sink = UOp.param(1, dtypes.float, 1).index(0).store(x.reduce(k,j,lane, arg=Ops.ADD)).sink()
+      ren = TTRenderer(Target("TT"))
+      ast = tt_stage4_stage(tt_stage3_grid(sink, ren), ren)
+      out = np.empty(1, np.float32)
+      eval_uop_sink(ast, {0:np.ones(n, np.float32), 1:out}, {})
+      self.assertEqual(out[0], n)
+      self.assertLessEqual(4*sum(stage_bytes(u) for u in ast.toposort() if u.op is Ops.STAGE), 0x15d000)
+      self.assertTrue(any(o.op is OptOps.PADTO for o in ast.arg.applied_opts))
+
+  def test_symbolic_k_budget(self):
+    n = Variable("k_tiles", 1, 503)
+    k,lane = UOp.range(n,0,AxisType.WEAK), UOp.range(256,1,AxisType.UPCAST)
+    x = UOp.param(0,dtypes.float,503*256).index(k*256+lane)
+    out = np.empty(1,np.float32)
+    sink = UOp.param(1,dtypes.float,1).index(0).store(x.reduce(k,lane,arg=Ops.MAX)).sink()
+    ren = TTRenderer(Target("TT"))
+    staged = tt_stage4_stage(tt_stage3_grid(sink,ren),ren)
+    eval_uop_sink(staged.substitute({n:UOp.const(503)}), {0:np.full(503*256,-1,np.float32), 1:out}, {})
+    self.assertEqual(out[0], -1)
+
+  def test_nested_max_prod(self):
+    for op in (Ops.MAX, Ops.MUL):
+      sink = UOp.param(1, dtypes.float, 1).index(0).store(self.x.reduce(self.j, arg=op).reduce(self.i, arg=op)).sink()
+      ast = tt_stage1(sink)
+      arr,out = np.arange(1,16,dtype=np.float32), np.empty(1,np.float32)
+      eval_uop_sink(ast, {0:arr, 1:out}, {})
+      np.testing.assert_allclose(out[0], arr.max() if op is Ops.MAX else arr.prod())
+      self.assertEqual(sum(u.op is Ops.REDUCE for u in ast.toposort()), 1)
+
   def test_nested_sum(self):
     inner = self.x.reduce(self.j, arg=Ops.ADD)
     self.assertIs(tt_stage1(inner.reduce(self.i, arg=Ops.ADD).sink()).src[0], self.x.reduce(self.j, self.i, arg=Ops.ADD))
     cast_sum = inner.cast(dtypes.float16).reduce(self.i, arg=Ops.ADD)
     self.assertIs(tt_stage1(cast_sum.sink()).src[0], cast_sum)
 
-  def test_gated_nested_sum(self):
-    inner = self.x.reduce(self.j, arg=Ops.ADD)
-    for g, dependent in [(self.i < 2, False), (self.j < 2, True)]:
-      outer = g.where(inner, 0).reduce(self.i, arg=Ops.ADD)
-      self.assertIs(tt_stage1(outer.sink()).src[0], outer if dependent else g.where(self.x, 0).reduce(self.j, self.i, arg=Ops.ADD))
+  def test_gated_nested_reductions(self):
+    for op, identity in ((Ops.ADD,0), (Ops.MUL,1), (Ops.MAX,-float("inf"))):
+      inner = self.x.reduce(self.j, arg=op)
+      for g,dependent in ((self.i < 2, False), (self.j < 2, True)):
+        outer = g.where(inner, identity).reduce(self.i, arg=op)
+        want = outer if dependent else g.where(self.x, identity).reduce(self.j, self.i, arg=op)
+        self.assertIs(tt_stage1(outer.sink()).src[0], want)
 
   def test_stage4_scalar_read_modify_write(self):
     idx = UOp.param(0, dtypes.int, 1).index(0)
@@ -408,17 +500,21 @@ class TestTTStages(unittest.TestCase):
     (stage,) = (s for s in staged.toposort() if s.op is Ops.STAGE)
     self.assertEqual(stage.src, (idx,))
     self.assertEqual(stage_bytes(stage), dtypes.int.itemsize)
-    self.assertIs(staged.src[0], idx.store(stage.index()+1))
+    self.assertIs(staged.src[0], idx.store(stage.index()+UOp.const(1, dtypes.int)))
     self.assertIs(tt_stage4_stage(staged, ren), staged)
 
-  def test_stage4_slab_divisors(self):
-    for tiles,sg in ((1,1), (7,7), (11,1), (18,6), (24,8)):
+  def test_stage4_resident_reductions(self):
+    ren = TTRenderer(Target("TT"))
+    for tiles in (1,7,11,18,24):
       with self.subTest(tiles=tiles):
         k = UOp.range(tiles, 0, AxisType.WEAK)
         ld = UOp.param(0, dtypes.int, tiles).index(k)
-        red = tt_stage4_stage(ld.reduce(k, arg=Ops.ADD).sink(), TTRenderer(Target("TT"))).src[0]
-        self.assertEqual([r.src[0].arg for r in red.src[1:] if r.axis_type is AxisType.LOOP], [tiles//sg] if 1 < sg < tiles else [])
-        self.assertEqual([r.src[0].arg for r in red.src[1:] if r.axis_type is AxisType.WEAK], [sg if 1 < sg < tiles else tiles])
+        sink = UOp.param(1, dtypes.int, 1).index(0).store((ld+1).reduce(k, arg=Ops.MUL)).sink()
+        ast = tt_stage4_stage(sink, ren)
+        out = np.empty(1, np.int32)
+        eval_uop_sink(ast, {0:np.ones(tiles, np.int32), 1:out}, {})
+        self.assertEqual(out[0], 2**tiles)
+        self.assertFalse(any(o.op is OptOps.PADTO for o in ast.arg.applied_opts))  # the whole input fits
 
   def test_tile_step_conflict(self):
     i, j = UOp.range(7, 0, AxisType.WEAK), UOp.range(32, 1, AxisType.WEAK)
@@ -467,29 +563,136 @@ class TestTTStages(unittest.TestCase):
           self.assertIs(lanes[1][1], lanes[2][0])
         else: self.assertEqual((lanes[1], lanes[2]), ((row, col), (row, col)))
 
-  def test_choose_grid_matmul(self):
-    model = (((4, (0,), 16*1024), (4, (1,), 16*1024)), 4*1024**2, 16*16*1024, True)
-    x,y = choose_grid((64, 64), *model)
-    assert x is not None and y is not None
-    self.assertEqual({x[0], y[0]}, {0, 1})
-    def dram_bytes(parts): return grid_cycles(tuple((64+g-1)//g for g in parts), parts, *model)[1] * dram_b_per_cyc(max(1, min(parts[0]*parts[1], (3*4*1024**2) // 2048)))
-    chosen = tuple(dict((x, y))[i] for i in (0, 1))
-    self.assertAlmostEqual(dram_bytes(chosen), 3*4*1024**2)
-    # An exact N split multicasts all of A. Padding N to 65 tiles adds one panel of B.
-    self.assertAlmostEqual(dram_bytes((1, 8)), 3*4*1024**2)
-    self.assertAlmostEqual(dram_bytes((1, 13)), 3*4*1024**2 + 4*16*1024)
+  def test_value_decompositions(self):
+    ren = TTRenderer(Target("TT"))
+    i = UOp.range(32,0,AxisType.WEAK)
+    # The same weakint expression is an address and a value. Only its value use commits to a machine width.
+    off = (i*5)%32
+    x,y,z = [UOp.param(slot, dtypes.float, 32).index(off) for slot in range(3)]
+    a = np.linspace(1,3,32,dtype=np.float32)
+    b = np.linspace(2,4,32,dtype=np.float32)
+    val = (x.alu(Ops.FDIV,y) + x.alu(Ops.POW,y)).trunc() + off.cast(dtypes.float)
+    logical = z.store(val).end(i).sink()
+    ast = tt_stage2(tt_stage1(logical), ren)
+    topo = ast.toposort()
+    self.assertTrue(all(u.src[1].dtype is dtypes.weakint for u in topo if u.op is Ops.INDEX))
+    self.assertFalse(any(u.op in (Ops.FDIV,Ops.POW) for u in topo))
+    self.assertIn(Ops.TRUNC, ren.code_for_op)
+    self.assertNotIn(Ops.THREEFRY, ren.code_for_op)
+    out = np.empty_like(a)
+    eval_uop_sink(ast, {0:a, 1:b, 2:out}, {})
+    np.testing.assert_array_equal(out, np.trunc(a/b+a**b) + np.arange(32))
 
-  def test_choose_grid_decode(self):
-    # DRAM-bound: the read rate grows with the number of readers (research.md reader scaling), so decode spreads wide
-    model = (((4, (1,), 16*4096), (4, (), 4096)), 4*4096, 16*4096, True)
-    x,y = choose_grid((1, 256), *model)
-    self.assertGreaterEqual(x[1] * (y[1] if y else 1), 64)  # 64 readers already reach 503 of 506 GB/s
-    self.assertEqual({x[0], *([y[0]] if y else [])}, {1})
-    compute,dram,inbound = grid_cycles((1, 256 // (x[1] * (y[1] if y else 1))), (1, x[1] * (y[1] if y else 1)), *model)
-    self.assertGreater(dram, max(compute, inbound))
+  def test_integer_immediate_width(self):
+    ren = TTRenderer(Target("TT"))
+    i = UOp.range(32,0,AxisType.WEAK)
+    x,y = (UOp.param(s,dtypes.int,32).index(i) for s in (0,1))
+    sink = tt_stage2(tt_stage1(y.store(x+3).end(i).sink()), ren)
+    arr = np.arange(32,dtype=np.int32)
+    for ast in (sink, tt_stage4_stage(tt_stage3_grid(sink,ren),ren)):
+      out = np.empty_like(arr)
+      eval_uop_sink(ast, {0:arr, 1:out}, {})
+      np.testing.assert_array_equal(out, arr+3)
+      value = next(st.src[1] for st in ast.toposort() if st.op is Ops.STORE)
+      self.assertIs(value.src[1].dtype, dtypes.int)  # the SFPU encodes integer and float immediates differently
 
-  def test_choose_grid_empty(self):
-    self.assertEqual(choose_grid((), (), 4, 1, False), (None, None))
+  def test_wide_storage_and_threefry(self):
+    ren = TTRenderer(Target("TT"))
+    i = UOp.range(4,0,AxisType.WEAK)
+    for dt,op in ((dtypes.long, Ops.ADD), (dtypes.ulong, Ops.THREEFRY)):
+      x,y = [UOp.param(slot, dt, 4).index(i) for slot in (0,1)]
+      logical = y.store(x.alu(op,x)).end(i).sink()
+      physical = tt_stage2(tt_stage1(logical), ren)
+      self.assertTrue(all(u.dtype not in (dtypes.long, dtypes.ulong) and u.op is not Ops.THREEFRY for u in physical.toposort()))
+      data = np.array([1, 2**32, 2**34+1, -8 if dt is dtypes.long else 2**63], dtype=np.int64 if dt is dtypes.long else np.uint64)
+      ref,out = np.empty_like(data), np.empty_like(data)
+      eval_uop_sink(logical, {0:data, 1:ref}, {})
+      word = np.int32 if dt is dtypes.long else np.uint32
+      for ast in (physical, tt_stage4_stage(tt_stage3_grid(physical, ren), ren)):
+        eval_uop_sink(ast, {0:data.view(word), 1:out.view(word)}, {})
+        np.testing.assert_array_equal(out, ref)
+
+  def test_independent_reduction_cost(self):
+    i,k,l = [UOp.range(n, axis, AxisType.WEAK) for axis,n in enumerate((8,17,31))]
+    a,b = [UOp.param(slot,dtypes.float,8*(r.vmax+1)).index(i*(r.vmax+1)+r) for slot,r in enumerate((k,l))]
+    val = (a*a).reduce(k,arg=Ops.ADD) + b.reduce(l,arg=Ops.ADD)
+    dst = UOp.param(2,dtypes.float,8).index(i)
+    ren = TTRenderer(Target("TT"))
+    with patch("tinygrad.renderer.tt.lower.choose_grid", wraps=choose_grid) as search:
+      grid = tt_stage3_grid(dst.store(val).end(i).sink(), ren)
+    sizes,_,_,_,work,blockable,*_ = search.call_args.args
+    self.assertFalse(blockable)
+    self.assertEqual(sum(w.size(sizes)*w.outer for w in work), 8*8*(17+31+1))
+    out = np.empty(8,np.float32)
+    eval_uop_sink(tt_stage4_stage(grid,ren), {0:np.full(8*17,2,np.float32), 1:np.ones(8*31,np.float32), 2:out}, {})
+    np.testing.assert_array_equal(out, 4*17+31)
+
+  def test_window_cost(self):
+    self.assertAlmostEqual(dram_b_per_cyc(1), 63.2)
+    self.assertAlmostEqual(dram_b_per_cyc(14,7), 426.7/1.35*7/8)
+    # Eight M tiles, four N blocks. A fits once at the smaller K, streams four times at the larger K.
+    panel = Access(1024, (0,2), 1)
+    self.assertEqual(panel.read_bytes((8,16,8), (1,4), L1_BUDGET), 8*8*1024)
+    self.assertEqual(panel.read_bytes((8,16,512), (1,4), L1_BUDGET), 4*8*512*1024)
+    self.assertEqual(choose_grid((), 0, (), (), (), frozenset(), frozenset(), ((),), 8), ((), ()))
+
+  def test_store_traffic_and_launch_cost(self):
+    ren = TTRenderer(Target("TT"))
+    for n, broadcast in ((512, False), (65536, True)):
+      i = UOp.range(n,0,AxisType.WEAK)
+      x = UOp.param(0,dtypes.int,n).index(0 if broadcast else i)
+      y = UOp.param(1,dtypes.int,n).index(i)
+      with patch("tinygrad.renderer.tt.lower.dram_b_per_cyc", wraps=dram_b_per_cyc) as bw:
+        ast = tt_stage3_grid(y.store(x).end(i).sink(), ren)
+      if broadcast:
+        reads,writes = bw.call_args_list[::2],bw.call_args_list[1::2]
+        self.assertTrue(all(call.args[0] <= 1 for call in reads))
+        self.assertGreater(max(call.args[0] for call in writes), 1)
+      else: self.assertEqual(grid_size(ast), (1,1,1))
+      arr,out = np.arange(n,dtype=np.int32), np.empty(n,np.int32)
+      eval_uop_sink(tt_stage4_stage(ast,ren), {0:arr, 1:out}, {})
+      np.testing.assert_array_equal(out, arr[0] if broadcast else arr)
+
+  def test_card_grid_limits(self):
+    n,k = 138,32768
+    i,j = UOp.range(n, 0, AxisType.WEAK), UOp.range(k, 1, AxisType.WEAK)
+    x = UOp.param(0, dtypes.int, n).index(i)
+    y = UOp.param(1, dtypes.int, n).index(i)
+    sink = y.store((x+(j.cast(dtypes.int)&1)).reduce(j, arg=Ops.ADD)).end(i).sink()
+    arr = np.arange(n, dtype=np.int32)
+    for cols,banks in ((12,7), (14,8)):
+      ren = TTRenderer(Target("TT", props=f"cols={cols},banks={banks}"))
+      choices = list(grid_choices((256,256), cols))
+      flat = [c[0][1] for c in choices if len(c) == 1]
+      rect = [c for c in choices if len(c) == 2]
+      self.assertEqual(max(flat), cols*10-2)
+      self.assertTrue(all(i != j and gx <= cols-1 and gy <= 10 for (i,gx),(j,gy) in rect))
+      ast = tt_stage4_stage(tt_stage3_grid(sink, ren), ren)
+      gx,gy,_ = grid_size(ast)
+      self.assertEqual(gy, 1)
+      self.assertLessEqual(gx, cols*10-2)
+      if cols == 14: self.assertGreater(gx, 118)
+      out = np.empty_like(arr)
+      eval_uop_sink(ast, {0:arr, 1:out}, {})
+      np.testing.assert_array_equal(out, k*arr + k//2)
+
+  def test_custom_grid(self):
+    i,j = UOp.range(8,9,AxisType.GLOBAL), UOp.range(4,2,AxisType.GLOBAL)
+    p,q = (UOp.param(s,dtypes.float,32).index(4*i+j) for s in (0,1))
+    ren = TTRenderer(Target("TT"))
+    _roles, grid = ren.lower_logical_sink(p.store(q+1).end(i,j).sink())
+    self.assertEqual(grid, (8,4,1))
+
+  def test_elementwise_program_grid(self):
+    ren = TTRenderer(Target("TT", props="cols=12,banks=7"))
+    with patch.object(Device.get_class("NULL"), "tile_shape", (16,16)), Context(DEV="NULL", NO_MEMORY_PLANNER=1):
+      for shape,rect in (((128,2048), False), ((512,512), True)):
+        a,b = (Tensor.empty(*shape, device="NULL").realize() for _ in range(2))
+        program = do_to_program((a+b).schedule_linear().src[0].body, ren)
+        gx,gy,_ = program.arg.global_size
+        self.assertEqual(gy > 1, rect)
+        self.assertLessEqual(gx*gy, 118)
+        self.assertTrue(program.src[3].arg)
 
   def test_stage3_matmul_grid(self):
     ren = TTRenderer(Target("TT"))
@@ -500,17 +703,15 @@ class TestTTStages(unittest.TestCase):
         lin = create_linear((a @ b).export()[0])
         (tiles,) = (tt_stage2(tt_stage1(preprocess_logical_sink(c.body)), ren) for c in lin.src if c.op is Ops.CALL and c.body.op is Ops.SINK)
         grid = tt_stage3_grid(tiles, ren)
-        row = min(m, 16)
-        loads = ((4, (0,) if m > 1 else (), row*k), (4, (1,), 16*k))
-        axes = choose_grid(((m+15)//16, n//16), loads, 4*m*n, row*16*k, True)
-        self.assertEqual(grid_size(grid), (*[a[1] if a else 1 for a in axes], 1))
-        self.assertEqual(sum(r.op is Ops.RANGE and r.axis_type is AxisType.GLOBAL for r in grid.backward_slice), sum(a is not None for a in axes))
+        axes = grid_axes(grid)
+        self.assertEqual(len(axes), 2 if m > 1 else 1)
+        self.assertEqual(grid_size(grid)[:len(axes)], tuple(r.vmax+1 for r in axes))
+        if m == 1: self.assertGreaterEqual(grid_size(grid)[0], 64)
         opts = grid.arg.applied_opts
-        self.assertEqual([o.arg for o in opts if o.op is OptOps.PADTO], [])
-        self.assertEqual([o.arg for o in opts if o.op is OptOps.SPLIT], [(a[1], AxisType.GLOBAL, True) for a in reversed(axes) if a])
+        self.assertEqual([o.arg for o in opts if o.op is OptOps.SPLIT], [(r.vmax+1, AxisType.GLOBAL, True) for r in axes])
         replay = Scheduler(tiles, ren)
         for opt in opts: replay.apply_opt(opt)
-        self.assertIs(replay.ast, grid)
+        self.assertEqual(replay.ast.src, grid.src)
         def lanes(s): return {u.src[0].arg.slot:self.lane_coefficients(u) for u in s.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM}
         self.assertEqual(lanes(tiles), lanes(grid))
         if m > 1:
@@ -522,8 +723,8 @@ class TestTTStages(unittest.TestCase):
         topo = staged.toposort()
         (red,) = (r for r in topo if r.op is Ops.REDUCE)
         loops = [r for r in red.src[1:] if r.axis_type is AxisType.LOOP]  # the K slab loop (output tile loops are LOOPs too)
-        self.assertEqual([r.src[0].arg for r in loops], [k//16//SLAB_TILES])
-        self.assertEqual([r.src[0].arg for r in red.src[1:] if r.axis_type is AxisType.WEAK], [SLAB_TILES])
+        slab = prod(r.vmax+1 for r in red.src[1:] if r.axis_type is AxisType.WEAK)
+        self.assertEqual(slab * prod(r.vmax+1 for r in loops), k//16)
         stages = [s for s in topo if s.op is Ops.STAGE]
         self.assertCountEqual([s.src[0].src[0].arg.slot for s in stages], [1, 2])
         for s in stages:
@@ -540,6 +741,12 @@ class TestTTStages(unittest.TestCase):
           self.assertEqual(b_axes, ())
         self.assertTrue(all(st.src[0].src[0].op is Ops.PARAM for st in topo if st.op is Ops.STORE))
         self.assertEqual(lanes(staged), lanes(grid))
+        self.assertTrue(any(r.op is Ops.RANGE and r.axis_type is AxisType.WEAK and r not in red.src[1:] for r in topo))
+        for opt in staged.arg.applied_opts[len(opts):]: replay.apply_opt(opt)
+        from tinygrad.codegen.simplify import pm_flatten_range
+        from tinygrad.uop.symbolic import sym
+        plain = staged.substitute({s.index(*s.src[1:]):s.src[0] for s in stages})
+        self.assertEqual(graph_rewrite(replay.ast, sym + pm_flatten_range).src, plain.src)
         lowered = graph_rewrite(staged, pm_add_local_buffers, ctx=itertools.count(1+max(p.arg.slot for p in topo if p.op is Ops.PARAM)))
         bufs = [b for b in lowered.toposort() if b.op is Ops.BUFFER and b.arg.addrspace is AddrSpace.LOCAL]
         self.assertCountEqual([b.max_numel() for b in bufs], [stage_bytes(s)//s.dtype.itemsize for s in stages])
@@ -553,6 +760,10 @@ class TestTTStages(unittest.TestCase):
     idx = p.index(i*J+j)
     grid = tt_stage3_grid(store.sink(idx.store(idx + 1).end(i, j)), ren)
     self.assertGreater(prod(grid_size(grid)), 1)
+    a,b = np.zeros(3*J, np.int32), np.empty(J, np.int32)
+    eval_uop_sink(tt_stage4_stage(grid, ren), {0:a, 1:b}, {})
+    np.testing.assert_array_equal(a, 1)
+    np.testing.assert_array_equal(b, 2)
     # only j is common to both stores, so every GLOBAL axis was split off j
     self.assertTrue(all(u.axis_id[0] != 0 for u in grid.backward_slice if u.op is Ops.RANGE and u.axis_type is AxisType.GLOBAL))
     self.assertTrue(any(u.op is Ops.RANGE and u.axis_id == (0,) and u.src[0].arg == 3 for u in grid.backward_slice))

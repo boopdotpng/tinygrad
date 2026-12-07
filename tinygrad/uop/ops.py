@@ -1189,11 +1189,11 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def alloc_like(self, slot:int|None=None, addrspace=AddrSpace.GLOBAL): return UOp.alloc(self.max_shard_shape, self.dtype, slot, addrspace)
 
   @staticmethod
-  def placeholder(shape:tuple[int, ...], dtype:DType, slot:int|None=None, addrspace=AddrSpace.GLOBAL, name:str|None=None):
+  def placeholder(shape:tuple[int, ...], dtype:DType, slot:int|None=None, addrspace=AddrSpace.GLOBAL, name:str|None=None, tile:Any=None):
     dtype = strong_dtype(dtype)  # storage is never weak: a placeholder commits the width of what's put in it
     if slot is None: slot = next(UOp.unique_num)
     if addrspace is AddrSpace.GLOBAL:
-      ret = UOp.param(slot, dtype, prod(shape), name=name)
+      ret = UOp.param(slot, dtype, prod(shape), name=name, tile=tile)
     else:
       assert addrspace in (AddrSpace.LOCAL, AddrSpace.REG)
       ret = UOp._buffer(prod(shape), dtype, slot, addrspace=addrspace, name=name)
@@ -1201,7 +1201,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     return ret
   def placeholder_like(self, slot:int):
     assert all_int(self.shape), "no placeholder-like on symbolic shape"
-    return UOp.placeholder(self.max_shard_shape, self.dtype, slot)
+    from tinygrad.codegen.tile import effective_tile_layout
+    return UOp.placeholder(self.max_shard_shape, self.dtype, slot, tile=effective_tile_layout(self))
 
   # set is store+end+after
   def set(self:UOp, val:UOp|ConstType, end:UOp|tuple[UOp, ...]|list[UOp]=()) -> UOp:
@@ -1222,7 +1223,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     # Scalar arguments bind by slot; names and values stay at the call site, not in schedule cache keys.
     if self.op in {Ops.PARAM, Ops.EXTERN} and self.addrspace is AddrSpace.ALU:
       return self.replace(op=Ops.PARAM, arg=replace(self.arg, slot=slot, name=name, val=None))
-    tile = self.base.arg.tile if self.base.op in GroupOp.Defines and self.base.arg.tile is not None and self.base.arg.tile.logical_shape == self.max_shard_shape else None
+    from tinygrad.codegen.tile import effective_tile_layout
+    tile = effective_tile_layout(self)
     # multi-device values become a per-shard sized param wrapped in UNSHARD: the sharding lives in the graph, not the arg
     if self.axis is not None and isinstance(self.device, tuple):
       return UOp.param(slot, self.dtype, prod(to_max_shape(self.shard_shape)), self.device, name=name, tile=tile).view_as(self.shard_shape, self.axis)
@@ -1295,7 +1297,8 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     rets = tuple(r for r, _ in outputs)
     body = UOp.sink(*[p.store(v) for v, (_, p) in zip(values, outputs)])
     out = iter(rets)
-    args = [next(out) if x is None else x.contiguous() if precompile else x for x in param_map]
+    args = [next(out) if x is None else (x.stage() if precompile and x.dtype not in dtypes.weaks and x.op is not Ops.STAGE and x.device is not None else x)
+            for x in param_map]
     call = body.call(*args, grad_fxn=grad_fxn, precompile=precompile, precompile_backward=precompile_backward)
     return tuple(r.after(call) for r in rets)
 

@@ -150,5 +150,66 @@ class TestTTProgram(unittest.TestCase):
     const = ins(tensix.SFPLOADI, lreg=6, imm=0x4000)
     self.assertEqual(hoist_sfpu_consts([const,mul]), ({6:(const,)}, [mul]))
 
+  def test_lower_sink_contract(self):
+    from unittest.mock import patch
+    from tinygrad import Device, Tensor, Variable, dtypes
+    from tinygrad.codegen import do_to_program
+    from tinygrad.renderer.tt import Role
+    from tinygrad.renderer.tt.rv32 import RVOps
+    from tinygrad.uop.ops import AxisType
+
+    captured: list[UOp] = []
+    class StubTTRenderer(TTRenderer):
+      def lower_logical_sink(self, sink:UOp) -> tuple[UOp, tuple[int, int, int]]:
+        captured.append(sink)
+        noop = UOp.ins(Role("brisc", 0), (UOp.ins(RVOps.FENCE, (), dtypes.void),), dtypes.void)
+        return UOp.sink(noop, arg=sink.arg), (4, 2, 1)
+
+    ren = StubTTRenderer(Target("TT", arch="p150a"))
+    with patch.object(Device.get_class("NULL"), "tile_shape", (16, 16)):
+      # 1. Odd-shape elementwise (77, 1000)
+      a, b = Tensor.empty(77, 1000, device="NULL").realize(), Tensor.empty(77, 1000, device="NULL").realize()
+      prg = do_to_program((a + b).schedule_linear().src[0].src[0], ren)
+      sink = captured[-1]
+      params = [u for u in sink.toposort() if u.op is Ops.PARAM]
+      self.assertTrue(all(p.arg.tile is not None for p in params))
+      self.assertEqual(sorted(int(u.vmax) + 1 for u in sink.toposort() if u.op is Ops.RANGE), [77, 1000])
+      self.assertFalse(any(u.op in (Ops.SPECIAL, Ops.WMMA) for u in sink.toposort()))
+      self.assertEqual((prg.arg.global_size, prg.arg.outs, prg.arg.ins), ((4, 2, 1), (0,), (1, 2)))
+      self.assertEqual(struct.unpack_from("<I", prg.src[3].arg)[0], PROG_HDR)
+
+      # 2. Odd-shape matmul (77, 300) @ (300, 200): intact Ops.REDUCE, exact logical bounds
+      x, w = Tensor.empty(77, 300, device="NULL").realize(), Tensor.empty(300, 200, device="NULL").realize()
+      prg = do_to_program((x @ w).schedule_linear().src[0].src[0], ren)
+      sink = captured[-1]
+      self.assertEqual(sum(1 for u in sink.toposort() if u.op is Ops.REDUCE), 1)
+      self.assertEqual(sorted(int(u.vmax) + 1 for u in sink.toposort() if u.op is Ops.RANGE), [77, 200, 300])
+      self.assertFalse(any(u.axis_type in (AxisType.UPCAST, AxisType.LOCAL, AxisType.WARP) for u in sink.toposort() if u.op is Ops.RANGE))
+      self.assertEqual((prg.arg.outs, prg.arg.ins), ((0,), (1, 2)))
+
+      # 3. Partial slice assign c[:10, :20] = p: loop bounds stay (10, 20) while dest tile keeps view_shape (77, 1000)
+      c, p = Tensor.empty(77, 1000, device="NULL").realize(), Tensor.empty(10, 20, device="NULL").realize()
+      prg = do_to_program(c[:10, :20].assign(p).schedule_linear().src[0].src[0], ren)
+      sink = captured[-1]
+      self.assertEqual(sorted(int(u.vmax) + 1 for u in sink.toposort() if u.op is Ops.RANGE), [10, 20])
+      dst_p = next(u for u in sink.toposort() if u.op is Ops.PARAM and u.arg.slot == 0)
+      self.assertEqual(dst_p.arg.tile.view_shape, (77, 1000))
+      self.assertEqual((prg.arg.outs, prg.arg.ins), ((0,), (1,)))
+
+      # 4. In-place RMW x[ids] = 5.0: output buffer slot 0 is also in ins
+      buf = Tensor.empty(64, 32, device="NULL").realize()
+      ids = Tensor.empty(8, dtype=dtypes.int32, device="NULL").realize()
+      buf[ids] = 5.0
+      prg = do_to_program(buf.schedule_linear().src[0].src[0], ren)
+      self.assertEqual((prg.arg.outs, prg.arg.ins), ((0,), (0, 1)))
+
+      # 5. Symbolic Variable KV-cache slice: variable gets numbered param slot
+      cache = Tensor.empty(8, 1024, 64, device="NULL").realize()
+      k = Tensor.empty(8, 1, 64, device="NULL").realize()
+      pos = Variable("pos", 0, 1023).bind(5)
+      prg = do_to_program(cache[:, pos:pos+1, :].assign(k).schedule_linear().src[0].src[0], ren)
+      self.assertEqual([p.arg.slot for p in prg.arg.params], [0, 1, 2])
+      self.assertEqual((prg.arg.outs, prg.arg.ins), ((0,), (1,)))
+
 if __name__ == "__main__":
   unittest.main()

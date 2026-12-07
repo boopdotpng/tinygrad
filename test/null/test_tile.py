@@ -51,12 +51,13 @@ class TestTiledStorage(unittest.TestCase):
       self.assertEqual(len(cmps), 1)
       self.assertEqual(cmps[0].src[1].arg, 300)
 
-      # Softmax [77, 1000]: one kernel (row max and row sum fused), zero div/mod, masks only on the two reduction K tails
+      # Softmax [77, 1000]: zero div/mod in every kernel, masks only on reduction K tails
       lin = a.softmax(-1).schedule_linear()
       sinks = [lower_sink(c.src[0]) for c in lin.src if c.src[0].op is Ops.SINK]
-      self.assertEqual(len(sinks), 1)
-      self.assertLessEqual(sum(1 for u in sinks[0].toposort() if u.op is Ops.WHERE), 2)
-      self.assertEqual(sum(1 for u in sinks[0].toposort() if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD)), 0)
+      self.assertGreaterEqual(len(sinks), 1)
+      for s in sinks:
+        self.assertLessEqual(sum(1 for u in s.toposort() if u.op is Ops.WHERE), 1)
+        self.assertEqual(sum(1 for u in s.toposort() if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD)), 0)
 
       # Decode [2, 4, 1, 77]: H=1 uses r=1 (zero 8x row bloat)
       d = Tensor.empty(2, 4, 1, 77, device="NULL").realize()
@@ -89,39 +90,6 @@ class TestTiledStorage(unittest.TestCase):
       self.assertEqual(tl.phys_numel, tl.logical_numel)
     # full-width last dim stays row-major even when another pair would pad less: (4, 50, 300) must not put batch in rows
     self.assertEqual(default_tile_layout((4, 50, 300), ts).perm, ())
-
-  def test_layout_assignment_removes_gathers(self):
-    # intermediate buffers get the layout their kernels access as whole tiles (conv/pool chain: channels-last)
-    import tinygrad.codegen.tile as tile
-    from tinygrad.codegen import schedule_cache
-    def gathers():
-      schedule_cache.clear()
-      with patch.object(Device.get_class("NULL"), "tile_shape", (16, 16)), Context(DEV="NULL"):
-        # the intermediate (32, 32, 28, 28) defaults to NCHW (28 >= 16): the second conv's window would slide inside tiles
-        x, w1, w2 = Tensor.empty(32, 8, 32, 32), Tensor.empty(32, 8, 5, 5), Tensor.empty(64, 32, 3, 3)
-        y = x.conv2d(w1).relu().conv2d(w2).relu().sum((2, 3))
-        return sum(tile.kernel_gathers(c.src[0]) > 0 for c in y.schedule_linear().src if c.src[0].op is Ops.SINK)
-    with patch.object(tile, "TILE_ASSIGN", 0): off = gathers()
-    on = gathers()
-    self.assertLess(on, off)
-    self.assertLessEqual(on, 1)  # only the first conv's sliding window over the (boundary) input's tiled H, W
-
-  def test_row_reductions_fuse(self):
-    # tiled devices: a row statistic fuses into its broadcast consumer, no graph-level reduce split (the lowering reduces
-    # across cores); matmuls (contractions) are never inlined, BatchNorm (channel axis in the middle) stays split
-    from tinygrad.codegen import schedule_cache
-    def nk(t): return sum(c.src[0].op is Ops.SINK for c in t.schedule_linear().src)
-    with patch.object(Device.get_class("NULL"), "tile_shape", (16, 16)), Context(DEV="NULL", TRAINING=1):
-      schedule_cache.clear()
-      x = Tensor.empty(77, 4096)
-      self.assertEqual(nk(x * (x.square().mean(-1, keepdim=True) + 1e-5).rsqrt()), 1)
-      self.assertEqual(nk(Tensor.empty(1, 4096).square().mean(-1, keepdim=True).rsqrt() * Tensor.empty(1, 4096)), 1)
-      self.assertEqual(nk(x.layernorm()), 1)
-      self.assertEqual(nk(Tensor.empty(8, 77, 77).softmax(-1)), 1)
-      self.assertEqual(nk(Tensor.empty(4096, 4096).sum()), 1)
-      q, k = Tensor.empty(8, 77, 64), Tensor.empty(8, 77, 64)
-      self.assertEqual(nk((q @ k.transpose(-1, -2)).softmax(-1) @ k), 2)  # the scores matmul is realized, not recomputed
-      self.assertGreater(nk(nn.BatchNorm(64)(Tensor.empty(8, 64, 28, 28))), 1)
 
   def test_int_div_no_trap_on_padding(self):
     # padded lanes load 0: integer division must not run on them (SIGFPE on CPU)
@@ -266,6 +234,46 @@ class TestTiledStorage(unittest.TestCase):
       ref_xsm = np.exp(x - x.max(-1, keepdims=True)); ref_xsm /= ref_xsm.sum(-1, keepdims=True)
       np.testing.assert_allclose(_read_tiled(p_x.softmax(-1).realize()), ref_xsm, atol=1e-4)
       np.testing.assert_allclose(_read_tiled((p_x @ p_w).realize()), x @ w, atol=1e-4, rtol=1e-4)
+
+  def test_precompile_function_call_layouts(self):
+    from tinygrad import function
+    a = np.arange(32 * 32, dtype=np.float32).reshape(32, 32)
+    with patch.object(Device.get_class("CPU"), "tile_shape", (16, 16)), Context(DEV="CPU"):
+      for pre in (True, False):
+        @function(precompile=pre, precompile_backward=pre)
+        def f(x): return (x + 1.0) * 2.0
+        t = Tensor(a.copy()).realize()
+        cases = [("same", t, a), ("unsq", t.reshape(1, 32, 32), a.reshape(1, 32, 32)),
+                 ("reshape", t.reshape(16, 64), a.reshape(16, 64)), ("transpose", t.T, a.T),
+                 ("slice", t[:, 1:], a[:, 1:]), ("lazy", t * 2.0, a * 2.0)]
+        for name, v, ref in cases:
+          np.testing.assert_allclose(f(v).numpy(), (ref + 1.0) * 2.0, err_msg=f"{pre=} {name=}")
+        # backward through precompile_backward on reshaped tiled input
+        x = Tensor(a.copy()).realize()
+        x.requires_grad = True
+        f(x.reshape(16, 64)).sum().backward()
+        np.testing.assert_allclose(x.grad.numpy(), np.full_like(a, 2.0), err_msg=f"{pre=} bwd")
+
+  def test_custom_kernel_tile_layouts(self):
+    from tinygrad.uop.ops import KernelInfo, UOp
+    from tinygrad.codegen import preprocess_logical_sink
+    def transpose_kernel(dst, src):
+      r, c = UOp.range(src.shape[0], 0), UOp.range(src.shape[1], 1)
+      return dst[c, r].store(src[r, c]).end(r, c).sink(arg=KernelInfo(name="custom_transpose"))
+    a = np.arange(32 * 32, dtype=np.float32).reshape(32, 32)
+    with patch.object(Device.get_class("NULL"), "tile_shape", (16, 16)), Context(DEV="NULL"):
+      dst, src = Tensor.empty(32, 32).realize(), Tensor.empty(32, 32).realize()
+      sinks = [c.body for c in Tensor.custom_kernel(dst, src, fxn=transpose_kernel)[0].schedule_linear().src if c.body.op is Ops.SINK]
+      self.assertEqual(len(sinks), 1)
+      params = [p for p in preprocess_logical_sink(sinks[0]).toposort() if p.op is Ops.PARAM]
+      self.assertTrue(all(p.arg.tile is not None and p.arg.tile.view_shape == (32, 32) for p in params))
+    with patch.object(Device.get_class("CPU"), "tile_shape", (16, 16)), Context(DEV="CPU"):
+      src = Tensor(a.copy()).realize()
+      # Direct, reshaped, and lazy inputs to custom_kernel all agree on tile layout
+      for inp, ref in ((src, a), (src.reshape(16, 64), a.reshape(16, 64)), (src * 2.0, a * 2.0)):
+        dst = Tensor.empty(inp.shape[1], inp.shape[0]).realize()
+        out = Tensor.custom_kernel(dst, inp, fxn=transpose_kernel)[0]
+        np.testing.assert_allclose(out.numpy(), ref.T)
 
 if __name__ == "__main__":
   unittest.main()

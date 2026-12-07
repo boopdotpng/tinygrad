@@ -33,11 +33,19 @@ def realize_store_after_src(ctx:IndexingContext, dest:UOp, src:UOp):
   if dest.base in src.toposort(gate=lambda u: u is dest.base or u.op is not Ops.AFTER): ctx.realize_map[src] = None
 
 def realize_custom_kernel_srcs(ctx:IndexingContext, c:UOp) -> None:
-  for s in c.src[1:]:
+  from tinygrad.codegen.tile import choose_tile_layout, tiles_equiv
+  for orig_s in c.src[1:]:
+    s = orig_s
     while s.op is Ops.RESHAPE: s = s.src[0]
     if s.op not in ALWAYS_CONTIGUOUS:
       ctx.realize_map[s] = None
       ctx.non_removable[s] = None
+    elif orig_s is not s and orig_s.device is not None:
+      base = s.storage_base
+      buf_tl = base.arg.tile if base.op in GroupOp.Defines else None
+      if not tiles_equiv(buf_tl, choose_tile_layout(orig_s.max_shard_shape, orig_s.device)):
+        ctx.realize_map[orig_s] = None
+        ctx.non_removable[orig_s] = None
 
 pm_generate_realize_map = PatternMatcher([
   # realize the inputs of custom kernel calls

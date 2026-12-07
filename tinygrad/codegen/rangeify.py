@@ -9,7 +9,7 @@ from tinygrad.helpers import prod, dedup, VIZ, MAX_KERNEL_BUFFERS, SPEC, get_sin
 from tinygrad.codegen.simplify import pm_flatten_range, pm_reduce_simplify
 from tinygrad.codegen.indexing import run_rangeify, apply_movement_op
 from tinygrad.codegen.prepare import pm_mops
-from tinygrad.codegen.tile import choose_tile_layout, assign_tile_layouts, dev_tile_shape
+from tinygrad.codegen.tile import choose_tile_layout
 
 # creation can recurse a lot
 import sys
@@ -39,45 +39,6 @@ def cleanup_dead_axes(b:UOp):
 def gate_substitute(ctx, b:UOp) -> None:
   if not any(r in b.ranges for r in ctx.keys()): raise BottomUpGate()
 pm_gate_substitute = PatternMatcher([(UPat(GroupOp.All, name="b"), gate_substitute)], compiled=False)
-def _loads(x:UOp) -> list[UOp]: return [u for u in x.toposort(gate=lambda u: u.op is not Ops.STAGE) if u.op is Ops.INDEX]
-
-def _outer_keys(ld:UOp) -> dict[UOp, int]|None:
-  """For each range in a load's index, a key that is smaller for outer (slower-varying) positions, or None if not affine."""
-  if len(ld.src) > 2: return {r: i for i, e in enumerate(ld.src[1:]) for r in e.ranges}
-  ret: dict[UOp, int] = {}
-  for t in ld.src[1].get_idx().split_uop(Ops.ADD):
-    if t.op is Ops.CONST: continue
-    if t.op is Ops.RANGE: ret[t] = -1
-    elif t.op is Ops.MUL and t.src[0].op is Ops.RANGE and t.src[1].op is Ops.CONST: ret[t.src[0]] = -int(t.src[1].arg)
-    else: return None
-  return ret
-
-# ranges that some REDUCE in the graph being rangeified reduces over (rangeify gives each REDUCE its own ranges)
-_reduce_ranges: set[UOp] = set()
-
-def row_reduce_fusable(src:UOp, buf:UOp, idx:UOp, reduces:list[UOp]) -> bool:
-  """Tiled devices (no locals, many cores, big L1): a row reduction (rmsnorm/softmax/layernorm statistics) fuses into its
-  broadcast consumer, computed once per row inside the consumer. Requires:
-  - no reduce in it depends on a stage range the consumer drives with one of its reduce ranges (else it is recomputed
-    inside the consumer's reduction; elementwise parts may still vary with it, the reduce itself is hoisted)
-  - no reduce is a contraction (sum of a*b over two different loads: recomputing a matmul is never cheap)
-  - each reduce covers the innermost axes of what it reads (kept axes outer), so the per-row loop order is natural"""
-  if dev_tile_shape(src.device) is None: return False
-  if not all(v.op in (Ops.CONST, Ops.RANGE) for v in idx.src[1:]): return False
-  inner = {b for b, v in zip(buf.src[1:], idx.src[1:]) if v.op is Ops.RANGE and v in _reduce_ranges}
-  if any(inner & set(red.ranges) for red in reduces): return False
-  for red in reduces:
-    body = red.src[0]
-    while body.op is Ops.CAST: body = body.src[0]
-    rrs = {r for r in red.src[1:] if r.op is Ops.RANGE}
-    if red.arg[0] is Ops.ADD and body.op is Ops.MUL and body.src[0] is not body.src[1] and \
-       all(any(rrs & set(ld.ranges) for ld in _loads(m)) for m in body.src): return False
-    for ld in _loads(body):
-      if not (rrs & set(ld.ranges)): continue
-      if (keys := _outer_keys(ld)) is None: return False
-      kept, red_keys = [k for r, k in keys.items() if r not in rrs], [k for r, k in keys.items() if r in rrs]
-      if kept and red_keys and max(kept) > min(red_keys): return False
-  return True
 
 # if a buffer is being stored just for permutes or something, remove it
 # we want to reexpress the indexes of idx2 in terms of the implied b1
@@ -123,7 +84,7 @@ def remove_stage(src:UOp, buf:UOp, idx:UOp):
     return not buffer_in_reduce
   UOp.sink(*[x.src[0] for x in reduces]).toposort(gate=buf_gate)
   del buf_gate
-  if buffer_in_reduce and not row_reduce_fusable(src, buf, idx, reduces):
+  if buffer_in_reduce:
     return None
 
   # if it makes it here, the STAGE is removed
@@ -371,13 +332,9 @@ def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = run_rangeify(tsink)
 
   # cleanups for speed and runability
-  global _reduce_ranges
-  saved, _reduce_ranges = _reduce_ranges, {r for u in tsink.toposort() if u.op is Ops.REDUCE for r in u.src[1:] if r.op is Ops.RANGE}
-  try:
-    tsink = graph_rewrite(tsink,
-                          symbolic+pm_reduce_simplify+pm_const_buffer_folding+pm_remove_stage,
-                          name="symbolic+reduce_collapse+remove_stage")
-  finally: _reduce_ranges = saved
+  tsink = graph_rewrite(tsink,
+                        symbolic+pm_reduce_simplify+pm_const_buffer_folding+pm_remove_stage,
+                        name="symbolic+reduce_collapse+remove_stage")
   next_range = max((x.axis_id[0] for x in tsink.toposort() if x.op is Ops.RANGE), default=-1) + 1
   tsink = graph_rewrite(tsink, pm_limit_bufs, ctx=LimitBufsContext(range_idx=itertools.count(next_range)), name="limit buffers")
   if VIZ: graph_rewrite(tsink, PatternMatcher([]), name="View Rangeify")
@@ -389,8 +346,6 @@ def get_kernel_graph(tsink:UOp) -> UOp:
   tsink = graph_rewrite(tsink, pm_no_indexing_calls, name="remove indexing from call args")
   tsink = graph_rewrite(tsink, split_kernels, bottom_up=True, name="split kernels")
   tsink = graph_rewrite(tsink, pm_no_views, name="remove views from the kernel graph")
-  # pick each intermediate buffer's tile layout from the kernels that touch it
-  tsink = assign_tile_layouts(tsink)
 
   if VIZ: graph_rewrite(tsink, PatternMatcher([]), name="View Kernel Graph")
   if SPEC:

@@ -7,7 +7,7 @@ from tinygrad.helpers import prod, getenv, all_int, DEBUG, SPLIT_REDUCEOP, OPENP
 from tinygrad.codegen.indexing import apply_movement_op
 from tinygrad.codegen.allreduce import create_allreduce_function
 from tinygrad.codegen.multi import multi_pm
-from tinygrad.codegen.tile import dev_tile_shape, choose_tile_layout, _can_compute
+from tinygrad.codegen.tile import choose_tile_layout, _can_compute, tiles_equiv
 
 def forward_call_outputs(sink:UOp) -> UOp:
   placed:dict[UOp, UOp] = {}
@@ -26,7 +26,7 @@ def forward_call_outputs(sink:UOp) -> UOp:
     key = base if base.op is Ops.ALLOC else src
     if key not in placed and (src.op is Ops.STAGE or target.has_buffer_identity()) and \
        (tb := target.storage_base) not in st.src[1].toposort():
-      if base.op is Ops.ALLOC and src.has_buffer_identity(after_ok=True) and base.numel() == tb.numel() and base.arg.tile == tb.arg.tile:
+      if base.op is Ops.ALLOC and src.has_buffer_identity(after_ok=True) and base.numel() == tb.numel() and tiles_equiv(base.arg.tile, tb.arg.tile):
         placed[key] = tb if base.shape == tb.shape else tb.reshape(base.shape)
       elif src.op is Ops.STAGE: placed[key] = target.after(target.store(src.src[0]))
       elif src.op in {Ops.BUFFER, Ops.UNSHARD} and src.has_buffer_identity(): placed[key] = target
@@ -99,23 +99,9 @@ pm_mops = PatternMatcher([
 # *****************
 # 0. do some cleanup rewrites, mostly copied from the old stuff
 
-def _no_local_workers(dev) -> int:
-  if not isinstance(dev, str) or dev.split(":")[0] in ("DISK", "NPY", "PYTHON", "NULL"): return 0
-  from tinygrad.device import Device
-  rens = getattr(Device.get_class(dev), "renderers", ())
-  ren = rens[0] if rens else None
-  return ren.global_max[0] if ren is not None and not ren.has_local and ren.global_max and ren.global_max[0] > 1 else 0
-
 def split_reduceop(reduce:UOp, x:UOp):
   if prod(reduce.shape) == 0: return None
-  if not SPLIT_REDUCEOP or not all_int(x.shape): return None
-  # tiled devices (Tenstorrent) reduce across cores inside one kernel: a graph-level split would only add a kernel boundary
-  # (and break reduce->broadcast fusion), so the reduce stays whole for the lowering to distribute
-  if dev_tile_shape(x.device) is not None: return None
-  workers = _no_local_workers(x.device)
-  # Without local workgroup reduces (GROUP), split medium-sized reduces across global workers when outputs won't saturate them.
-  threshold = getenv("REDUCEOP_SPLIT_THRESHOLD", 1024 if workers > 1 and prod(reduce.shape) < workers*512 else 32768)
-  if prod(x.shape[:reduce.arg[1]]) < threshold: return None
+  if not SPLIT_REDUCEOP or not all_int(x.shape) or prod(x.shape[:reduce.arg[1]])<getenv("REDUCEOP_SPLIT_THRESHOLD", 32768): return None
   # if there are few globals, make some reduces into globals by splitting into two kernels
   # cap output buffer to 2**22: heuristic number of global outputs to achieve max occupancy with enough locals+upcasts for gemm
   #   ~2**10 should be enough if GROUP is used
@@ -181,6 +167,11 @@ def copy_to_anon_store(x:UOp, copy:UOp):
   buf = UOp.alloc((x.max_numel(),), copy.dtype, device=copy.device, tile=choose_tile_layout(x.max_shape, copy.device))
   buf = buf.replace(src=buf.src[:1]+copy.src[1:]).reshape(x.max_shape)
   return buf.after(buf.store(x)).shrink_to(copy.shape)
+
+def _stage_tile_matches(x:UOp) -> bool:
+  base = x.storage_base
+  buf_tl = base.arg.tile if base.op in GroupOp.Defines else None
+  return tiles_equiv(buf_tl, choose_tile_layout(x.max_shard_shape, x.device))
 
 def stage_to_anon_store(x:UOp, stg:UOp):
   if stg.arg is not None and stg.arg.addrspace is not AddrSpace.GLOBAL: return None
@@ -257,7 +248,7 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
 
   # a STAGE of an already materialized value (or of a COPY, which materializes itself) is a no-op
   (UPat(Ops.STAGE, src=(UPat.var("x"),)),
-   lambda x: x if x.has_buffer_identity(after_ok=True) or x.op is Ops.COPY else None),
+   lambda x: x if (x.has_buffer_identity(after_ok=True) and _stage_tile_matches(x)) or x.op is Ops.COPY else None),
 
   # a GLOBAL STAGE stores each value slice at its leading range coordinates in a fresh call-local buffer
   (UPat(Ops.STAGE, src=(UPat.var("x"),), allow_any_len=True, name="stg"), stage_to_anon_store),

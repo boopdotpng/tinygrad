@@ -25,10 +25,9 @@ from tinygrad.codegen.decomp.transcendental import get_transcendental_patterns
 from tinygrad.codegen.opt.postrange import apply_opts
 from tinygrad.codegen.late.gater import pm_move_gates_from_index
 from tinygrad.codegen.simplify import pm_simplify_ranges, pm_flatten_range, pm_split_ranges, pm_load_collapse, pm_reduce_unparented
-from tinygrad.codegen.simplify import pm_reduce_simplify
 from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
-from tinygrad.codegen.tile import dev_tile_shape, apply_tile_layout
+from tinygrad.codegen.tile import dev_tile_shape, apply_tile_layout, tiles_equiv
 from tinygrad.codegen.indexing import _stack_select
 from tinygrad.codegen.late.linearizer import add_control_flow, pm_split_ends, linearize
 from tinygrad.codegen.late.coalesce import indexing_simplify, memory_coalescing, pm_simplify_add_image
@@ -139,17 +138,15 @@ def do_stack_wmma(u:UOp):
       src.append(b)
   return u.replace(src=tuple(src))
 
-pm_scalar_reshape = PatternMatcher([
-  (UPat(Ops.RESHAPE, name="x"), lambda x: x.src[0].index(0) if x.marg == () and x.src[0].shape == (1,) else None),
-])
-
-devectorizer2 = pm_mops+pm_scalar_reshape+PatternMatcher([
+devectorizer2 = pm_mops+PatternMatcher([
   # unpack broadcasting
   (UPat(GroupOp.Elementwise|{Ops.LOAD,Ops.STORE}, name="b"), do_devectorize),
   # INDEX without src is nothing (TODO: this should be in mop_cleanup)
   (UPat(Ops.INDEX, src=(UPat.var('x'),)), lambda x: x),
   # unpack WMMA
   (UPat(Ops.WMMA, name="u"), do_stack_wmma),
+  # reshape of a single element shaped value to scalar is an index
+  (UPat(Ops.RESHAPE, name="x"), lambda x: x.src[0].index(0) if x.marg == () and x.src[0].shape == (1,) else None),
   # a scalar index into a STACK is a read of the selected lane, a masked index reads 0. renderers only extract lanes at const indices
   (UPat(Ops.INDEX, src=(UPat(Ops.STACK, name="a"), UPat.var("i"))),
    lambda a,i: i.get_valid().where(_stack_select(i.get_idx(), list(a.src)), a.dtype.const(0)) if i.shape == () and a.ndim == 1 else None),
@@ -270,6 +267,17 @@ pm_implicit_barriers = PatternMatcher([
   (UPat((Ops.END, Ops.BACKEDGE), name="end"), add_war_barrier),
 ])
 
+def preprocess_logical_sink(ast:UOp) -> UOp:
+  """Logical-AST hygiene for renderers that implement `lower_sink` directly (keeps ParamArg.tile, logical RANGE bounds, and Ops.REDUCE intact)."""
+  if DEBUG >= 5: print(render_uir(ast))
+  if SPEC: type_verify(ast, spec_tensor)
+  sink = graph_rewrite(ast, multi_pm, name="multi_pm")
+  sink = graph_rewrite(sink, pm_mops+pm_expand_value_bitcast, name="early movement ops", bottom_up=True)
+  sink = graph_rewrite(sink, pm_load_collapse, name="load collapse")
+  sink = graph_rewrite(sink, sym+pm_flatten_range, name="logical symbolic")
+  num_params = max([x.arg.slot + 1 for x in sink.toposort() if x.op is Ops.PARAM and x.arg.slot != -1], default=0)
+  return graph_rewrite(sink, pm_number_params, ctx=(num_params, {}), name="number variables", walk=True)
+
 def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   if DEBUG >= 5: print(render_uir(ast))
   if SPEC: type_verify(ast, spec_tensor)
@@ -307,10 +315,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, sym+pm_move_where_on_load+pm_flatten_range+pm_reduce_unparented, name="postopt symbolic")
 
   # expand
-  if ren.devectorize:
-    sink = graph_rewrite(sink, expander, ctx=build_range_map(sink), name="expander")
-  else:
-    sink = graph_rewrite(sink, pm_reduce_simplify, name="collapse index reductions")
+  sink = graph_rewrite(sink, expander, ctx=build_range_map(sink), name="expander")
 
   slots = itertools.count(max([u.arg.slot+1 for u in sink.toposort() if u.op in {Ops.ALLOC, Ops.BUFFER}], default=0))
 
@@ -324,22 +329,20 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   sink = graph_rewrite(sink, pm_group_gpudims, ctx=ren, name="group gpudims", walk=True)
 
   # **** optimizations are done, now we lower to actual code ****
-  if ren.devectorize:
-    sink = graph_rewrite(sink, symbolic_simple+pm_expand_broadcast+pm_add_loads, name="*** expand broadcast / add loads")
 
-    # devectorize
-    sink = graph_rewrite(sink, symbolic_simple+devectorizer2+indexing_simplify, name="devectorize2")
+  sink = graph_rewrite(sink, symbolic_simple+pm_expand_broadcast+pm_add_loads, name="*** expand broadcast / add loads")
 
-    # some coalescing misses without this
-    sink = graph_rewrite(sink, sym, name="early symbolic")
+  # devectorize
+  sink = graph_rewrite(sink, symbolic_simple+devectorizer2+indexing_simplify, name="devectorize2")
 
-    # do memory coalescing (late)
-    sink = memory_coalescing(sink, ren)
-    # an image is read_only or write_only, so a PARAM that is both loaded and stored stays a buffer
-    loaded, stored = [{u.src[0].buf_uop for u in sink.backward_slice if u.op is op} for op in (Ops.LOAD, Ops.STORE)]
-    sink = graph_rewrite(sink, pm_simplify_add_image, name="add images", ctx=({}, ren, loaded & stored), bottom_up=True)
-  else:
-    sink = graph_rewrite(sink, symbolic_simple+pm_scalar_reshape+pm_add_loads, name="add loads")
+  # some coalescing misses without this
+  sink = graph_rewrite(sink, sym, name="early symbolic")
+
+  # do memory coalescing (late)
+  sink = memory_coalescing(sink, ren)
+  # an image is read_only or write_only, so a PARAM that is both loaded and stored stays a buffer
+  loaded, stored = [{u.src[0].buf_uop for u in sink.backward_slice if u.op is op} for op in (Ops.LOAD, Ops.STORE)]
+  sink = graph_rewrite(sink, pm_simplify_add_image, name="add images", ctx=({}, ren, loaded & stored), bottom_up=True)
 
   # extra symbolic before decomp. crashes without this?
   # NOTE: also run indexing_simplify here, while the index is still weakint and (x+y)*c -> x*c+y*c applies
@@ -369,7 +372,6 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
     get_transcendental_patterns(supported_ops, TRANSCENDENTAL>=2)
   sink = graph_rewrite(sink, pm_decomp, ctx=ren, name="late decompositions")
   # Transcendental decompositions can introduce unsupported dtypes, e.g. uint64 in Payne-Hanek reduction.
-  if ren.pre_dtype_matcher is not None: sink = graph_rewrite(sink, ren.pre_dtype_matcher, name="select wide instructions")
   sink = graph_rewrite(sink, pm_dtype_decomps+pm_commit_weak, ctx=ren, name="decomp dtypes")
   sink = graph_rewrite(sink, pm_move_gates_from_index, name="move gates from index")
 
@@ -506,17 +508,21 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
   if ast.op is Ops.PROGRAM: prg = ast
   elif ast.op is Ops.SINK:
     assert isinstance(ast.arg, KernelInfo), "requires KernelInfo on arg to to_program"
-    full_sink = full_rewrite_to_sink(ast, renderer, optimize=not ast.arg.optimized)
-    prog_info = ProgramInfo.from_sink(full_sink, renderer.target)
-    if full_sink.arg.estimates is None:
-      full_sink = full_sink.replace(arg=replace(full_sink.arg, estimates=Estimates.from_uops(tuple(linearize(full_sink)), ignore_indexing=True)))
-    if renderer.packed_args and full_sink.arg.kernel: full_sink = pack_args(full_sink, prog_info.params)
-    # instruction selection
-    if isinstance(renderer, ISARenderer):
-      slots = itertools.count(min([0]+[u.arg.slot for u in full_sink.toposort() if u.op is Ops.BUFFER])-1, -1)
-      full_sink = graph_rewrite(full_sink, renderer.pre_isel_matcher, ctx=slots, name="pre instruction selection", bottom_up=True)
-      full_sink = graph_rewrite(full_sink, renderer.isel_matcher, name="instruction selection", bottom_up=True)
-    prg = UOp(Ops.PROGRAM, src=(full_sink,), arg=prog_info)
+    if (custom := renderer.lower_sink(ast)) is not None:
+      full_sink, prog_info = custom
+      prg = UOp(Ops.PROGRAM, src=(full_sink,), arg=prog_info)
+    else:
+      full_sink = full_rewrite_to_sink(ast, renderer, optimize=not ast.arg.optimized)
+      prog_info = ProgramInfo.from_sink(full_sink, renderer.target)
+      if full_sink.arg.estimates is None:
+        full_sink = full_sink.replace(arg=replace(full_sink.arg, estimates=Estimates.from_uops(tuple(linearize(full_sink)), ignore_indexing=True)))
+      if renderer.packed_args and full_sink.arg.kernel: full_sink = pack_args(full_sink, prog_info.params)
+      # instruction selection
+      if isinstance(renderer, ISARenderer):
+        slots = itertools.count(min([0]+[u.arg.slot for u in full_sink.toposort() if u.op is Ops.BUFFER])-1, -1)
+        full_sink = graph_rewrite(full_sink, renderer.pre_isel_matcher, ctx=slots, name="pre instruction selection", bottom_up=True)
+        full_sink = graph_rewrite(full_sink, renderer.isel_matcher, name="instruction selection", bottom_up=True)
+      prg = UOp(Ops.PROGRAM, src=(full_sink,), arg=prog_info)
   else: raise RuntimeError(f"can't call to_program on {ast.op}")
   if not isinstance(prg.arg, ProgramInfo): prg = prg.replace(arg=ProgramInfo.from_sink(prg.src[0], renderer.target))
   prg = graph_rewrite(prg, pm_to_program, ctx=renderer, name="linearize/render")
@@ -670,7 +676,7 @@ def assert_all_same_devices(ast:UOp):
 
 def copy_kernel_to_store(call:UOp, dst:UOp, src:UOp, n:UOp, r:UOp|None=None):
   if dst.device == src.device and not dst.on_disk(): return None
-  if dst.arg.tile != src.arg.tile: return None
+  if not tiles_equiv(dst.arg.tile, src.arg.tile): return None
   return call.replace(src=(dst.store(src),) + call.src[1:])
 
 def simplify_copy_kernel(call:UOp, ast:UOp, dst:UOp, src:UOp):
@@ -727,6 +733,18 @@ pm_contiguous_views = PatternMatcher([
   (UPat(Ops.STORE, src=(UPat(Ops.BITCAST, name="src"), UPat()), name="c", allow_any_len=True), contiguous_mops_to_view),
 ])
 
+def check_call_tile_layouts(linear:UOp) -> None:
+  """Every kernel CALL argument's physical tile layout must agree with the callee PARAM's tile layout."""
+  for c in linear.src:
+    if c.op is not Ops.CALL or c.body.op is not Ops.SINK: continue
+    for p in c.body.toposort():
+      if p.op is not Ops.PARAM or p.addrspace is AddrSpace.ALU or p.arg.slot < 0 or 1 + p.arg.slot >= len(c.src): continue
+      arg = c.src[1 + p.arg.slot].storage_base
+      bases = [s.storage_base for s in arg.src] if arg.op in (Ops.MSTACK, Ops.MSELECT) else [arg]
+      for b in bases:
+        if b.op in GroupOp.Defines and not tiles_equiv(b.arg.tile, p.arg.tile):
+          raise RuntimeError(f"tile layout mismatch on call arg {p.arg.slot}: arg={b.arg.tile} != param={p.arg.tile}")
+
 @rewrite_group(lambda fn,ret,**_: f"Schedule {len(fn.src)} -> {len(ret.src)}")
 def create_linear(fn:UOp) -> UOp:
   """an exported function (no runtime state) to the LINEAR of calls that runs it, on its EXTERNs, view args and ALLOCs"""
@@ -742,6 +760,7 @@ def create_linear(fn:UOp) -> UOp:
 
   # create copies
   linear = graph_rewrite(linear, pm_copy_from_store, name="lower copy kernels to STORE calls")
+  check_call_tile_layouts(linear)
 
   # plan the storage the function allocates
   linear = memory_plan_rewrite(linear)

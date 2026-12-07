@@ -1,9 +1,9 @@
 import struct
-from dataclasses import dataclass
-from tinygrad.dtype import DType, dtypes
-from tinygrad.helpers import DEBUG
-from tinygrad.renderer import Compiler, tc
-from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
+from dataclasses import dataclass, replace
+from tinygrad.dtype import AddrSpace, DType, dtypes
+from tinygrad.helpers import DEBUG, Target, dedup
+from tinygrad.renderer import Compiler, Estimates
+from tinygrad.uop.ops import Ops, UOp, ProgramInfo
 from tinygrad.renderer.x86 import ISARenderer
 
 # a program is the code of the five RISCs of a Tensix core, each runs its own with the kernel args in its launch slot (16 x u64)
@@ -36,12 +36,16 @@ def split_threefry(counter:UOp, key:UOp) -> UOp:
   lo, hi = (UOp.ins(op, halves, dtypes.uint32).cast(dtypes.uint64) for op in (SFPUOps.THREEFRY_LO, SFPUOps.THREEFRY_HI))
   return lo | (hi << 32)
 
-def _lower_tt_sink(sink:UOp) -> UOp|None:
-  # programs that are already native role code (hand-written or pre-lowered) pass straight through
-  if all(u.op is Ops.CALL and u.body.op is Ops.NATIVE for u in sink.src): return None
-  # TODO: the tiled-kernel lowering (loads/compute/stores -> unpack/math/pack/DMA role programs) is being rewritten on top of
-  # ParamArg.tile layouts; until then TT can only run native programs.
-  raise NotImplementedError("TT kernel lowering was removed pending a rewrite on ParamArg.tile layouts")
+def program_info_from_logical_sink(sink:UOp, global_size:tuple[int, int, int], target:Target) -> ProgramInfo:
+  """Extract ProgramInfo from a logical SINK (before pm_add_loads, where buffer reads are bare Ops.INDEX on PARAM)."""
+  topo = sink.toposort()
+  params = tuple(sorted((u for u in topo if u.op is Ops.PARAM), key=lambda p: p.arg.slot))
+  globs = tuple(sorted(dedup(p.arg.slot for p in params if p.addrspace != AddrSpace.ALU)))
+  outs = tuple(sorted(dedup(u.src[0].buf_uop.arg.slot for u in topo if u.op is Ops.STORE and u.src[0].buf_uop.op is Ops.PARAM)))
+  read_idxs = {s for u in topo for i, s in enumerate(u.src) if s.op is Ops.INDEX and not (u.op is Ops.STORE and i == 0)}
+  ins = tuple(sorted(dedup(u.buf_uop.arg.slot for u in read_idxs if u.buf_uop.op is Ops.PARAM)))
+  if not outs and not ins: outs = ins = globs
+  return ProgramInfo(global_size, (1, 1, 1), params, globs, outs, ins, target)
 
 class TTCompiler(Compiler): # TT programs are assembled by the renderer; this only reads them back
   def disassemble(self, lib:bytes):
@@ -50,31 +54,36 @@ class TTCompiler(Compiler): # TT programs are assembled by the renderer; this on
 
 class TTRenderer(ISARenderer):
   device = "TT"
-  tensor_cores = tc.tt_bh
-  devectorize = False
   has_local = False
   global_max = (138, 10, 1)
   code_for_op = {x: lambda: None for x in (
     Ops.ADD, Ops.SUB, Ops.MUL, Ops.NEG, Ops.MAX, Ops.RECIP, Ops.EXP2, Ops.LOG2, Ops.SQRT, Ops.SIN,
     Ops.THREEFRY, Ops.CMPLT, Ops.CMPEQ, Ops.CMPNE, Ops.AND, Ops.OR, Ops.XOR, Ops.SHL, Ops.SHR, Ops.TRUNCDIV, Ops.TRUNCMOD,
   )}
-  pre_dtype_matcher = PatternMatcher([(UPat(Ops.THREEFRY, src=(UPat.var("counter"), UPat.var("key"))), split_threefry)])
-  pre_isel_matcher = PatternMatcher([
-    (UPat(Ops.LOAD, src=(UPat.var("ptr"), UPat.var("alt"), UPat.var("gate"))),
-     lambda ptr, alt, gate: gate.where(ptr.load(alt.const_like(0), gate), alt) if alt.op is not Ops.CONST and
-     not (alt.op is Ops.CAST and alt.src[0].op is Ops.CONST) else None),
-  ])
-  isel_matcher = PatternMatcher([(UPat(Ops.SINK, name="sink"), _lower_tt_sink)])
   compiler = TTCompiler()
 
   def supported_dtypes(self) -> set[DType]:
     return super().supported_dtypes() - {dtypes.float64, dtypes.int64, dtypes.uint64, *dtypes.fp8s}
 
+  def lower_logical_sink(self, sink:UOp) -> tuple[UOp, tuple[int, int, int]]:
+    """Lower a preprocessed logical SINK (ParamArg.tile, logical RANGE bounds, intact Ops.REDUCE) to (role_sink, global_size)."""
+    raise NotImplementedError("TT kernel lowering was removed pending a rewrite on ParamArg.tile layouts")
+
+  def lower_sink(self, ast:UOp) -> tuple[UOp, ProgramInfo]:
+    # programs that are already native role/RV32 code (hand-written or pre-lowered) pass straight through
+    if all(u.op is Ops.CALL and u.body.op is Ops.NATIVE for u in ast.src):
+      return ast, ProgramInfo.from_sink(ast, self.target)
+    from tinygrad.codegen import preprocess_logical_sink
+    logical_sink = preprocess_logical_sink(ast)
+    role_sink, global_size = self.lower_logical_sink(logical_sink)
+    if role_sink.arg is None or role_sink.arg.estimates is None:
+      ki = role_sink.arg if role_sink.arg is not None else logical_sink.arg
+      role_sink = role_sink.replace(arg=replace(ki, estimates=Estimates()))
+    return role_sink, program_info_from_logical_sink(logical_sink, global_size, self.target)
+
   def linearize(self, sink:UOp) -> list[UOp]:
     from tinygrad.renderer.tt.rv32 import RV32Renderer
     if all(u.op is Ops.CALL and u.body.op is Ops.NATIVE and not isinstance(u.body.arg.code, Role) for u in sink.src): return list(sink.src)
-    if not all(u.op is Ops.CALL and u.body.op is Ops.NATIVE and isinstance(u.body.arg.code, Role) for u in sink.src):
-      if (lowered := _lower_tt_sink(sink)) is not None: sink = lowered
     rv = RV32Renderer(self.target)
     return [ins for u in sink.src for r in (u.body.arg.code,)
             for ins in (UOp.ins(Role(r.name, r.ctrl_bytes), (), dtypes.void), *rv.lower_role(UOp.sink(*u.src_without_body), r.grid_2d))]

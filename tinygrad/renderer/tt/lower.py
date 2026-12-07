@@ -12,7 +12,7 @@ from tinygrad.renderer.tt.isa import ins, immediate
 from tinygrad.runtime.autogen.tt import cfg, hw, tensix
 from tinygrad.renderer.tt.dst import ByteRings, DstLayout, DST_HALF_SLOTS, Ring, config, alloc_dst
 from tinygrad.renderer.tt.rv32 import RVOps, S0, _cc
-from tinygrad.renderer.tt.sfpu import SFPUOps, build_sfpu_program, compile_sfpu_dag, _op_src
+from tinygrad.renderer.tt.sfpu import SFPUOps, build_sfpu_program, compile_sfpu_dag, param_word, _op_src
 
 FMT_MAP: dict[DType, cfg.DataFormat] = {
   dtypes.float32: cfg.DataFormat.FLOAT32, dtypes.float16: cfg.DataFormat.FLOAT16, dtypes.bfloat16: cfg.DataFormat.FLOAT16_B,
@@ -28,6 +28,9 @@ def _async_tid(batch:UOp) -> UOp: return (batch & (RING_DEPTH-1)) + 4  # firmwar
 def _dep_tok(dep:UOp|None) -> tuple[UOp, ...]: return (UOp(Ops.NOOP, src=(dep,)),) if dep is not None else ()
 
 def _tt_word(w:UOp, dep:UOp|None=None) -> UOp:
+  if (p:=param_word(w)) is not None:  # runtime scalar SFPLOADI: imm16 = one half of kernargs[slot], pushed through INSTRN_BUF
+    val = UOp.ins(RVOps.LW, (S0, _cc(8 * p[0])), dtypes.uint32)
+    return _push_tt_reg(immediate(w) | ((val >> _cc(p[1])) & _cc(0xFFFF) if p[1] else val & _cc(0xFFFF)), dep)
   return UOp.ins(w.body.arg.code, _dep_tok(dep), dtypes.void)
 
 def _tt_seq(words:list[UOp], dep:UOp|None=None) -> UOp:
@@ -128,6 +131,8 @@ def _analyze_index(idx_uop:UOp, upcasts:list[UOp], canonical_order:list[UOp]|Non
   up_set = set(upcasts)
   used_ups = _direct_upcasts(idx_uop, up_set)
   base = idx_uop.substitute({r: _cc(0) for r in upcasts}).simplify()
+  # simplify also rewrites a runtime loop bound (e.g. start_pos+1) inside its RANGE. Keep the kernel's RANGE so loops still substitute.
+  if (moved:={s:r for r in idx_uop.ranges if (s:=r.replace(src=tuple(x.simplify() for x in r.src))) is not r}): base = base.substitute(moved)
   if not used_ups: return base, True, 1, 1, 0, upcasts
   # Extract exact constant stride for each UPCAST range
   strides: dict[UOp, int] = {r: 0 for r in upcasts}

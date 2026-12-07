@@ -8,8 +8,8 @@ from __future__ import annotations
 import itertools
 import numpy as np
 from dataclasses import dataclass
-from tinygrad.dtype import DType, dtypes, _to_np_dtype
-from tinygrad.uop import Ops
+from tinygrad.dtype import AddrSpace, DType, dtypes, _to_np_dtype
+from tinygrad.uop import GroupOp, Ops
 from tinygrad.uop.ops import UOp, AxisType, identity_element
 from tinygrad.codegen.tile import TileLayout
 from tinygrad.renderer.tt.ops import TTOps, TTLoad, TTStore, TTMatmul, TTReduce
@@ -97,6 +97,8 @@ def _eval_alu(op:Ops, srcs:list[np.ndarray], out_dt:DType) -> np.ndarray:
     if op is Ops.SUB: return (srcs[0] - srcs[1]).astype(_np_dtype(out_dt))
     if op is Ops.MUL: return (srcs[0] * srcs[1]).astype(_np_dtype(out_dt))
     if op is Ops.MAX: return np.maximum(srcs[0], srcs[1]).astype(_np_dtype(out_dt))
+    if op is Ops.POW: return np.power(srcs[0], srcs[1]).astype(_np_dtype(out_dt))
+    if op is Ops.FDIV: return (srcs[0] / srcs[1]).astype(_np_dtype(out_dt))
     if op is Ops.DIV:
       if dtypes.is_float(out_dt): return (srcs[0] / srcs[1]).astype(_np_dtype(out_dt))
       return np.floor_divide(srcs[0], srcs[1]).astype(_np_dtype(out_dt))
@@ -143,6 +145,90 @@ def unpack_tiled(raw:np.ndarray, tl:TileLayout|None, shape:tuple[int, ...]) -> n
     pshape = tuple(tl.logical_shape[i] for i in tl.perm)
     arr = arr.reshape(pshape).transpose(tuple(np.argsort(tl.perm)))
   return arr.reshape(shape).copy()
+
+def eval_uop_sink(sink:UOp, bufs:dict[int, np.ndarray], scalar_args:dict[int, int]) -> None:
+  """Execute a plain kernel SINK, with one NumPy axis per RANGE and one flat array per buffer PARAM."""
+  cache: dict[UOp, LaneVal] = {}
+  written: set[int] = set()
+  kernel = getattr(sink.arg, "name", None) or sink.key.hex()[:12]
+
+  def access(idx:UOp, *values:LaneVal):
+    if idx.op is not Ops.INDEX or len(idx.src) != 2 or idx.src[0].op is not Ops.PARAM: raise NotImplementedError(f"eval_uop_sink: {idx.op}")
+    param, off = idx.src
+    buf = bufs[slot:=param.arg.slot]
+    # A bare Invalid has no numeric offset, and its validity mask is false.
+    offset = value(UOp.const(0) if off.is_invalid else off.get_idx())
+    (offsets, valid, *data), axes = _align([offset, value(off.get_valid()), *values])
+    indices = offsets[valid]
+    if len(indices):
+      assert indices.min() >= 0 and indices.max() < len(buf), f"{kernel} PARAM {slot} OOB: {indices.min()}..{indices.max()} for {len(buf)} elements"
+    return buf, indices, valid, data, axes
+
+  def value(u:UOp) -> LaneVal:
+    if u in cache: return cache[u]
+    if u.op is Ops.CONST:
+      res = LaneVal(np.asarray(u.arg, dtype=_np_dtype(u.dtype)), ())
+    elif u.op is Ops.PARAM and u.arg.addrspace is AddrSpace.ALU:
+      res = LaneVal(np.asarray(scalar_args[u.arg.slot], dtype=_np_dtype(u.dtype)), ())
+    elif u.op is Ops.RANGE:
+      res = LaneVal(np.arange(u.src[0].arg, dtype=_np_dtype(u.dtype)), (u,))
+    elif u.op is Ops.INDEX:
+      buf, indices, valid, _, axes = access(u)
+      arr = np.zeros(valid.shape, dtype=buf.dtype)
+      if len(indices):
+        if any(np.shares_memory(buf, bufs[s]) for s in written): raise NotImplementedError(f"eval_uop_sink: {u.op} after STORE to the same buffer")
+        arr[valid] = buf[indices]
+      res = LaneVal(arr, axes)
+    elif u.op in (Ops.CAST, Ops.BITCAST):
+      v = value(u.src[0])
+      dt = _np_dtype(u.dtype)
+      res = LaneVal(v.arr.astype(dt) if u.op is Ops.CAST else v.arr.view(dt), v.axes)
+    elif u.op is Ops.REDUCE:
+      op = u.arg[0]
+      if op not in GroupOp.Reduce or any(r.op is not Ops.RANGE for r in u.src[1:]): raise NotImplementedError(f"eval_uop_sink: {u.op}")
+      (arr, *_), axes = _align([value(s) for s in u.src])
+      positions = tuple(axes.index(r) for r in u.src[1:])
+      remaining = tuple(r for r in axes if r not in u.src[1:])
+      if any(arr.shape[i] == 0 for i in positions):
+        shape = tuple(arr.shape[axes.index(r)] for r in remaining)
+        out = np.full(shape, identity_element(op, u.dtype), dtype=None if u.dtype is dtypes.weakint else _np_dtype(u.dtype))
+      else:
+        reduce = {Ops.ADD: np.add, Ops.MUL: np.multiply, Ops.MAX: np.maximum}[op].reduce
+        out = reduce(arr, axis=positions, dtype=_np_dtype(u.dtype))
+      res = LaneVal(out, remaining)
+    elif u.op in GroupOp.ALU:
+      arrs, axes = _align([value(s) for s in u.src])
+      res = LaneVal(_eval_alu(u.op, arrs, u.dtype), axes)
+    else: raise NotImplementedError(f"eval_uop_sink: {u.op}")
+    cache[u] = res
+    return res
+
+  if sink.op is not Ops.SINK: raise NotImplementedError(f"eval_uop_sink: {sink.op}")
+  structure = (Ops.END, Ops.NOOP, Ops.SINK)
+  supported = GroupOp.Elementwise | {Ops.RANGE, Ops.CONST, Ops.REDUCE, Ops.STORE, Ops.INDEX, *structure}
+  # PARAM sources describe buffer shapes, not executable values.
+  topo = sink.toposort(gate=lambda x: x.op is not Ops.PARAM)
+  for u in topo:
+    if u.op not in supported or (u.op is Ops.RANGE and u.src[0].op is not Ops.CONST): raise NotImplementedError(f"eval_uop_sink: {u.op}")
+  # Even a scalar store independent of its enclosing RANGE has no iterations inside a zero-trip END.
+  if empty := {u for u in topo if u.op is Ops.RANGE and u.src[0].arg == 0}:
+    topo = sink.toposort(gate=lambda x: x.op is not Ops.PARAM and not (x.op is Ops.END and empty.intersection(x.src[1:])))
+  for u in topo:
+    if u.op in structure:
+      for s in u.src:
+        if s.op not in (*structure, Ops.STORE): value(s)
+    elif u.op is Ops.STORE:
+      if len(u.src) != 2: raise NotImplementedError(f"eval_uop_sink: {u.op}")
+      dest, src = u.src
+      buf, indices, valid, (arr,), _ = access(dest, value(src))
+      vals = arr[valid]
+      if len(indices):
+        order = np.argsort(indices)
+        dup = indices[order[1:]] == indices[order[:-1]]
+        assert np.array_equal(vals[order[1:][dup]], vals[order[:-1][dup]], equal_nan=True), f"{kernel} PARAM {dest.src[0].arg.slot}: racing writes"
+        buf[indices] = vals
+        written.add(dest.src[0].arg.slot)
+      cache.clear()
 
 def sim_tt_sink(tt_sink:UOp, bufs:dict[int, np.ndarray], scalar_args:dict[int, int]|None=None) -> None:
   """Execute a Stage-3 TTOps SINK directly against raw 1D physical buffers in `bufs` (in-place)."""

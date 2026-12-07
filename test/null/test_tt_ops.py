@@ -4,11 +4,11 @@ import numpy as np
 from tinygrad import Device, Tensor, Variable, dtypes, nn
 from tinygrad.dtype import _from_np_dtype
 from tinygrad.helpers import Context, prod
-from tinygrad.uop.ops import Ops, GroupOp
+from tinygrad.uop.ops import Ops, GroupOp, UOp, AxisType
 from tinygrad.codegen import preprocess_logical_sink, create_linear, schedule_cache
 from tinygrad.codegen.hcq2 import unwrap_view
 from tinygrad.renderer.tt.ops import tt_lower_to_ops, tt_plan_stats
-from tinygrad.renderer.tt.sim import pack_tiled, unpack_tiled, sim_tt_sink, _np_dtype
+from tinygrad.renderer.tt.sim import eval_uop_sink, pack_tiled, unpack_tiled, sim_tt_sink, _np_dtype
 
 def _run_tt_sim(fn, *arrs, training:int=0, poison:bool=True) -> tuple[list[np.ndarray], list[dict[str, int]]]:
   """Export + schedule `fn` on tiled NULL (16, 16), pack inputs into NaN-poisoned physically tiled buffers,
@@ -74,6 +74,66 @@ def _run_tt_sim(fn, *arrs, training:int=0, poison:bool=True) -> tuple[list[np.nd
       res.append(raw)
     return res, all_stats
 
+def _run_uop_sim(fn, *arrs, stage=lambda sink: sink, physical:bool, training:int=0, poison:bool=True) -> list[np.ndarray]:
+  """Run each staged kernel against logical row-major or physical tiled storage."""
+  schedule_cache.clear()
+  with patch.object(Device.get_class("NULL"), "tile_shape", (16, 16)), Context(DEV="NULL", TRAINING=training, NO_MEMORY_PLANNER=1):
+    in_tensors = [Tensor.empty(*a.shape, dtype=_from_np_dtype(a.dtype), device="NULL").realize() for a in arrs]
+    out = fn(*in_tensors)
+    outs = [o.contiguous() for o in (out if isinstance(out, (list, tuple)) else [out])]
+    exp_fn, externs = outs[0].export(*outs[1:])
+    lin = create_linear(exp_fn)
+
+    storage: dict[object, np.ndarray] = {}
+    for t, a in zip(in_tensors, arrs):
+      base = t.uop.storage_base
+      storage[base] = pack_tiled(a, base.arg.tile, poison=poison) if physical else a.flatten()
+
+    def get_buf(u, target_dt=None, target_tl=None) -> np.ndarray:
+      base, byte_off = unwrap_view(u)
+      if base.op is Ops.EXTERN:
+        base = externs[base.arg.slot]
+      tl = base.arg.tile if base.op in GroupOp.Defines else None
+      if base not in storage:
+        n = (tl.phys_numel if physical else tl.logical_numel) if tl is not None else max(base.max_numel(), 1)
+        npdt = _np_dtype(base.dtype)
+        fill = np.nan if (poison and np.issubdtype(npdt, np.floating)) else 0
+        storage[base] = np.full((n,), fill, dtype=npdt)
+      arr = storage[base]
+      if byte_off != 0 or (target_dt is not None and arr.dtype != _np_dtype(target_dt)):
+        if not physical and tl is not None and (byte_off or arr.itemsize != np.dtype(_np_dtype(target_dt)).itemsize):
+          raise unittest.SkipTest(f"physical byte view of a tiled buffer (offset {byte_off}, {arr.dtype} to {target_dt})")
+        npdt = _np_dtype(target_dt or u.dtype)
+        n = (target_tl.phys_numel if physical else target_tl.logical_numel) if target_tl is not None else max(u.storage_numel(), 1)
+        return arr.view(np.uint8)[byte_off:byte_off + n * npdt().itemsize].view(npdt)
+      return arr
+
+    for c in lin.src:
+      if c.op is not Ops.CALL or c.body.op is not Ops.SINK: continue
+      sink = stage(preprocess_logical_sink(c.body))
+      call_bufs: dict[int, np.ndarray] = {}
+      scalar_args: dict[int, int] = {}
+      for p in sink.toposort():
+        if p.op is not Ops.PARAM: continue
+        a = c.src[1 + p.arg.slot]
+        if p.arg.addrspace.name == "ALU":
+          if a.op is Ops.EXTERN: a = externs[a.arg.slot]
+          scalar_args[p.arg.slot] = int(a.arg.val) if a.is_bound_var else int(a.arg)
+        else:
+          call_bufs[p.arg.slot] = get_buf(a, p.dtype, p.arg.tile)
+      eval_uop_sink(sink, call_bufs, scalar_args)
+
+    res: list[np.ndarray] = []
+    for o in outs:
+      base = o.uop.storage_base
+      tl = base.arg.tile if base.op in GroupOp.Defines else None
+      if physical:
+        raw = unpack_tiled(get_buf(base), tl, tl.logical_shape if tl is not None else base.shape)
+        if raw.shape != o.shape and prod(raw.shape) == prod(o.shape): raw = raw.reshape(o.shape)
+      else: raw = get_buf(base).reshape(o.shape).copy()
+      res.append(raw)
+    return res
+
 def _run_cpu_ref(fn, *arrs, training:int=0) -> list[np.ndarray]:
   with Context(DEV="CPU", TRAINING=training):
     in_tensors = [Tensor(a.copy(), device="CPU").realize() for a in arrs]
@@ -81,6 +141,199 @@ def _run_cpu_ref(fn, *arrs, training:int=0) -> list[np.ndarray]:
     outs = list(out) if isinstance(out, (list, tuple)) else [out]
     Tensor.realize(*outs)
     return [o.numpy().copy() for o in outs]
+
+def _elementwise_and_broadcast(check):
+  rng = np.random.default_rng(0)
+  a = rng.standard_normal((77, 100)).astype(np.float32)
+  b = rng.standard_normal((77, 100)).astype(np.float32)
+  bias = rng.standard_normal((100,)).astype(np.float32)
+  return check(lambda x, y, c: (x + y).relu() + c, a, b, bias)
+
+def _int_div_mod_no_trap(check):
+  a = np.random.default_rng(1).integers(1, 9, (19, 21)).astype(np.int32)
+  check(lambda x: (Tensor(7, dtype=dtypes.int32) // x) + (x % 3), a, atol=0, rtol=0)
+
+def _reductions_and_softmax(check):
+  rng = np.random.default_rng(2)
+  a = rng.standard_normal((37, 50)).astype(np.float32)
+  check(lambda x: x.sum(-1), a)
+  check(lambda x: x.sum(0), a)
+  check(lambda x: x.max(-1), a)
+  check(lambda x: x.sum(), a)
+  check(lambda x: x.softmax(-1), a)
+
+def _matmuls_and_decode_matvec(check):
+  rng = np.random.default_rng(3)
+  x = rng.standard_normal((37, 50)).astype(np.float32)
+  w = rng.standard_normal((50, 35)).astype(np.float32)
+  wt = rng.standard_normal((35, 50)).astype(np.float32)
+  xt = rng.standard_normal((50, 37)).astype(np.float32)
+  # Odd M, K, N matmul
+  st = check(lambda a, b: a @ b, x, w)
+  # Transposed matmuls
+  check(lambda a, b: a @ b.T, x, wt)
+  check(lambda a, b: a.T @ b, xt, w)
+  # Batched matmul
+  ba = rng.standard_normal((3, 19, 37)).astype(np.float32)
+  bb = rng.standard_normal((3, 37, 21)).astype(np.float32)
+  check(lambda a, b: a @ b, ba, bb)
+  # Decode matvec (M=1 -> MATMUL with m_lane=None, ROW_LOAD + TILE_LOAD -> ROW_STORE)
+  v = rng.standard_normal((1, 64)).astype(np.float32)
+  wm = rng.standard_normal((64, 48)).astype(np.float32)
+  st_mv = check(lambda a, b: a @ b, v, wm)
+  return st, st_mv
+
+def _swiglu_dual_contraction_and_rmsnorm(check):
+  rng = np.random.default_rng(4)
+  x = rng.standard_normal((19, 48)).astype(np.float32)
+  nw = rng.standard_normal((48,)).astype(np.float32)
+  w1 = rng.standard_normal((48, 35)).astype(np.float32)
+  w3 = rng.standard_normal((48, 35)).astype(np.float32)
+  def swiglu(x, nw, w1, w3):
+    h = x * (x.square().mean(-1, keepdim=True) + 1e-5).rsqrt() * nw
+    return (h @ w1).silu() * (h @ w3)
+  return check(swiglu, x, nw, w1, w3)
+
+def _rope_attention(check):
+  rng = np.random.default_rng(5)
+  q = rng.standard_normal((1, 20, 4, 32)).astype(np.float32)
+  k = rng.standard_normal((1, 20, 4, 32)).astype(np.float32)
+  v = rng.standard_normal((1, 20, 4, 32)).astype(np.float32)
+  cos = rng.standard_normal((1, 20, 1, 16)).astype(np.float32)
+  sin = rng.standard_normal((1, 20, 1, 16)).astype(np.float32)
+  def attn(q, k, v, cos, sin):
+    def rope(t):
+      t1, t2 = t[..., :16], t[..., 16:]
+      return (t1 * cos - t2 * sin).cat(t2 * cos + t1 * sin, dim=-1)
+    qr, kr = rope(q).transpose(1, 2), rope(k).transpose(1, 2)
+    vr = v.transpose(1, 2)
+    return ((qr @ kr.transpose(-1, -2) * (32 ** -0.5)).softmax(-1) @ vr).transpose(1, 2)
+  check(attn, q, k, v, cos, sin)
+
+def _slice_assign_rmw_scatter_and_kv_cache(check):
+  rng = np.random.default_rng(6)
+  a = rng.standard_normal((37, 50)).astype(np.float32)
+  p = rng.standard_normal((10, 20)).astype(np.float32)
+  # 1. Partial tile-aligned slice -> RMW_STORE preserving live neighbors
+  def assign_partial(x, y): x[:10, :20].assign(y); return x
+  st1 = check(assign_partial, a, p)
+  # 2. Unaligned slice -> SCATTER_STORE
+  def assign_unaligned(x): x[:, 3:19].assign(5.0); return x
+  st2 = check(assign_unaligned, a)
+  # 3. Strided slice -> SCALAR_STORE or SCATTER_STORE
+  def assign_strided(x): x[::2, 1::3].assign(5.0); return x
+  st3 = check(assign_strided, a)
+  # 4. x[ids] = 5.0 -> dense TILE_STORE
+  x = rng.standard_normal((32, 32)).astype(np.float32)
+  ids = rng.integers(0, 32, (6,), dtype=np.int32)
+  def scatter_set(buf, idx):
+    buf[idx] = 5.0
+    return buf
+  st4 = check(scatter_set, x, ids)
+  # 5. KV-cache symbolic Variable row update -> ROW_STORE
+  cache = rng.standard_normal((2, 32, 32)).astype(np.float32)
+  k = rng.standard_normal((2, 1, 32)).astype(np.float32)
+  def kv_update(c, kv):
+    pos = Variable("pos", 0, 31).bind(7)
+    c[:, pos:pos+1, :].assign(kv)
+    return c
+  st5 = check(kv_update, cache, k)
+  return st1, st2, st3, st4, st5
+
+def _embedding_lookup_gather(check):
+  rng = np.random.default_rng(7)
+  emb = rng.standard_normal((64, 32)).astype(np.float32)
+  ids = rng.integers(0, 64, (1, 19), dtype=np.int32)
+  return check(lambda e, i: e[i], emb, ids)
+
+def _conv_bn_pool_backward(check):
+  rng = np.random.default_rng(8)
+  x = rng.standard_normal((4, 8, 10, 10)).astype(np.float32)
+  w = rng.standard_normal((16, 8, 3, 3)).astype(np.float32)
+  b = rng.standard_normal((16,)).astype(np.float32)
+  dy = rng.standard_normal((4, 16, 5, 5)).astype(np.float32)
+  def conv_step(xt, wt, bt, dyt):
+    xt.requires_grad = wt.requires_grad = bt.requires_grad = True
+    y = xt.conv2d(wt, bt, padding=1).relu().max_pool2d((2, 2))
+    (y * dyt).sum().backward()
+    return [y, xt.grad, wt.grad, bt.grad]
+  check(conv_step, x, w, b, dy, atol=2e-3, rtol=2e-3, training=1)
+
+def _mini_llama3_prefill_and_decode(check):
+  rng = np.random.default_rng(9)
+  D, H, Hkv, HD, FF = 64, 4, 2, 16, 96
+  weights = [
+    rng.standard_normal((D,)).astype(np.float32) * 0.2,
+    rng.standard_normal((D,)).astype(np.float32) * 0.2,
+    rng.standard_normal((D, H * HD)).astype(np.float32) * 0.2,
+    rng.standard_normal((D, Hkv * HD)).astype(np.float32) * 0.2,
+    rng.standard_normal((D, Hkv * HD)).astype(np.float32) * 0.2,
+    rng.standard_normal((H * HD, D)).astype(np.float32) * 0.2,
+    rng.standard_normal((D, FF)).astype(np.float32) * 0.2,
+    rng.standard_normal((FF, D)).astype(np.float32) * 0.2,
+    rng.standard_normal((D, FF)).astype(np.float32) * 0.2,
+  ]
+  def llama_block(x, nw1, nw2, wq, wk, wv, wo, w1, w2, w3, cos, sin, kc=None, vc=None):
+    S = x.shape[1]
+    def rms(t, w): return t * (t.pow(2).mean(-1, keepdim=True) + 1e-5).rsqrt() * w
+    def rope(t):
+      t1, t2 = t[..., :HD//2], t[..., HD//2:]
+      return (t1 * cos - t2 * sin).cat(t1 * sin + t2 * cos, dim=-1)
+    h = rms(x, nw1)
+    q = rope((h @ wq).reshape(1, S, H, HD)).transpose(1, 2)
+    k = rope((h @ wk).reshape(1, S, Hkv, HD)).transpose(1, 2)
+    v = (h @ wv).reshape(1, S, Hkv, HD).transpose(1, 2)
+    if kc is not None:
+      pos = Variable("pos", 0, kc.shape[2] - 1).bind(5)
+      kc[:, :, pos:pos+1, :].assign(k)
+      vc[:, :, pos:pos+1, :].assign(v)
+      k, v = kc, vc
+    k = k.unsqueeze(2).expand(1, Hkv, H // Hkv, -1, HD).reshape(1, H, -1, HD)
+    v = v.unsqueeze(2).expand(1, Hkv, H // Hkv, -1, HD).reshape(1, H, -1, HD)
+    att = (q @ k.transpose(-2, -1)) * (HD ** -0.5)
+    y = (att.softmax(-1) @ v).transpose(1, 2).reshape(1, S, D) @ wo
+    x = x + y
+    h2 = rms(x, nw2)
+    ff = ((h2 @ w1).silu() * (h2 @ w3)) @ w2
+    return [x + ff, kc, vc] if kc is not None else [x + ff]
+
+  # Prefill with non-multiple-of-16 sequence length (S=19)
+  x_pf = rng.standard_normal((1, 19, D)).astype(np.float32) * 0.2
+  cos_pf = rng.standard_normal((1, 19, 1, HD // 2)).astype(np.float32)
+  sin_pf = rng.standard_normal((1, 19, 1, HD // 2)).astype(np.float32)
+  check(llama_block, x_pf, *weights, cos_pf, sin_pf, atol=2e-3, rtol=2e-3)
+
+  # Decode (S=1) with symbolic KV-cache update (cache_len=24)
+  x_dc = rng.standard_normal((1, 1, D)).astype(np.float32) * 0.2
+  cos_dc = rng.standard_normal((1, 1, 1, HD // 2)).astype(np.float32)
+  sin_dc = rng.standard_normal((1, 1, 1, HD // 2)).astype(np.float32)
+  kc = rng.standard_normal((1, Hkv, 24, HD)).astype(np.float32) * 0.2
+  vc = rng.standard_normal((1, Hkv, 24, HD)).astype(np.float32) * 0.2
+  check(llama_block, x_dc, *weights, cos_dc, sin_dc, kc, vc, atol=2e-3, rtol=2e-3)
+
+def _mini_mnist_train_step(check):
+  rng = np.random.default_rng(10)
+  # Non-multiple-of-16 batch/channel/class dims: BS=20, C1=16, C2=20, classes=10
+  x = rng.standard_normal((20, 1, 14, 14)).astype(np.float32) * 0.5
+  y = rng.integers(0, 10, (20,), dtype=np.int32)
+  w1 = rng.standard_normal((16, 1, 3, 3)).astype(np.float32) * 0.2
+  b1 = rng.standard_normal((16,)).astype(np.float32) * 0.1
+  w2 = rng.standard_normal((20, 16, 3, 3)).astype(np.float32) * 0.2
+  b2 = rng.standard_normal((20,)).astype(np.float32) * 0.1
+  w3 = rng.standard_normal((10, 20 * 2 * 2)).astype(np.float32) * 0.2
+  b3 = rng.standard_normal((10,)).astype(np.float32) * 0.1
+  def train_step(xt, yt, w1t, b1t, w2t, b2t, w3t, b3t):
+    params = [w1t, b1t, w2t, b2t, w3t, b3t]
+    for p in params: p.requires_grad = True
+    h = xt.conv2d(w1t, b1t).relu().max_pool2d((2, 2))
+    h = h.conv2d(w2t, b2t).relu().max_pool2d((2, 2)).flatten(1)
+    logits = h.linear(w3t.T, b3t)
+    loss = logits.sparse_categorical_crossentropy(yt)
+    loss.backward()
+    # SGD update step + grads + loss
+    lr = 0.01
+    return [loss, *(p - p.grad * lr for p in params)]
+  check(train_step, x, y, w1, b1, w2, b2, w3, b3, atol=2e-3, rtol=2e-3, training=1)
 
 class TestTTOps(unittest.TestCase):
   def check(self, fn, *arrs, atol=1e-4, rtol=1e-4, training:int=0) -> list[dict[str, int]]:
@@ -92,11 +345,7 @@ class TestTTOps(unittest.TestCase):
     return stats
 
   def test_elementwise_and_broadcast_poisoned(self):
-    rng = np.random.default_rng(0)
-    a = rng.standard_normal((77, 100)).astype(np.float32)
-    b = rng.standard_normal((77, 100)).astype(np.float32)
-    bias = rng.standard_normal((100,)).astype(np.float32)
-    stats = self.check(lambda x, y, c: (x + y).relu() + c, a, b, bias)
+    stats = _elementwise_and_broadcast(self.check)
     self.assertEqual(len(stats), 1)
     self.assertEqual(stats[0].get("TILE_LOAD"), 2)
     self.assertEqual(stats[0].get("ROW_LOAD"), 1)
@@ -104,202 +353,48 @@ class TestTTOps(unittest.TestCase):
     self.assertEqual(stats[0].get("GATHER_LOAD", 0), 0)
 
   def test_int_div_mod_no_trap(self):
-    a = np.random.default_rng(1).integers(1, 9, (19, 21)).astype(np.int32)
-    self.check(lambda x: (Tensor(7, dtype=dtypes.int32) // x) + (x % 3), a, atol=0, rtol=0)
+    _int_div_mod_no_trap(self.check)
 
   def test_reductions_and_softmax_poisoned(self):
-    rng = np.random.default_rng(2)
-    a = rng.standard_normal((37, 50)).astype(np.float32)
-    self.check(lambda x: x.sum(-1), a)
-    self.check(lambda x: x.sum(0), a)
-    self.check(lambda x: x.max(-1), a)
-    self.check(lambda x: x.sum(), a)
-    self.check(lambda x: x.softmax(-1), a)
+    _reductions_and_softmax(self.check)
 
   def test_matmuls_and_decode_matvec_poisoned(self):
-    rng = np.random.default_rng(3)
-    x = rng.standard_normal((37, 50)).astype(np.float32)
-    w = rng.standard_normal((50, 35)).astype(np.float32)
-    wt = rng.standard_normal((35, 50)).astype(np.float32)
-    xt = rng.standard_normal((50, 37)).astype(np.float32)
-    # Odd M, K, N matmul
-    st = self.check(lambda a, b: a @ b, x, w)
+    st, st_mv = _matmuls_and_decode_matvec(self.check)
     self.assertEqual(st[0].get("MATMUL"), 1)
     self.assertEqual(st[0].get("TILE_LOAD"), 2)
     self.assertEqual(st[0].get("TILE_STORE"), 1)
-    # Transposed matmuls
-    self.check(lambda a, b: a @ b.T, x, wt)
-    self.check(lambda a, b: a.T @ b, xt, w)
-    # Batched matmul
-    ba = rng.standard_normal((3, 19, 37)).astype(np.float32)
-    bb = rng.standard_normal((3, 37, 21)).astype(np.float32)
-    self.check(lambda a, b: a @ b, ba, bb)
-    # Decode matvec (M=1 -> MATMUL with m_lane=None, ROW_LOAD + TILE_LOAD -> ROW_STORE)
-    v = rng.standard_normal((1, 64)).astype(np.float32)
-    wm = rng.standard_normal((64, 48)).astype(np.float32)
-    st_mv = self.check(lambda a, b: a @ b, v, wm)
     self.assertEqual(st_mv[0].get("MATMUL"), 1)
     self.assertEqual(st_mv[0].get("ROW_LOAD"), 1)
     self.assertEqual(st_mv[0].get("TILE_LOAD"), 1)
     self.assertEqual(st_mv[0].get("ROW_STORE"), 1)
 
   def test_swiglu_dual_contraction_and_rmsnorm(self):
-    rng = np.random.default_rng(4)
-    x = rng.standard_normal((19, 48)).astype(np.float32)
-    nw = rng.standard_normal((48,)).astype(np.float32)
-    w1 = rng.standard_normal((48, 35)).astype(np.float32)
-    w3 = rng.standard_normal((48, 35)).astype(np.float32)
-    def swiglu(x, nw, w1, w3):
-      h = x * (x.square().mean(-1, keepdim=True) + 1e-5).rsqrt() * nw
-      return (h @ w1).silu() * (h @ w3)
-    st = self.check(swiglu, x, nw, w1, w3)
+    st = _swiglu_dual_contraction_and_rmsnorm(self.check)
     self.assertTrue(any(s.get("MATMUL", 0) == 2 for s in st))
 
   def test_rope_attention_poisoned(self):
-    rng = np.random.default_rng(5)
-    q = rng.standard_normal((1, 20, 4, 32)).astype(np.float32)
-    k = rng.standard_normal((1, 20, 4, 32)).astype(np.float32)
-    v = rng.standard_normal((1, 20, 4, 32)).astype(np.float32)
-    cos = rng.standard_normal((1, 20, 1, 16)).astype(np.float32)
-    sin = rng.standard_normal((1, 20, 1, 16)).astype(np.float32)
-    def attn(q, k, v, cos, sin):
-      def rope(t):
-        t1, t2 = t[..., :16], t[..., 16:]
-        return (t1 * cos - t2 * sin).cat(t2 * cos + t1 * sin, dim=-1)
-      qr, kr = rope(q).transpose(1, 2), rope(k).transpose(1, 2)
-      vr = v.transpose(1, 2)
-      return ((qr @ kr.transpose(-1, -2) * (32 ** -0.5)).softmax(-1) @ vr).transpose(1, 2)
-    self.check(attn, q, k, v, cos, sin)
+    _rope_attention(self.check)
 
   def test_slice_assign_rmw_scatter_and_kv_cache(self):
-    rng = np.random.default_rng(6)
-    a = rng.standard_normal((37, 50)).astype(np.float32)
-    p = rng.standard_normal((10, 20)).astype(np.float32)
-    # 1. Partial tile-aligned slice -> RMW_STORE preserving live neighbors
-    def assign_partial(x, y): x[:10, :20].assign(y); return x
-    st1 = self.check(assign_partial, a, p)
+    st1, st2, st3, st4, st5 = _slice_assign_rmw_scatter_and_kv_cache(self.check)
     self.assertEqual(st1[0].get("RMW_STORE"), 1)
-    # 2. Unaligned slice -> SCATTER_STORE
-    def assign_unaligned(x): x[:, 3:19].assign(5.0); return x
-    st2 = self.check(assign_unaligned, a)
     self.assertEqual(st2[0].get("SCATTER_STORE"), 1)
-    # 3. Strided slice -> SCALAR_STORE or SCATTER_STORE
-    def assign_strided(x): x[::2, 1::3].assign(5.0); return x
-    st3 = self.check(assign_strided, a)
     self.assertTrue(st3[0].get("SCATTER_STORE") == 1 or st3[0].get("SCALAR_STORE") == 1)
-    # 4. x[ids] = 5.0 -> dense TILE_STORE
-    x = rng.standard_normal((32, 32)).astype(np.float32)
-    ids = rng.integers(0, 32, (6,), dtype=np.int32)
-    def scatter_set(buf, idx):
-      buf[idx] = 5.0
-      return buf
-    st4 = self.check(scatter_set, x, ids)
     self.assertEqual(st4[0].get("TILE_STORE"), 1)
-    # 5. KV-cache symbolic Variable row update -> ROW_STORE
-    cache = rng.standard_normal((2, 32, 32)).astype(np.float32)
-    k = rng.standard_normal((2, 1, 32)).astype(np.float32)
-    def kv_update(c, kv):
-      pos = Variable("pos", 0, 31).bind(7)
-      c[:, pos:pos+1, :].assign(kv)
-      return c
-    st5 = self.check(kv_update, cache, k)
     self.assertEqual(st5[0].get("ROW_STORE"), 1)
 
   def test_embedding_lookup_gather(self):
-    rng = np.random.default_rng(7)
-    emb = rng.standard_normal((64, 32)).astype(np.float32)
-    ids = rng.integers(0, 64, (1, 19), dtype=np.int32)
-    st = self.check(lambda e, i: e[i], emb, ids)
+    st = _embedding_lookup_gather(self.check)
     self.assertGreaterEqual(st[0].get("GATHER_LOAD", 0), 1)
 
   def test_conv_bn_pool_backward_poisoned(self):
-    rng = np.random.default_rng(8)
-    x = rng.standard_normal((4, 8, 10, 10)).astype(np.float32)
-    w = rng.standard_normal((16, 8, 3, 3)).astype(np.float32)
-    b = rng.standard_normal((16,)).astype(np.float32)
-    dy = rng.standard_normal((4, 16, 5, 5)).astype(np.float32)
-    def conv_step(xt, wt, bt, dyt):
-      xt.requires_grad = wt.requires_grad = bt.requires_grad = True
-      y = xt.conv2d(wt, bt, padding=1).relu().max_pool2d((2, 2))
-      (y * dyt).sum().backward()
-      return [y, xt.grad, wt.grad, bt.grad]
-    self.check(conv_step, x, w, b, dy, atol=2e-3, rtol=2e-3, training=1)
+    _conv_bn_pool_backward(self.check)
 
   def test_mini_llama3_prefill_and_decode_poisoned(self):
-    rng = np.random.default_rng(9)
-    D, H, Hkv, HD, FF = 64, 4, 2, 16, 96
-    weights = [
-      rng.standard_normal((D,)).astype(np.float32) * 0.2,
-      rng.standard_normal((D,)).astype(np.float32) * 0.2,
-      rng.standard_normal((D, H * HD)).astype(np.float32) * 0.2,
-      rng.standard_normal((D, Hkv * HD)).astype(np.float32) * 0.2,
-      rng.standard_normal((D, Hkv * HD)).astype(np.float32) * 0.2,
-      rng.standard_normal((H * HD, D)).astype(np.float32) * 0.2,
-      rng.standard_normal((D, FF)).astype(np.float32) * 0.2,
-      rng.standard_normal((FF, D)).astype(np.float32) * 0.2,
-      rng.standard_normal((D, FF)).astype(np.float32) * 0.2,
-    ]
-    def llama_block(x, nw1, nw2, wq, wk, wv, wo, w1, w2, w3, cos, sin, kc=None, vc=None):
-      S = x.shape[1]
-      def rms(t, w): return t * (t.pow(2).mean(-1, keepdim=True) + 1e-5).rsqrt() * w
-      def rope(t):
-        t1, t2 = t[..., :HD//2], t[..., HD//2:]
-        return (t1 * cos - t2 * sin).cat(t1 * sin + t2 * cos, dim=-1)
-      h = rms(x, nw1)
-      q = rope((h @ wq).reshape(1, S, H, HD)).transpose(1, 2)
-      k = rope((h @ wk).reshape(1, S, Hkv, HD)).transpose(1, 2)
-      v = (h @ wv).reshape(1, S, Hkv, HD).transpose(1, 2)
-      if kc is not None:
-        pos = Variable("pos", 0, kc.shape[2] - 1).bind(5)
-        kc[:, :, pos:pos+1, :].assign(k)
-        vc[:, :, pos:pos+1, :].assign(v)
-        k, v = kc, vc
-      k = k.unsqueeze(2).expand(1, Hkv, H // Hkv, -1, HD).reshape(1, H, -1, HD)
-      v = v.unsqueeze(2).expand(1, Hkv, H // Hkv, -1, HD).reshape(1, H, -1, HD)
-      att = (q @ k.transpose(-2, -1)) * (HD ** -0.5)
-      y = (att.softmax(-1) @ v).transpose(1, 2).reshape(1, S, D) @ wo
-      x = x + y
-      h2 = rms(x, nw2)
-      ff = ((h2 @ w1).silu() * (h2 @ w3)) @ w2
-      return [x + ff, kc, vc] if kc is not None else [x + ff]
-
-    # Prefill with non-multiple-of-16 sequence length (S=19)
-    x_pf = rng.standard_normal((1, 19, D)).astype(np.float32) * 0.2
-    cos_pf = rng.standard_normal((1, 19, 1, HD // 2)).astype(np.float32)
-    sin_pf = rng.standard_normal((1, 19, 1, HD // 2)).astype(np.float32)
-    self.check(llama_block, x_pf, *weights, cos_pf, sin_pf, atol=2e-3, rtol=2e-3)
-
-    # Decode (S=1) with symbolic KV-cache update (cache_len=24)
-    x_dc = rng.standard_normal((1, 1, D)).astype(np.float32) * 0.2
-    cos_dc = rng.standard_normal((1, 1, 1, HD // 2)).astype(np.float32)
-    sin_dc = rng.standard_normal((1, 1, 1, HD // 2)).astype(np.float32)
-    kc = rng.standard_normal((1, Hkv, 24, HD)).astype(np.float32) * 0.2
-    vc = rng.standard_normal((1, Hkv, 24, HD)).astype(np.float32) * 0.2
-    self.check(llama_block, x_dc, *weights, cos_dc, sin_dc, kc, vc, atol=2e-3, rtol=2e-3)
+    _mini_llama3_prefill_and_decode(self.check)
 
   def test_mini_mnist_train_step_poisoned(self):
-    rng = np.random.default_rng(10)
-    # Non-multiple-of-16 batch/channel/class dims: BS=20, C1=16, C2=20, classes=10
-    x = rng.standard_normal((20, 1, 14, 14)).astype(np.float32) * 0.5
-    y = rng.integers(0, 10, (20,), dtype=np.int32)
-    w1 = rng.standard_normal((16, 1, 3, 3)).astype(np.float32) * 0.2
-    b1 = rng.standard_normal((16,)).astype(np.float32) * 0.1
-    w2 = rng.standard_normal((20, 16, 3, 3)).astype(np.float32) * 0.2
-    b2 = rng.standard_normal((20,)).astype(np.float32) * 0.1
-    w3 = rng.standard_normal((10, 20 * 2 * 2)).astype(np.float32) * 0.2
-    b3 = rng.standard_normal((10,)).astype(np.float32) * 0.1
-    def train_step(xt, yt, w1t, b1t, w2t, b2t, w3t, b3t):
-      params = [w1t, b1t, w2t, b2t, w3t, b3t]
-      for p in params: p.requires_grad = True
-      h = xt.conv2d(w1t, b1t).relu().max_pool2d((2, 2))
-      h = h.conv2d(w2t, b2t).relu().max_pool2d((2, 2)).flatten(1)
-      logits = h.linear(w3t.T, b3t)
-      loss = logits.sparse_categorical_crossentropy(yt)
-      loss.backward()
-      # SGD update step + grads + loss
-      lr = 0.01
-      return [loss, *(p - p.grad * lr for p in params)]
-    self.check(train_step, x, y, w1, b1, w2, b2, w3, b3, atol=2e-3, rtol=2e-3, training=1)
+    _mini_mnist_train_step(self.check)
 
   def test_full_llama3_and_mnist_lowering_coverage(self):
     def lower_totals(build_fn, training=0):
@@ -383,6 +478,93 @@ class TestTTOps(unittest.TestCase):
     self.assertEqual(mn.get("MATMUL"), 8)
     self.assertEqual(mn.get("SCATTER_STORE", 0), 0)
     self.assertEqual(mn.get("RMW_STORE", 0), 0)
+
+class TestUopSim(unittest.TestCase):
+  def check(self, fn, *arrs, atol=1e-4, rtol=1e-4, training:int=0):
+    refs = _run_cpu_ref(fn, *arrs, training=training)
+    gots = _run_uop_sim(fn, *arrs, physical=False, training=training)
+    self.assertEqual(len(gots), len(refs))
+    for g, r in zip(gots, refs): np.testing.assert_allclose(g, r, atol=atol, rtol=rtol)
+
+  def test_elementwise_and_broadcast_poisoned(self):
+    _elementwise_and_broadcast(self.check)
+
+  def test_int_div_mod_no_trap(self):
+    _int_div_mod_no_trap(self.check)
+
+  def test_reductions_and_softmax_poisoned(self):
+    _reductions_and_softmax(self.check)
+
+  def test_matmuls_and_decode_matvec_poisoned(self):
+    _matmuls_and_decode_matvec(self.check)
+
+  def test_swiglu_dual_contraction_and_rmsnorm(self):
+    _swiglu_dual_contraction_and_rmsnorm(self.check)
+
+  def test_rope_attention_poisoned(self):
+    _rope_attention(self.check)
+
+  def test_slice_assign_rmw_scatter_and_kv_cache(self):
+    _slice_assign_rmw_scatter_and_kv_cache(self.check)
+
+  def test_embedding_lookup_gather(self):
+    _embedding_lookup_gather(self.check)
+
+  def test_conv_bn_pool_backward_poisoned(self):
+    _conv_bn_pool_backward(self.check)
+
+  def test_mini_llama3_prefill_and_decode_poisoned(self):
+    _mini_llama3_prefill_and_decode(self.check)
+
+  def test_mini_mnist_train_step_poisoned(self):
+    _mini_mnist_train_step(self.check)
+
+  def test_masked_access_and_bounds(self):
+    r = UOp.range(4, 0, AxisType.UPCAST)
+    src, dst = UOp.param(0, dtypes.int, 2), UOp.param(1, dtypes.int, 4)
+    bufs = {0: np.array([5, 9], np.int32), 1: np.full(4, -1, np.int32)}
+    off = (r - 1).valid((r > 0) & (r < 3))
+    eval_uop_sink(dst.index(r).store(src.index(off)).end(r).sink(), bufs, {})
+    np.testing.assert_array_equal(bufs[1], [0, 5, 9, 0])
+    eval_uop_sink(dst.index(off).store(7).end(r).sink(), bufs, {})
+    np.testing.assert_array_equal(bufs[1], [7, 7, 9, 0])
+    for off in (-1, 2):
+      with self.assertRaisesRegex(AssertionError, "PARAM 0 OOB"):
+        eval_uop_sink(dst.index(0).store(src.index(off)).sink(), bufs, {})
+      with self.assertRaisesRegex(AssertionError, "PARAM 0 OOB"):
+        eval_uop_sink(src.index(off).store(0).sink(), bufs, {})
+
+  def test_racing_writes_and_store_order(self):
+    r = UOp.range(4, 0, AxisType.GLOBAL)
+    p, q = UOp.param(0, dtypes.int, 1), UOp.param(1, dtypes.int, 1)
+    bufs = {0: np.zeros(1, np.int32), 1: np.zeros(1, np.int32)}
+    dest = p.index(0)
+    with self.assertRaisesRegex(AssertionError, "racing writes"):
+      eval_uop_sink(dest.store(r.cast(dtypes.int)).end(r).sink(), bufs, {})
+    first = dest.store(dest + 1)
+    eval_uop_sink(first.sink(dest.store(2)), bufs, {})
+    np.testing.assert_array_equal(bufs[0], [2])
+    with self.assertRaisesRegex(NotImplementedError, "after STORE"):
+      eval_uop_sink(first.sink(q.index(0).store(dest)), bufs, {})
+
+  def test_empty_and_broadcast_reductions(self):
+    dst, out = UOp.param(0, dtypes.int, 3), np.empty(3, np.int32)
+    i, j = UOp.range(3, 0, AxisType.GLOBAL), UOp.range(2, 1, AxisType.UPCAST)
+    for n in (0, 3):
+      k = UOp.range(n, 2)
+      for op, expected in [(Ops.ADD, [0, 6, 12]), (Ops.MUL, [0, 1, 64]), (Ops.MAX, [0, 1, 2])]:
+        val = i.cast(dtypes.int).reduce(j, k, arg=op)
+        eval_uop_sink(dst.index(i).store(val).end(i).sink(), {0: out}, {})
+        identity = {Ops.ADD: 0, Ops.MUL: 1, Ops.MAX: np.iinfo(np.int32).min}[op]
+        np.testing.assert_array_equal(out, expected if n else [identity] * 3)
+
+    eval_uop_sink(dst.index(0).store(-1).end(UOp.range(0, 0)).sink(), {0: out}, {})
+    np.testing.assert_array_equal(out, [0, 1, 2])
+
+  def test_unsupported_uops(self):
+    for u in (UOp.range(Variable("n", 1, 5), 0), UOp.stack(UOp.const(1), UOp.const(2)), UOp(Ops.BACKEDGE)):
+      with self.subTest(op=u.op), self.assertRaisesRegex(NotImplementedError, f"eval_uop_sink: {u.op}"):
+        eval_uop_sink(u.sink(), {}, {})
 
 if __name__ == "__main__":
   unittest.main()

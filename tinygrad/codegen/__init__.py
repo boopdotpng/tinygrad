@@ -28,7 +28,7 @@ from tinygrad.codegen.simplify import pm_simplify_ranges, pm_flatten_range, pm_s
 from tinygrad.codegen.simplify import pm_reduce_simplify
 from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
-from tinygrad.codegen.tile import dev_tile_shape
+from tinygrad.codegen.tile import dev_tile_shape, apply_tile_layout
 from tinygrad.codegen.indexing import _stack_select
 from tinygrad.codegen.late.linearizer import add_control_flow, pm_split_ends, linearize
 from tinygrad.codegen.late.coalesce import indexing_simplify, memory_coalescing, pm_simplify_add_image
@@ -94,9 +94,42 @@ def broadcast_and_devec_wmma(b:UOp):
     src.append(b.replace(src=tuple([x.index(*idx) for x in src_expanded])))
   return UOp.stack(*src).reshape(b.shape)
 
+def flatten_wmma_upcast(sink:UOp) -> UOp:
+  """For tile renderers (`devectorize=False`), collapse WMMA's binary bit-ranges into 2D (M,K), (K,N), (M,N) UPCAST ranges
+  so WMMA flows through standard reduce, load, symbolic, dtype-decomp, and gate lowering unchanged."""
+  if not sink.op_in_backward_slice_with_self(Ops.WMMA): return sink
+  nodes = list(sink.toposort())
+  uid = itertools.count(max((r.axis_id[0] for r in nodes if r.op is Ops.RANGE), default=-1) + 1)
+  ranges = {r.arg: r for r in nodes if r.op is Ops.RANGE}
+  subs: dict[UOp, UOp] = {}
+  for w in (u for u in nodes if u.op is Ops.WMMA and u.arg[3] is not None):
+    (N, M, K), _, threads, (af, bf, cf) = w.arg
+    assert threads == 1, "devectorize=False WMMA requires single-thread (tile) tensor core"
+    def make_2d(f, rows:int, cols:int):
+      axes = [r for r, n in f if n > 1]
+      r_hi, r_lo = UOp.range(rows, next(uid), AxisType.UPCAST), UOp.range(cols, next(uid), AxisType.UPCAST)
+      lo_bits = cols.bit_length() - 1
+      bmap = {ranges[r]: ((r_lo // (1 << i)) % 2 if i < lo_bits else (r_hi // (1 << (i - lo_bits))) % 2)
+              for i, r in enumerate(reversed(axes)) if r in ranges}
+      return (r_hi, r_lo), bmap
+    (m_a, k_a), sub_a = make_2d(af, M, K)
+    (k_b, n_b), sub_b = make_2d(bf, K, N)
+    (m_c, n_c), sub_c = make_2d(cf, M, N)
+    acc = w.src[2]
+    if acc.op is Ops.STACK and all_same(acc.src): new_c = acc.src[0].after(m_c, n_c)
+    else:
+      new_c = acc.substitute(sub_c)
+      if m_c not in new_c.ranges or n_c not in new_c.ranges: new_c = new_c.after(m_c, n_c)
+    new_arg = (*w.arg[:3], (((m_a.arg, M), (k_a.arg, K)), ((k_b.arg, K), (n_b.arg, N)), ((m_c.arg, M), (n_c.arg, N))))
+    subs[w] = w.replace(src=(w.src[0].substitute(sub_a), w.src[1].substitute(sub_b), new_c), arg=new_arg)
+    subs.update(sub_c)
+  return sink.substitute(subs, extra_pm=pm_flatten_range) if subs else sink
+
 pm_wmma_add = PatternMatcher([
   (UPat(Ops.WMMA, name="wmma") + UPat.var("add"),
-   lambda add, wmma: UOp(wmma.op, src=(wmma.src[0], wmma.src[1], wmma.src[2]+add), arg=wmma.arg)),
+   lambda add, wmma: UOp(wmma.op, src=(wmma.src[0], wmma.src[1],
+     add if wmma.src[2].op is Ops.AFTER and wmma.src[2].src[0].vmin == wmma.src[2].src[0].vmax == 0
+            and all(r in add.ranges for r in wmma.src[2].src[1:]) else wmma.src[2]+add), arg=wmma.arg)),
   # push permute/reshape to the other side of the add
   (UPat(Ops.PERMUTE, src=(UPat(Ops.WMMA, name="wmma"), UPat()), name="permute") + UPat.var("add"),
     lambda wmma,permute,add: (wmma + add.permute(argsort(permute.marg))).permute(permute.marg)),
@@ -285,6 +318,9 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
     # collapse loads reduce (indexing by a tensor)
     sink = graph_rewrite(sink, pm_load_collapse, ctx=ren, name="load collapse")
 
+    # lower first-class buffer tile layouts (unravel -> pad tiled ranges -> physical tile index)
+    sink = apply_tile_layout(sink, pad=True)
+
     # split ranges
     sink = graph_rewrite(sink, pm_split_ranges+pm_flatten_range, init_ctx=dict, name="split ranges")
 
@@ -296,6 +332,8 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
 
     # do postrange optimization, BEAM or hand_coded_optimizations
     sink = apply_opts(sink, ren, beam=ast.arg.beam)
+  else:
+    sink = apply_tile_layout(sink, pad=False)
 
   # ** expander (expand_rewrite) **
   # reduce_unparented: a REDUCE whose src folded to a CONST (e.g. x*0) has no parented ranges, collapse it before the expander
@@ -304,20 +342,23 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
   # expand
   if ren.devectorize:
     sink = graph_rewrite(sink, expander, ctx=build_range_map(sink), name="expander")
+  else:
+    sink = flatten_wmma_upcast(sink)
+    sink = graph_rewrite(sink, pm_reduce_simplify, name="collapse index reductions")
 
-    slots = itertools.count(max([u.arg.slot+1 for u in sink.toposort() if u.op in {Ops.ALLOC, Ops.BUFFER}], default=0))
+  slots = itertools.count(max([u.arg.slot+1 for u in sink.toposort() if u.op in {Ops.ALLOC, Ops.BUFFER}], default=0))
 
-    # remove reduce
-    sink = graph_rewrite(sink, mop_cleanup+pm_reduce_local, ctx=slots, name="remove reduces")
+  # remove reduce
+  sink = graph_rewrite(sink, mop_cleanup+pm_reduce_local, ctx=slots, name="remove reduces")
 
-    # add locals
-    sink = graph_rewrite(sink, pm_add_local_buffers, ctx=slots, name="add local buffers")
+  # add locals
+  sink = graph_rewrite(sink, pm_add_local_buffers, ctx=slots, name="add local buffers")
 
-    # group GPU dimensions early so their index arithmetic goes through normal lowering
-    sink = graph_rewrite(sink, pm_group_gpudims, ctx=ren, name="group gpudims", walk=True)
+  # group GPU dimensions early so their index arithmetic goes through normal lowering
+  sink = graph_rewrite(sink, pm_group_gpudims, ctx=ren, name="group gpudims", walk=True)
 
-    # **** optimizations are done, now we lower to actual code ****
-
+  # **** optimizations are done, now we lower to actual code ****
+  if ren.devectorize:
     sink = graph_rewrite(sink, symbolic_simple+pm_expand_broadcast+pm_add_loads, name="*** expand broadcast / add loads")
 
     # devectorize
@@ -332,17 +373,6 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
     loaded, stored = [{u.src[0].buf_uop for u in sink.backward_slice if u.op is op} for op in (Ops.LOAD, Ops.STORE)]
     sink = graph_rewrite(sink, pm_simplify_add_image, name="add images", ctx=({}, ren, loaded & stored), bottom_up=True)
   else:
-    if sink.op_in_backward_slice_with_self(Ops.WMMA):
-      from tinygrad.renderer.tt.wmma import lower_fragments
-      # Automatic TC selection can also match compound reductions outside the native matrix kernel contract.
-      if (lowered:=lower_fragments(sink,automatic=bool(USE_TC) and optimize and not ast.arg.applied_opts and ast.arg.opts_to_apply is None)) is None:
-        with Context(TC=0): return full_rewrite_to_sink(ast,ren,optimize)
-      sink = lowered
-    sink = graph_rewrite(sink, pm_reduce_simplify, name="collapse index reductions")
-    slots = itertools.count(max([u.arg.slot+1 for u in sink.toposort() if u.op in {Ops.ALLOC, Ops.BUFFER}], default=0))
-    sink = graph_rewrite(sink, mop_cleanup+pm_reduce_local, ctx=slots, name="remove reduces")
-    sink = graph_rewrite(sink, pm_add_local_buffers, ctx=slots, name="add local buffers")
-    sink = graph_rewrite(sink, pm_group_gpudims, ctx=ren, name="group gpudims", walk=True)
     sink = graph_rewrite(sink, symbolic_simple+pm_scalar_reshape+pm_add_loads, name="add loads")
 
   # extra symbolic before decomp. crashes without this?
@@ -519,7 +549,9 @@ def do_to_program(ast:UOp, renderer:Renderer) -> UOp:
     if isinstance(renderer, ISARenderer):
       slots = itertools.count(min([0]+[u.arg.slot for u in full_sink.toposort() if u.op is Ops.BUFFER])-1, -1)
       full_sink = graph_rewrite(full_sink, renderer.pre_isel_matcher, ctx=slots, name="pre instruction selection", bottom_up=True)
-      full_sink = graph_rewrite(full_sink, renderer.isel_matcher, name="instruction selection", bottom_up=True)
+      kernel_sink, full_sink = full_sink, graph_rewrite(full_sink, renderer.isel_matcher, name="instruction selection", bottom_up=True)
+      # do not remove or change: refuse pathological lowerings at compile time instead of discovering them on hardware
+      renderer.check_budget(kernel_sink, full_sink)
     prg = UOp(Ops.PROGRAM, src=(full_sink,), arg=prog_info)
   else: raise RuntimeError(f"can't call to_program on {ast.op}")
   if not isinstance(prg.arg, ProgramInfo): prg = prg.replace(arg=ProgramInfo.from_sink(prg.src[0], renderer.target))
@@ -674,6 +706,7 @@ def assert_all_same_devices(ast:UOp):
 
 def copy_kernel_to_store(call:UOp, dst:UOp, src:UOp, n:UOp, r:UOp|None=None):
   if dst.device == src.device and not dst.on_disk(): return None
+  if dst.arg.tile != src.arg.tile: return None
   return call.replace(src=(dst.store(src),) + call.src[1:])
 
 def simplify_copy_kernel(call:UOp, ast:UOp, dst:UOp, src:UOp):
@@ -715,7 +748,7 @@ def contiguous_mops_to_view(ctx:tuple[dict[UOp, int], set[UOp]]|None, c:UOp, src
     if (view := contiguous_mops_to_view(ctx, unshard.src[0], unshard.src[0])) is None: return None
     view = view.unshard(unshard.arg, unshard.src[1:])
   elif buf.op in {Ops.BUFFER, Ops.EXTERN} and (cv := src.contiguous_view()) is not None and cv[0].op in {Ops.BUFFER, Ops.EXTERN} \
-       and dev_tile_shape(cv[0].device) is None:
+       and cv[0].arg.tile is None and dev_tile_shape(cv[0].device) is None:
     buf, offset = cv
     view = buf[offset:offset + src.max_numel() * src.element_size() // buf.element_size()].bitcast(src.dtype)
     if ctx is not None: ctx[0].setdefault(view, len(ctx[0]))

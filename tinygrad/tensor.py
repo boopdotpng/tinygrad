@@ -11,7 +11,7 @@ from tinygrad.uop.ops import UOp, Ops, Variable, ConstLike, PatternMatcher, UPat
 from tinygrad.uop.ops import KernelInfo, AxisType
 from tinygrad.mixin import Mixin
 from tinygrad.codegen import create_linear, contiguous_mops_to_view
-from tinygrad.codegen.tile import dev_tile_shape, tiled_dims, untile, tile_val, is_tiled_buf
+from tinygrad.codegen.tile import dev_tile_shape, choose_tile_layout
 from tinygrad.engine.realize import run_linear, capturing, link_linear
 from tinygrad.codegen.compile import compile_linear, get_targets
 from tinygrad.device import Buffer
@@ -207,26 +207,22 @@ class Tensor(Mixin):
     tensor_map:dict[UOp, UOp] = {}
     for x in sink.toposort():
       u = x.replace(src=tuple(tensor_map.get(s, s) for s in x.src))
-      if x.op is Ops.ALLOC and (x.arg.bind_on_realize or x in bases): u = UOp.new_buffer(x.device, x.max_numel(), x.dtype)
+      if x.op is Ops.ALLOC and (x.arg.bind_on_realize or x in bases):
+        u = UOp.new_buffer(x.device, x.max_numel(), x.dtype, tile=x.arg.tile)
       elif x in bases and u.needs_storage():
         # unwrap the rebuilt output to the compute; a STAGE means a contiguous view was requested
         src, contiguous = u, False
         while src.op in {Ops.STAGE, Ops.DETACH, Ops.CONTIGUOUS_BACKWARD}:
           contiguous |= src.op is Ops.STAGE
           src = src.src[0]
-        if src.is_virtual or src.on_disk() or 0 in src.shape or src.has_buffer_identity(after_ok=True) or is_tiled_buf(src, after_ok=True): u = src
+        if src.is_virtual or src.on_disk() or 0 in src.shape or src.has_buffer_identity(after_ok=True): u = src
         elif src.op is Ops.AFTER and (src.src[1].op is Ops.STORE or (not contiguous and src.storage_base.has_buffer_identity())): u = src
         elif contiguous and (view := contiguous_mops_to_view(None, u, src)) is not None: u = view
         else:  # allocate fresh storage and store the compute into it
-          if (ts := dev_tile_shape(src.device)) is not None and (td := tiled_dims(src.max_shard_shape, ts)) is not None:
-            buf = UOp.new_buffer(src.device, prod(td[1]), src.dtype).reshape(td[1])
-            view = untile(buf, src.max_shard_shape, ts).shrink_to(src.shard_shape)
-            if isinstance(src.device, tuple) and src.axis is not None: view = view.unshard(src.axis)
-            u = view.after(buf.store(tile_val(src.pad_to(src.max_shard_shape), ts)))
-          else:
-            buf = UOp.new_buffer(src.device, prod(src.max_shard_shape), src.dtype).reshape(src.max_shard_shape).shrink_to(src.shard_shape)
-            if isinstance(src.device, tuple) and src.axis is not None: buf = buf.unshard(src.axis)
-            u = buf.after(buf.store(src))
+          tl = choose_tile_layout(src.max_shard_shape, src.device)
+          buf = UOp.new_buffer(src.device, prod(src.max_shard_shape), src.dtype, tile=tl).reshape(src.max_shard_shape).shrink_to(src.shard_shape)
+          if isinstance(src.device, tuple) and src.axis is not None: buf = buf.unshard(src.axis)
+          u = buf.after(buf.store(src))
       if u is not x: tensor_map[x] = u
 
     sink = tensor_map.get(sink, sink)
@@ -342,7 +338,7 @@ class Tensor(Mixin):
       raise JitError("cannot access tensor data during JIT capture, the value will be baked in")
     x = self.contiguous()
     if self.uop.device is None or isinstance(self.device, tuple): x = x.clone("CPU")
-    elif (ts := dev_tile_shape(x.device)) is not None and tiled_dims(x.shape, ts) is not None:
+    elif dev_tile_shape(x.device) is not None or (x.uop.storage_base.op in GroupOp.Defines and x.uop.storage_base.arg.tile is not None):
       x = x.clone("PYTHON" if dev_tile_shape("CPU") is not None else "CPU")
     return cast(Buffer, x.realize().uop.buffer).ensure_allocated()
 

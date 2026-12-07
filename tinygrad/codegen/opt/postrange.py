@@ -170,16 +170,41 @@ class Scheduler:
         while u.op is Ops.WHERE and (u.src[2].op is Ops.CONST or (u.src[2].op is Ops.CAST and u.src[2].src[0].op is Ops.CONST)) and u.src[2].val == 0:
           gate, u = (u.src[0] if gate is None else gate & u.src[0]), u.src[1]
         return gate, u if u.op is not Ops.CAST else u.src[0]
-      _, mul = peel_where(reduceop.src[0])
+      gate, mul = peel_where(reduceop.src[0])
       if mul.op is not Ops.MUL: return None
       in0, in1 = mul.src
+      if not self.ren.devectorize:
+        def _is_int_cond(c:UOp) -> bool:
+          return not c.op_in_backward_slice_with_self(Ops.INDEX) and not any(x.dtype in dtypes.floats for x in c.toposort())
+        def _is_mem_src(u:UOp) -> bool:
+          while True:
+            if u.op is Ops.CAST and u.src[0].dtype is dtypes.float32 and u.dtype in (dtypes.float16, dtypes.bfloat16): u = u.src[0]
+            elif u.op is Ops.WHERE and u.src[2].vmin == u.src[2].vmax == 0 and _is_int_cond(u.src[0]): u = u.src[1]
+            else: break
+          return u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and not u.src[1].op_in_backward_slice_with_self(Ops.INDEX)
+        if len(self.reduceops) != 1 or sum(u.op is Ops.STORE for u in self.ast.toposort()) != 1 or \
+           (gate is not None and not _is_int_cond(gate)) or not (_is_mem_src(in0) and _is_mem_src(in1)):
+          return None
       for tc in self.ren.tensor_cores if tc_select == -1 else [self.ren.tensor_cores[tc_select]]:
-        if self.ren.target.device in ("CUDA", "NV") and tc.dtype_in == dtypes.float and not ALLOW_TF32 and self.ren.devectorize: continue
+        if self.ren.target.device in ("CUDA", "NV") and tc.dtype_in == dtypes.float and not ALLOW_TF32: continue
         if tc.dtype_in == in0.dtype and tc.dtype_in == in1.dtype and tc.dtype_out == reduceop.dtype:
           # tensor cores have three ranges. X, Y, and REDUCE
-          in0_ranges = sorted([u for u in in0.ranges if u not in in1.ranges], key=lambda x: x.arg, reverse=True)
-          in1_ranges = sorted([u for u in in1.ranges if u not in in0.ranges], key=lambda x: x.arg, reverse=True)
-          red_ranges = sorted(reduceop.src[1:], key=lambda x: x.arg, reverse=True)
+          def _tile_inner(u:UOp, r:UOp) -> bool:
+            if self.ren.devectorize: return False
+            while u.op in (Ops.CAST, Ops.WHERE): u = u.src[1] if u.op is Ops.WHERE else u.src[0]
+            if u.op is not Ops.INDEX: return False
+            for t in u.src[1].get_idx().split_uop(Ops.ADD):
+              if t is r: return True
+              if t.op is Ops.MUL and len(t.src) == 2 and ((t.src[0] is r and t.src[1].op is Ops.CONST and int(t.src[1].arg) < 256) or
+                 (t.src[1] is r and t.src[0].op is Ops.CONST and int(t.src[0].arg) < 256)): return True
+            return False
+          in0_ranges = sorted([u for u in in0.ranges if u not in in1.ranges],
+                              key=lambda x: (not self.ren.devectorize and (x.vmax+1) % tc.dims[1] == 0, _tile_inner(in0, x), x.arg), reverse=True)
+          in1_ranges = sorted([u for u in in1.ranges if u not in in0.ranges],
+                              key=lambda x: (not self.ren.devectorize and (x.vmax+1) % tc.dims[0] == 0, _tile_inner(in1, x), x.arg), reverse=True)
+          red_ranges = sorted(reduceop.src[1:],
+                              key=lambda x: (not self.ren.devectorize and (x.vmax+1) % tc.dims[2] == 0,
+                                             _tile_inner(in0, x) or _tile_inner(in1, x), x.arg), reverse=True)
           if DEBUG >= 3:
             print(f"TC({axis}): {[(x.axis_id,x.vmax+1) for x in in0_ranges]}",
                               f"{[(x.axis_id,x.vmax+1) for x in in1_ranges]} {[(x.axis_id,x.vmax+1) for x in red_ranges]}")

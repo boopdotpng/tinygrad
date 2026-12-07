@@ -28,12 +28,21 @@ def pack_program(code:dict[str, bytes], ctrl_bytes:int=0) -> bytes:
 class Role:
   name: str
   ctrl_bytes: int
+  grid_2d: bool = False
 
 def split_threefry(counter:UOp, key:UOp) -> UOp:
   from tinygrad.renderer.tt.sfpu import SFPUOps
   halves = tuple(w.cast(dtypes.uint32) for x in (counter, key) for w in (x, x >> 32))
   lo, hi = (UOp.ins(op, halves, dtypes.uint32).cast(dtypes.uint64) for op in (SFPUOps.THREEFRY_LO, SFPUOps.THREEFRY_HI))
   return lo | (hi << 32)
+
+def _lower_tt_sink(sink:UOp) -> UOp|None:
+  if sink.src and all(u.op is Ops.CALL and u.body.op is Ops.NATIVE and isinstance(u.body.arg.code, Role) for u in sink.src): return None
+  if all(u.op is Ops.CALL and u.body.op is Ops.NATIVE for u in sink.src): return None
+  from tinygrad.renderer.tt.lower import stage_kernel
+  grid_2d = any(u.op is Ops.SPECIAL and u.arg == "gidx1" for u in sink.toposort())
+  roles, ctrl_bytes = stage_kernel(sink)
+  return UOp(Ops.SINK, src=tuple(UOp.ins(Role(role, ctrl_bytes, grid_2d), body.src, dtypes.void) for role, body in roles.items()), arg=sink.arg)
 
 class TTCompiler(Compiler): # TT programs are assembled by the renderer; this only reads them back
   def disassemble(self, lib:bytes):
@@ -44,6 +53,7 @@ class TTRenderer(ISARenderer):
   device = "TT"
   tensor_cores = tc.tt_bh
   devectorize = False
+  supports_float_index = False
   has_local = False
   global_max = (138, 10, 1)
   code_for_op = {x: lambda: None for x in (
@@ -51,20 +61,29 @@ class TTRenderer(ISARenderer):
     Ops.THREEFRY, Ops.CMPLT, Ops.CMPEQ, Ops.CMPNE, Ops.AND, Ops.OR, Ops.XOR, Ops.SHL, Ops.SHR, Ops.TRUNCDIV, Ops.TRUNCMOD,
   )}
   pre_dtype_matcher = PatternMatcher([(UPat(Ops.THREEFRY, src=(UPat.var("counter"), UPat.var("key"))), split_threefry)])
-  pre_isel_matcher = isel_matcher = PatternMatcher([])
+  pre_isel_matcher = PatternMatcher([
+    (UPat(Ops.LOAD, src=(UPat.var("ptr"), UPat.var("alt"), UPat.var("gate"))),
+     lambda ptr, alt, gate: gate.where(ptr.load(alt.const_like(0), gate), alt) if alt.op is not Ops.CONST and
+     not (alt.op is Ops.CAST and alt.src[0].op is Ops.CONST) else None),
+  ])
+  isel_matcher = PatternMatcher([(UPat(Ops.SINK, name="sink"), _lower_tt_sink)])
   compiler = TTCompiler()
 
   def supported_dtypes(self) -> set[DType]:
     return super().supported_dtypes() - {dtypes.float64, dtypes.int64, dtypes.uint64, *dtypes.fp8s}
 
+  def check_budget(self, kernel:UOp, lowered:UOp) -> None:
+    from tinygrad.renderer.tt.budget import check_budget
+    check_budget(kernel, lowered)
+
   def linearize(self, sink:UOp) -> list[UOp]:
-    from tinygrad.renderer.tt.lower import stage_kernel
     from tinygrad.renderer.tt.rv32 import RV32Renderer
-    if all(u.op is Ops.CALL and u.body.op is Ops.NATIVE for u in sink.src): return list(sink.src)
-    roles, ctrl_bytes = stage_kernel(sink)
+    if all(u.op is Ops.CALL and u.body.op is Ops.NATIVE and not isinstance(u.body.arg.code, Role) for u in sink.src): return list(sink.src)
+    if not all(u.op is Ops.CALL and u.body.op is Ops.NATIVE and isinstance(u.body.arg.code, Role) for u in sink.src):
+      if (lowered := _lower_tt_sink(sink)) is not None: sink = lowered
     rv = RV32Renderer(self.target)
-    grid_2d = any(u.op is Ops.SPECIAL and u.arg == "gidx1" for u in sink.toposort())
-    return [ins for role, body in roles.items() for ins in (UOp.ins(Role(role, ctrl_bytes), (), dtypes.void), *rv.lower_role(body, grid_2d))]
+    return [ins for u in sink.src for r in (u.body.arg.code,)
+            for ins in (UOp.ins(Role(r.name, r.ctrl_bytes), (), dtypes.void), *rv.lower_role(UOp.sink(*u.src_without_body), r.grid_2d))]
 
   def asm(self, prg:UOp, lin:UOp) -> bytes:
     from tinygrad.renderer.tt.rv32 import RV32Renderer

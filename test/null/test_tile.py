@@ -1,39 +1,45 @@
 import unittest
 from unittest.mock import patch
 import numpy as np
-from tinygrad import Device, Tensor, TinyJit, dtypes
+from tinygrad import Device, Tensor, TinyJit, dtypes, nn
 from tinygrad.codegen.opt.postrange import apply_opts
 from tinygrad.codegen.simplify import pm_flatten_range, pm_simplify_ranges, pm_split_ranges, pm_load_collapse
-from tinygrad.codegen.tile import tiled_dims
+from tinygrad.codegen.tile import default_tile_layout, tiled_dims, apply_tile_layout
 from tinygrad.helpers import Context, Target
 from tinygrad.renderer.tt import TTRenderer
 from tinygrad.runtime import ops_python
-from tinygrad.uop.ops import Ops, graph_rewrite
+from tinygrad.uop.ops import AxisType, Ops, graph_rewrite
 from tinygrad.uop.symbolic import sym
 
 def _read_tiled(t:Tensor, ts:tuple[int, int]=(8, 16)) -> np.ndarray:
   shape = t.shape
-  td = tiled_dims(shape, ts)
+  tl = t.uop.storage_base.arg.tile if t.uop.storage_base.op in (Ops.BUFFER, Ops.ALLOC, Ops.PARAM) else default_tile_layout(shape, ts)
   raw = np.frombuffer(t.uop.storage_base.buffer.as_memoryview(), dtype=np.float32)
-  if td is None: return raw.reshape(shape).copy()
-  padded, pshape = td
-  arr = raw.reshape(pshape)
-  if len(shape) == 1: return arr.reshape(padded)[:shape[0]].copy()
-  nb = len(shape) - 2
+  if tl is None: return raw.reshape(shape).copy()
+  nb = len(tl.phys_shape) - 4
   perm = (*range(nb), nb, nb + 2, nb + 1, nb + 3)
-  return arr.transpose(perm).reshape(padded)[(..., slice(0, shape[-2]), slice(0, shape[-1]))].copy()
+  valid = tuple(slice(n) for n in tl.view_shape)
+  arr = raw.reshape(tl.phys_shape).transpose(perm).reshape(tl.padded_view)[valid]
+  if tl.perm:
+    pshape = tuple(tl.logical_shape[i] for i in tl.perm)
+    arr = arr.reshape(pshape).transpose(tuple(np.argsort(tl.perm)))
+  return arr.reshape(shape).copy()
 
 class TestTiledStorage(unittest.TestCase):
   def test_kernel_structure_null(self):
     NullDev = Device.get_class("NULL")
+    def lower_sink(s):
+      s = apply_tile_layout(s, pad=True)
+      s = graph_rewrite(s, pm_split_ranges+pm_flatten_range, init_ctx=dict)
+      return graph_rewrite(s, sym+pm_flatten_range)
     with patch.object(NullDev, "tile_shape", (8, 16)):
       a = Tensor.empty(77, 1000, device="NULL").realize()
       b = Tensor.empty(77, 1000, device="NULL").realize()
-      self.assertEqual(a.uop.storage_base.max_numel(), 10 * 63 * 8 * 16)
+      self.assertEqual(a.uop.storage_base.storage_numel(), 10 * 63 * 8 * 16)
 
       # Elementwise add on odd shape [77, 1000]: zero masks, zero div/mod, identical to [80, 1008]
       lin = (a + b).schedule_linear()
-      sinks = [c.src[0] for c in lin.src if c.src[0].op is Ops.SINK]
+      sinks = [lower_sink(c.src[0]) for c in lin.src if c.src[0].op is Ops.SINK]
       self.assertEqual(len(sinks), 1)
       self.assertEqual(sum(1 for u in sinks[0].toposort() if u.op is Ops.WHERE), 0)
       self.assertEqual(sum(1 for u in sinks[0].toposort() if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD)), 0)
@@ -42,7 +48,7 @@ class TestTiledStorage(unittest.TestCase):
       x = Tensor.empty(77, 300, device="NULL").realize()
       w = Tensor.empty(300, 200, device="NULL").realize()
       lin = (x @ w).schedule_linear()
-      sinks = [c.src[0] for c in lin.src if c.src[0].op is Ops.SINK]
+      sinks = [lower_sink(c.src[0]) for c in lin.src if c.src[0].op is Ops.SINK]
       self.assertEqual(len(sinks), 1)
       cmps = [u for u in sinks[0].toposort() if u.op is Ops.CMPLT]
       self.assertEqual(len(cmps), 1)
@@ -50,14 +56,124 @@ class TestTiledStorage(unittest.TestCase):
 
       # Softmax [77, 1000]: final normalize kernel has zero masks and zero div/mod
       lin = a.softmax(-1).schedule_linear()
-      sinks = [c.src[0] for c in lin.src if c.src[0].op is Ops.SINK]
+      sinks = [lower_sink(c.src[0]) for c in lin.src if c.src[0].op is Ops.SINK]
       self.assertEqual(len(sinks), 3)
       self.assertEqual(sum(1 for u in sinks[-1].toposort() if u.op is Ops.WHERE), 0)
       self.assertEqual(sum(1 for u in sinks[-1].toposort() if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD)), 0)
 
       # Decode [2, 4, 1, 77]: H=1 uses r=1 (zero 8x row bloat)
       d = Tensor.empty(2, 4, 1, 77, device="NULL").realize()
-      self.assertEqual(d.uop.storage_base.max_numel(), 2 * 4 * 1 * 5 * 1 * 16)
+      self.assertEqual(d.uop.storage_base.storage_numel(), 2 * 4 * 1 * 5 * 1 * 16)
+
+  def test_layout_policy(self):
+    ts = (16, 16)
+    self.assertEqual(tiled_dims((2, 3), ts)[1], (1, 1, 16, 16))  # keep the compute tile for multi-axis reductions
+    self.assertEqual(tiled_dims((77, 1, 1), ts)[1], (1, 5, 1, 16))
+    self.assertEqual(tiled_dims((2, 4, 1, 77), ts)[1], (2, 4, 1, 5, 1, 16))
+    self.assertEqual(tiled_dims((4, 50, 300), ts), ((4, 64, 304), (4, 4, 19, 16, 16)))
+    self.assertEqual(tiled_dims((4, 77, 300), ts), ((4, 80, 304), (4, 5, 19, 16, 16)))
+    self.assertEqual(tiled_dims((32, 2, 64), ts)[0], (64, 64))
+    self.assertEqual(tiled_dims((512, 1, 32, 20, 20, 5, 5), ts)[1], (512, 2, 625, 16, 16))
+    # Conv weights & small-spatial activations use channels-last TileLayout.perm with 1.00x padding
+    for sh, exp_view, exp_perm in [
+      ((64, 64, 3, 3), (3, 3, 64, 64), (2, 3, 0, 1)),
+      ((32, 1, 5, 5), (5, 5, 1, 32), (2, 3, 1, 0)),
+      ((1, 64, 64, 3, 3), (3, 3, 64, 64), (0, 3, 4, 1, 2)),
+      ((8, 64, 14, 14), (14, 112, 64), (2, 3, 0, 1)),
+    ]:
+      tl = default_tile_layout(sh, ts)
+      self.assertEqual((tl.view_shape, tl.perm), (exp_view, exp_perm))
+      self.assertEqual(tl.phys_numel, tl.logical_numel)
+
+  def test_channels_last_conv_layout(self):
+    # Graph-level spatial layout pass gives large-spatial Conv2d/BatchNorm/MaxPool2d 1.00x padding, 0 div/mod, and WMMA
+    NullDev = Device.get_class("NULL")
+    ren = TTRenderer(Target("TT", arch="p150a"))
+    with patch.object(NullDev, "tile_shape", (16, 16)), Context(DEV="NULL", TRAINING=1):
+      x = Tensor.empty(32, 32, 24, 24).realize()
+      w = Tensor.empty(32, 32, 5, 5).realize()
+      b = Tensor.empty(32).realize()
+      bn = nn.BatchNorm(32)
+      for p in nn.state.get_parameters(bn): p.replace(Tensor.empty(*p.shape)).realize()
+      y = bn(x.conv2d(w, b)).relu().max_pool2d((2, 2))
+      lin = y.schedule_linear()
+    sinks = [c.src[0] for c in lin.src if c.src[0].op is Ops.SINK]
+    # Intermediate (32, 32, 20, 20) ALLOCs must get channels-last HWBC (20, 20, 32, 32) = 1.00x padding (not 2.56x!)
+    p20 = [p.arg.tile for s in sinks for p in s.toposort() if p.op is Ops.PARAM and p.arg.tile and p.arg.tile.logical_shape == (32, 32, 20, 20)]
+    self.assertTrue(len(p20) > 0 and all(tl.view_shape == (20, 20, 32, 32) and tl.perm == (2, 3, 0, 1) for tl in p20))
+    # First kernel (Conv2d) must hit WMMA with 0 div/mod
+    ast = apply_tile_layout(graph_rewrite(sinks[0], pm_load_collapse), pad=True)
+    ast = graph_rewrite(ast, pm_split_ranges+pm_flatten_range, init_ctx=dict)
+    ast = graph_rewrite(ast, sym+pm_flatten_range)
+    ast = graph_rewrite(ast, pm_flatten_range+pm_simplify_ranges, init_ctx=dict)
+    opt = apply_opts(ast, ren)
+    self.assertTrue(any(u.op is Ops.WMMA for u in opt.toposort()))
+    # Every kernel after Conv2d (BatchNorm + ReLU + MaxPool2d) must have 0 div/mod
+    for s in sinks[1:]:
+      a = apply_tile_layout(graph_rewrite(s, pm_load_collapse), pad=True)
+      a = graph_rewrite(a, pm_split_ranges+pm_flatten_range, init_ctx=dict)
+      a = graph_rewrite(a, sym+pm_flatten_range)
+      a = graph_rewrite(a, pm_flatten_range+pm_simplify_ranges, init_ctx=dict)
+      o = apply_opts(a, ren)
+      self.assertEqual(sum(1 for u in o.toposort() if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD)), 0)
+
+    # NaN-poisoned execution of odd-shaped (19, 19, 20, 20) Conv2d + BatchNorm + MaxPool2d + backward
+    rng = np.random.default_rng(99)
+    arrs = [rng.standard_normal(sh).astype(np.float32) for sh in ((19, 19, 20, 20), (19, 19, 3, 3), (19,), (19, 19, 10, 10))]
+    def run(ts):
+      with patch.object(Device.get_class("CPU"), "tile_shape", ts), Context(DEV="CPU", TRAINING=1):
+        x_t, w_t, b_t, dy_t = [Tensor(a.copy()).realize() for a in arrs]
+        if ts is not None:
+          for t in (x_t, w_t, b_t, dy_t):
+            tl = t.uop.storage_base.arg.tile
+            nb = len(tl.phys_shape) - 4
+            p = (*range(nb), nb, nb + 2, nb + 1, nb + 3)
+            buf = np.frombuffer(t.uop.storage_base.buffer.as_memoryview(), dtype=np.float32).reshape(tl.phys_shape)
+            unp = buf.transpose(p).reshape(tl.padded_view).copy()
+            mask = np.zeros(tl.padded_view, dtype=bool); mask[tuple(slice(0, d) for d in tl.view_shape)] = True
+            unp[~mask] = np.nan
+            *bs, rt, ct, r, tc = tl.phys_shape
+            buf[:] = unp.reshape((*bs, rt, r, ct, tc)).transpose(p)
+        x_t.requires_grad = w_t.requires_grad = True
+        bn_t = nn.BatchNorm(19)
+        y_t = bn_t(x_t.conv2d(w_t, b_t, padding=1)).relu().max_pool2d((2, 2))
+        (y_t * dy_t).sum().backward()
+        outs = [y_t, x_t.grad, w_t.grad, bn_t.weight.grad, bn_t.bias.grad]
+        Tensor.realize(*outs)
+        return [o.numpy().copy() for o in outs]
+    for g, r in zip(run((16, 16)), run(None)):
+      np.testing.assert_allclose(g, r, atol=2e-3, rtol=2e-3)
+
+  def test_grouped_matmul_poisoned_padding(self):
+    rng = np.random.default_rng(5)
+    a, b = [rng.standard_normal(shape).astype(np.float32) for shape in ((4, 77, 300), (4, 300, 33))]
+    with patch.object(Device.get_class("CPU"), "tile_shape", (16, 16)):
+      args = [Tensor(x, device="CPU").realize() for x in (a, b)]
+      for t, arr in zip(args, (a, b)):
+        batches, rows, cols = arr.shape
+        # Decode raw storage independently of the layout helper, including the inter-batch gaps.
+        tiles = np.frombuffer(t.uop.storage_base.buffer.as_memoryview(), np.float32).reshape(batches, (rows+15)//16, (cols+15)//16, 16, 16)
+        mask = np.ones((batches, tiles.shape[1]*16, tiles.shape[2]*16), dtype=bool)
+        mask[:, :rows, :cols] = False
+        padding = mask.reshape(batches, (rows+15)//16, 16, (cols+15)//16, 16).transpose(0, 1, 3, 2, 4)
+        np.testing.assert_array_equal(tiles.transpose(0, 1, 3, 2, 4).reshape(mask.shape)[:, :rows, :cols], arr)
+        tiles[padding] = np.nan
+      np.testing.assert_allclose((args[0] @ args[1]).numpy(), a @ b, atol=1e-4, rtol=1e-4)
+
+  def test_conv_batchnorm_backward(self):
+    rng = np.random.default_rng(123)
+    x_np, w_np, dy_np = (rng.standard_normal(s).astype(np.float32) for s in ((2, 3, 7, 17), (5, 3, 3, 3), (2, 5, 7, 17)))
+    def run(ts):
+      with patch.object(Device.get_class("CPU"), "tile_shape", ts), Context(DEV="CPU", TRAINING=1):
+        x, w, dy = (Tensor(arr).realize() for arr in (x_np, w_np, dy_np))
+        bn = nn.BatchNorm(5)
+        y = bn(x.conv2d(w, padding=1)).relu()
+        (y * dy).sum().backward()
+        vals = [y, x.grad, w.grad, bn.weight.grad, bn.bias.grad, bn.running_mean, bn.running_var]
+        Tensor.realize(*vals)
+        return [v.numpy().copy() for v in vals]
+    for got, expected in zip(run((16, 16)), run(None)):
+      np.testing.assert_allclose(got, expected, atol=1e-4, rtol=1e-4)
 
   def test_execution_and_nan_padding(self):
     rng = np.random.default_rng(42)
@@ -183,18 +299,20 @@ class TestTiledStorage(unittest.TestCase):
     from tinygrad.renderer import tc
     ren = TTRenderer(Target("TT", arch="p150a"))
     self.assertEqual(ren.tensor_cores, tc.tt_bh)
-    def opt_sink(fn, allow_tf32=0):
-      with patch.object(NullDev, "tile_shape", (16, 16)), Context(ALLOW_TF32=allow_tf32):
-        lin = fn().schedule_linear()
+    def opt_sink(fn):
+      with patch.object(NullDev, "tile_shape", (16, 16)):
+        result = fn()
+        lin = result.schedule_linear()
         sinks = [c.src[0] for c in lin.src if c.src[0].op is Ops.SINK]
         self.assertEqual(len(sinks), 1)
         ast = graph_rewrite(sinks[0], pm_load_collapse)
+        ast = apply_tile_layout(ast, pad=True)
         ast = graph_rewrite(ast, pm_split_ranges+pm_flatten_range, init_ctx=dict)
         ast = graph_rewrite(ast, sym+pm_flatten_range)
         ast = graph_rewrite(ast, pm_flatten_range+pm_simplify_ranges, init_ctx=dict)
-        return apply_opts(ast, ren)
+        return apply_opts(ast, ren), result.ndim
 
-    for fn, dt, tf32, expect in [
+    for fn, dt, _, expect in [
       (lambda: Tensor.empty(77, 300, dtype=dtypes.bfloat16, device="NULL").realize() @
                Tensor.empty(300, 200, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
       (lambda: Tensor.empty(77, 300, dtype=dtypes.bfloat16, device="NULL").realize() @
@@ -204,14 +322,18 @@ class TestTiledStorage(unittest.TestCase):
                Tensor.empty(300, 200, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
       (lambda: Tensor.empty(4, 77, 300, dtype=dtypes.bfloat16, device="NULL").realize() @
                Tensor.empty(4, 300, 200, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
+      (lambda: Tensor.empty(4, 50, 300, dtype=dtypes.bfloat16, device="NULL").realize() @
+               Tensor.empty(4, 300, 200, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
+      (lambda: Tensor.empty(4, 19, 64, dtype=dtypes.bfloat16, device="NULL").realize() @
+               Tensor.empty(4, 64, 64, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
+      (lambda: Tensor.empty(2, 8, 19, 64, dtype=dtypes.bfloat16, device="NULL").realize() @
+               Tensor.empty(2, 8, 64, 19, dtype=dtypes.bfloat16, device="NULL").realize(), dtypes.bfloat16, 0, True),
       (lambda: Tensor.empty(77, 300, dtype=dtypes.half, device="NULL").realize() @
                Tensor.empty(300, 200, dtype=dtypes.half, device="NULL").realize(), dtypes.half, 0, True),
       (lambda: Tensor.empty(77, 300, dtype=dtypes.float, device="NULL").realize() @
                Tensor.empty(300, 200, dtype=dtypes.float, device="NULL").realize(), dtypes.float, 0, True),
-      (lambda: Tensor.empty(77, 300, dtype=dtypes.float, device="NULL").realize() @
-               Tensor.empty(300, 200, dtype=dtypes.float, device="NULL").realize(), dtypes.float, 1, True),
     ]:
-      opt = opt_sink(fn, allow_tf32=tf32)
+      opt, ndim = opt_sink(fn)
       wmmas = [u for u in opt.toposort() if u.op is Ops.WMMA]
       self.assertEqual(len(wmmas), 1 if expect else 0)
       if expect:

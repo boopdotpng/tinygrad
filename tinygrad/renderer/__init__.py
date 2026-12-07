@@ -74,15 +74,21 @@ class Estimates:
     # ALUs used for indexing don't count as flops. the toposort stops at END/BACKEDGE so loop bodies still count
     idxs = [s for u in uops if u.op in {Ops.INDEX, Ops.SHRINK} for s in u.src[1:]] if ignore_indexing else []
     excluded = UOp.sink(*idxs).toposort(lambda x: x.op not in {Ops.END, Ops.BACKEDGE})
+    wmma_ended = {r for u in uops if u.op is Ops.WMMA for r in u.ended_ranges}
+    wmma_out_lanes = {r: prod(n for _, n in u.arg[3][2]) for u in uops if u.op is Ops.WMMA and u.arg[3] is not None for r in u.ended_ranges}
+    def wmma_scale(u:UOp) -> int:
+      rs = [r for r in u.ranges if r in wmma_ended]
+      return prod(int(r.vmax) + 1 for r in rs) // wmma_out_lanes[rs[0]] if rs else 1
     for u in uops:
       if u.op in {Ops.LOAD, Ops.STORE}:
         buf = u
         while len(buf.src) and buf.op not in GroupOp.Defines: buf = buf.src[0]
         if buf.op is Ops.PARAM:
           # u.src[0] is INDEX, cap at buffer size for re-reads (e.g. matmul)
-          accessed = mem.get((buf, u.op), 0) + u.src[0].max_numel() * u.src[0].dtype.itemsize * mults
+          accessed = mem.get((buf, u.op), 0) + u.src[0].max_numel() * u.src[0].dtype.itemsize * mults * wmma_scale(u)
           mem[(buf, u.op)] = smin(accessed, buf.max_numel() * buf.dtype.itemsize)
       if u.op is Ops.RANGE:
+        if u in wmma_ended: continue
         mult_stack.append(mults)
         if u.dtype is not dtypes.void:  # unbounded loop, unknown trip count
           bound = u.src[0].without_after.simplify()
@@ -92,13 +98,14 @@ class Estimates:
       elif u.op in {Ops.END, Ops.BACKEDGE}: mults = mult_stack.pop(-1)
       elif u.op is Ops.SPECIAL: mults *= cast(sint, u.src[0].ssimplify()) # NOTE: we don't push to the mult_stack here, you can't end these
       elif u.op is Ops.LOAD and u.src[0].addrspace != AddrSpace.REG:
-        lds += u.max_numel() * u.dtype.itemsize * mults
+        lds += u.max_numel() * u.dtype.itemsize * mults * wmma_scale(u)
       elif u.op is Ops.STORE and u.src[0].addrspace != AddrSpace.REG:
-        lds += u.max_numel() * u.src[1].dtype.itemsize * mults
+        lds += u.max_numel() * u.src[1].dtype.itemsize * mults * wmma_scale(u)
       elif u.op in GroupOp.ALU and u not in excluded:
         flops += (mults * (2 if u.op is Ops.MULACC else 1)) * u.max_numel()
       elif u.op is Ops.WMMA and u not in excluded:
-        flops += 2 * prod(u.arg[0]) // u.arg[2] * mults
+        out_lanes = prod(n for _, n in u.arg[3][2]) if u.arg[3] is not None else 1
+        flops += 2 * prod(u.arg[0]) // u.arg[2] * mults // out_lanes
     return Estimates(ssimplify(flops), lds, sum(mem.values()))
 
 class Renderer:
@@ -107,6 +114,7 @@ class Renderer:
   inline_prefix: str|None = None
   # TODO: make this generic with a list of supported types
   supports_float4: bool = True
+  supports_float_index: bool = True
   devectorize: bool = True
   has_local: bool = True
   has_shared: bool = True
@@ -126,6 +134,8 @@ class Renderer:
   def __init__(self, target:Target): self.target = target
   def __reduce__(self): return self.__class__, (self.target,)
   def render(self, uops:list[UOp]) -> str: raise NotImplementedError("needs a renderer")
+  # called on the instruction-selected sink before linearize/assemble; raise codegen.late.budget.KernelBudgetError to refuse the kernel
+  def check_budget(self, kernel:UOp, lowered:UOp) -> None: pass
   def asm(self, prg:UOp, lin:UOp) -> bytes: raise NotImplementedError("needs an assembler")
   def supported_dtypes(self) -> set[DType]:
     # double can't be bitcast to anything without long support

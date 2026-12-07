@@ -30,6 +30,7 @@ class LinearScanRegallocContext:
 
     # allocate registers
     self.spills: dict[UOp, int] = {} # mapping from virtual to stack offset
+    spill_regs: dict[UOp, UOp] = {} # spilled virtual -> physical reg class
     self.reals: dict[int, dict[UOp, UOp]] = {} # mapping from virtual to real at each program point
     self.insert_before: dict[int, list[tuple[UOp, UOp]]] = {} # fills to be inserted at each program point
     live: dict[UOp, UOp] = {} # mapping from virtual to real that's currently assigned to it
@@ -43,10 +44,10 @@ class LinearScanRegallocContext:
                     key=lambda rv: next((j-i for j in ([] if rv[1] is None else lr[rv[1]]) if j >= i), len(uops)))
       return live.pop(vreg) if vreg is not None else reg
 
-    # assign register to spilled virtual and record load to be emitted before current uop, also assign it a stack slot
+    # assign register to spilled virtual and record load to be emitted before current uop
     def fill(v:UOp, i:int, cons:tuple[UOp, ...]|None=None) -> UOp:
       r = alloc(cons if cons is not None else choices[v], i)
-      if v not in self.spills: self.spills[v] = ctx.assign_spill_slot(r)
+      spill_regs.setdefault(v, r)
       self.insert_before.setdefault(i, []).append((v, r))
       return r
 
@@ -73,7 +74,7 @@ class LinearScanRegallocContext:
       # loop prologue, avoid loading inside the loop
       if u.op is Ops.RANGE:
         # we move to registers vars used in the loop sorted by next use, vars not used in the loop will not be reloaded in the epilogue
-        used_in_loop = [v for v in live.keys() | self.spills.keys() if any(i <= l < loops[i] for l in lr[v])]
+        used_in_loop = [v for v in live.keys() | spill_regs.keys() if any(i <= l < loops[i] for l in lr[v])]
         sorted_uses = sorted(used_in_loop, key=lambda k: (next(l-i for l in lr[k] if l >= i), lr[k][0], k.key))
         live_in: dict[UOp, UOp] = {}
         for v in sorted_uses:
@@ -92,7 +93,21 @@ class LinearScanRegallocContext:
           if live.get(v) is not r: live[v] = fill(v, i, (r,))
         # a spilled var that only got a register inside the loop must be forced to reload from spill slot
         for v in list(live.keys()):
-          if v in self.spills and v not in live_in: live.pop(v)
+          if v in spill_regs and v not in live_in: live.pop(v)
+
+    # color spill slots by live interval (grouped by spill_class) so dead spill slots are reused
+    free_slots: dict[object, list[tuple[int, int]]] = {}
+    for v in sorted(spill_regs, key=lambda v: lr[v][0]):
+      r = spill_regs[v]
+      slots = free_slots.setdefault(ctx.spill_class(r), [])
+      start, end = lr[v][0], lr[v][-1]
+      if (hit := next((k for k, (e, _) in enumerate(slots) if e < start), None)) is not None:
+        _, slot = slots[hit]
+        slots[hit] = (end, slot)
+      else:
+        slot = ctx.assign_spill_slot(r)
+        slots.append((end, slot))
+      self.spills[v] = slot
 
 def regalloc_rewrite(ctx:LinearScanRegallocContext, x:UOp):
   i = next(ctx.idx)

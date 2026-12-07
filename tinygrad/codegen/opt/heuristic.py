@@ -72,16 +72,16 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
     2: allows kernels with M, N, K axes that are not multiples of the tensor core dimensions by applying padding those axes as needed
   TC_MIN_GLOBALS -- do not upcast N when it would drop the specified global count
   """
-  # NOTE: unless TC_OPT is > 0, we only trigger tensor cores if there's only one reduce axis
-  if USE_TC > 0 and (len({k.rngs[i].axis_id[0] for i in k.axes_of(reduce=True)}) == 1 or (TC_OPT.value >= 1)):
+  # NOTE: unless TC_OPT is > 0, we only trigger tensor cores if there's only one reduce axis (or tile renderer with multi-reduce)
+  if USE_TC > 0 and (len({k.rngs[i].axis_id[0] for i in k.axes_of(reduce=True)}) == 1 or (TC_OPT.value >= 1) or not k.ren.devectorize):
     for axis in range(3):
       tk = k.copy()
       # check TC first and apply hand-coded opts if successful
-      tc_opt = 2 if tk.ren.target.device=="TT" and not tk.ren.devectorize and len(tk.reduce_ranges)==1 else TC_OPT.value
+      tc_opt = (2 if len(tk.reduce_ranges) == 1 else 1) if not tk.ren.devectorize else TC_OPT.value
       try: rngs = tk.apply_opt(Opt(OptOps.TC, axis, (TC_SELECT.value, tc_opt, USE_TC.value)))
       except KernelOptError: continue
       def split(idx, size, atype): rngs[idx] = tk.apply_opt(Opt(OptOps.SPLIT, tk.rngs.index(rngs[idx]), (size, atype)))[0]
-      if tk.ren.target.device == "TT" and not tk.ren.devectorize: return tt_matmul_optimizations(tk)
+      if not tk.ren.devectorize: return tt_matmul_optimizations(tk)
       if TC_MIN_GLOBALS: # attempt to upcast M, local N, upcast N, skipping upcast N if we'd end up with too few globals
         if (size:=next(filter(lambda sz: rngs[1].src[0].divides(sz) is not None, [5,4,3,2]), None)) is not None: split(1, size, AxisType.UPCAST)
         if tk.ren.has_local and (size:=next(filter(lambda sz: rngs[0].src[0].divides(sz) is not None, [4,2]), None)) is not None:
@@ -98,13 +98,19 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # make a copy so it does not mutate the input
   k = k.copy()
 
-  # Tenstorrent Blackhole: upcast up to 16x16 (256) tile and distribute outer dims across worker cores
-  if k.ren.target.device == "TT":
+  # Tile-native accelerators (e.g. Tenstorrent Blackhole): upcast up to 16x16 (256) tile and distribute outer dims across workers
+  if not k.ren.devectorize or k.ren.target.device == "TT":
     workers = 10 * int(k.ren.target.get("cols", 14)) - 2
     # Reserve Dst space for index tiles and spills when many distinct operands must be unpacked together.
     tile_limit = 128 if len(k.bufs) > 16 else 256
-    for ax in reversed(k.upcastable_dims()):
+    # Prefer upcasting axes that have stride-1 in loads/stores (contiguous DMA bursts), breaking ties rightmost-first
+    def _stride1_score(ax:int) -> tuple[int, int]:
+      rng = k.rngs[ax]
+      return (sum(any(c is rng for c in b.src[1].get_idx().split_uop(Ops.ADD)) for b in k.bufs), ax)
+    for rng in [k.rngs[ax] for ax in sorted(k.upcastable_dims(), key=_stride1_score, reverse=True)]:
       if k.upcast_size() >= tile_limit: break
+      if rng not in k.rngs: continue
+      ax = k.rngs.index(rng)
       if not isinstance(n := k.full_shape[ax], int): continue
       max_sz = min(16 if k.ren.devectorize else 256, tile_limit // k.upcast_size())
       for sz in (256, 128, 64, 32, 16):

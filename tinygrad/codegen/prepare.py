@@ -7,7 +7,7 @@ from tinygrad.helpers import prod, getenv, all_int, DEBUG, SPLIT_REDUCEOP, OPENP
 from tinygrad.codegen.indexing import apply_movement_op
 from tinygrad.codegen.allreduce import create_allreduce_function
 from tinygrad.codegen.multi import multi_pm
-from tinygrad.codegen.tile import dev_tile_shape, tiled_dims, untile, tile_val, is_tiled_buf, unwrap_tiled_view, tile_pass_pre, tile_pass_post, _can_compute
+from tinygrad.codegen.tile import dev_tile_shape, choose_tile_layout, _can_compute
 
 def forward_call_outputs(sink:UOp) -> UOp:
   placed:dict[UOp, UOp] = {}
@@ -26,7 +26,7 @@ def forward_call_outputs(sink:UOp) -> UOp:
     key = base if base.op is Ops.ALLOC else src
     if key not in placed and (src.op is Ops.STAGE or target.has_buffer_identity()) and \
        (tb := target.storage_base) not in st.src[1].toposort():
-      if base.op is Ops.ALLOC and src.has_buffer_identity(after_ok=True) and base.numel() == tb.numel():
+      if base.op is Ops.ALLOC and src.has_buffer_identity(after_ok=True) and base.numel() == tb.numel() and base.arg.tile == tb.arg.tile:
         placed[key] = tb if base.shape == tb.shape else tb.reshape(base.shape)
       elif src.op is Ops.STAGE: placed[key] = target.after(target.store(src.src[0]))
       elif src.op in {Ops.BUFFER, Ops.UNSHARD} and src.has_buffer_identity(): placed[key] = target
@@ -182,12 +182,8 @@ def expand_bitcast(bc:UOp) -> UOp|None:
 def copy_to_anon_store(x:UOp, copy:UOp):
   # copies are always cross device: pad to the max shape so the copy reads a whole buffer (SDMA can't do offset copies)
   x = x.pad_to(x.max_shape)
-  if _can_compute(x.device) and (ts := dev_tile_shape(copy.device)) is not None and (td := tiled_dims(x.max_shape, ts)) is not None:
-    buf = UOp.alloc((prod(td[1]),), copy.dtype, device=copy.device)
-    buf = buf.replace(src=buf.src[:1]+copy.src[1:]).reshape(td[1])
-    return untile(buf.after(buf.store(tile_val(x, ts))), x.max_shape, ts).shrink_to(copy.shape)
   # the buffer takes the DEVICE range from the copy (no-op for single device copies)
-  buf = UOp.alloc((x.max_numel(),), copy.dtype, device=copy.device)
+  buf = UOp.alloc((x.max_numel(),), copy.dtype, device=copy.device, tile=choose_tile_layout(x.max_shape, copy.device))
   buf = buf.replace(src=buf.src[:1]+copy.src[1:]).reshape(x.max_shape)
   return buf.after(buf.store(x)).shrink_to(copy.shape)
 
@@ -195,21 +191,34 @@ def stage_to_anon_store(x:UOp, stg:UOp):
   if stg.arg is not None and stg.arg.addrspace is not AddrSpace.GLOBAL: return None
   if (device:=stg.arg.device if stg.arg is not None and stg.arg.device is not None else x.device) is None:
     raise RuntimeError("global storage needs a device, stage a value with a device or give the STAGE one")
-  if len(stg.src) == 1 and (ts := dev_tile_shape(device)) is not None and (td := tiled_dims(stg.max_shape, ts)) is not None:
-    buf = UOp.alloc(td[1], stg.dtype, device=device)
-    return untile(buf.after(buf.store(tile_val(x.pad_to(stg.max_shape), ts))), stg.max_shape, ts).shrink_to(stg.shape)
   # the buffer created here is inside the call and is not persisted, like the buffers created for copies
-  buf = UOp.alloc(stg.max_shape, stg.dtype, device=device)
+  tl = choose_tile_layout(stg.max_shape, device) if len(stg.src) == 1 else None
+  buf = UOp.alloc(stg.max_shape, stg.dtype, device=device, tile=tl)
   view = buf.shrink_to(stg.shape)
   dst = view.index(*stg.src[1:]) if len(stg.src) > 1 else view
   return view.after(dst.store(x).end(*stg.src[1:]))
 
 def materialize_cross_device_src(dest:UOp, src:UOp):
-  # cross-device copies must read a whole buffer (SDMA can't do offset copies)
-  if src.device is None or dest.device == src.device or src.has_buffer_identity(after_ok=True): return None
-  if (info := unwrap_tiled_view(src, after_ok=True)) is not None:
-    buf, shape, ts = info
-    return dest.store(untile(buf.copy_to_device(dest.device), shape, ts))
+  # cross-device copies must read a whole buffer (SDMA can't do offset copies) with matching physical tile layout
+  if src.device is None or dest.device == src.device: return None
+  dest_tl = dest.storage_base.arg.tile if dest.storage_base.op in GroupOp.Defines else None
+  src_tl = src.storage_base.arg.tile if src.has_buffer_identity(after_ok=True) and src.storage_base.op in GroupOp.Defines else None
+  if src.has_buffer_identity(after_ok=True) and src_tl == dest_tl: return None
+  if dest_tl is not None and _can_compute(src.device):
+    staged = UOp.alloc((src.max_numel(),), dest.dtype, device=src.device, tile=dest_tl)
+    done = staged.after(staged.reshape(src.max_shape).store(src.pad_to(src.max_shape).cast(dest.dtype)))
+    return dest.store(done.reshape(src.max_shape).shrink_to(src.shape))
+  if src_tl is not None and dest_tl is None and _can_compute(dest.device):
+    if not src.has_buffer_identity(after_ok=True): src = src.contiguous()
+    staged = UOp.alloc((src.max_numel(),), src.dtype, device=dest.device, tile=src_tl)
+    done = staged.after(staged.store(src.reshape((src.max_numel(),))))
+    return dest.store(done.reshape(src.max_shape).shrink_to(src.shape))
+  if dest_tl is not None and not _can_compute(src.device):
+    from tinygrad.device import host_of
+    host = dest.device if _can_compute(dest.device) else (host_of(dest.device) if isinstance(dest.device, str) else "CPU")
+    if _can_compute(host):
+      raw = UOp.alloc((src.max_numel(),), src.dtype, device=host)
+      return dest.store(raw.after(raw.store(src.reshape((src.max_numel(),)))).reshape(src.max_shape).shrink_to(src.shape))
   return dest.store(src.contiguous())
 
 pm_inline_calls = PatternMatcher([
@@ -253,7 +262,7 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
 
   # a STAGE of an already materialized value (or of a COPY, which materializes itself) is a no-op
   (UPat(Ops.STAGE, src=(UPat.var("x"),)),
-   lambda x: x if x.has_buffer_identity(after_ok=True) or is_tiled_buf(x, after_ok=True) or x.op is Ops.COPY else None),
+   lambda x: x if x.has_buffer_identity(after_ok=True) or x.op is Ops.COPY else None),
 
   # a GLOBAL STAGE stores each value slice at its leading range coordinates in a fresh call-local buffer
   (UPat(Ops.STAGE, src=(UPat.var("x"),), allow_any_len=True, name="stg"), stage_to_anon_store),
@@ -299,7 +308,5 @@ def prepare_rangeify(sink:UOp) -> UOp:
   tsink = graph_rewrite(forward_call_outputs(sink), multi_pm, name="multi_pm")
   tsink = graph_rewrite(tsink, pm_mops+pm_inline_calls+pm_disk_copy, name="inline calls")
   if OPENPILOT_HACKS: tsink = graph_rewrite(tsink, pm_fold_moved_after, init_ctx=dict, name="fold moved afters")
-  tsink = tile_pass_pre(tsink)
   tsink = graph_rewrite(tsink, pm_mops+earliest_rewrites, bottom_up=True, name="earliest rewrites")
-  tsink = tile_pass_post(tsink)
   return tsink

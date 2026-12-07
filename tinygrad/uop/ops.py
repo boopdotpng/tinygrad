@@ -34,6 +34,8 @@ class ParamArg:
   volatile: bool = False
   # (h, w) if this is an image2d buffer, then the size CONST is h*w*4
   image: tuple[int, int]|None = None
+  # TileLayout if this buffer uses tiled physical storage; logical shape/size stays in the tensor graph
+  tile: Any = None
   # the device Buffer for a realized BUFFER. the UOp is the owner of the Buffer: they live and die together (1:1)
   buffer: Buffer|MultiBuffer|None = None
   bind_on_realize: bool = False
@@ -43,7 +45,7 @@ class ParamArg:
   spec: BufferSpec|None = None
   def __repr__(self):
     fields = (("vmin_vmax", None), ("name", None), ("addrspace", AddrSpace.GLOBAL), ("device", None),
-              ("volatile", False), ("image", None), ("bind_on_realize", False), ("val", None), ("spec", None))
+              ("volatile", False), ("image", None), ("tile", None), ("bind_on_realize", False), ("val", None), ("spec", None))
     args = [repr(self.slot), repr(self.dtype)] + [f"{k}={v!r}" for k,default in fields if (v:=getattr(self, k)) != default]
     if self.buffer is not None:
       args.append(f"buffer=UOp.new_buffer({self.device!r}, {self.buffer.nbytes // self.dtype.itemsize}, {self.dtype!r}, {self.slot}).buffer")
@@ -370,6 +372,7 @@ class UOp(Mixin, metaclass=UOpMetaClass):
         return tuple([int(r.vmax+1) for r in self.src[1:]])+self.src[0].shape
 
       case Ops.WMMA:
+        if not self.src[2].shape: return ()
         wmma_b = _broadcast_shape(self.src[0].shape[:-1], self.src[1].shape[:-1], self.src[2].shape[:-1])
         return wmma_b + (self.src[2].shape[-1],)
 
@@ -449,6 +452,9 @@ class UOp(Mixin, metaclass=UOpMetaClass):
     if self.op is Ops.UNSHARD: return self.src[1:]
     # MSELECT picks a single lane, so consumers are no longer indexed by the source's device range.
     if self.op is Ops.MSELECT: return tuple(r for r in self.src[0].ranges if r.axis_type is AxisType.DEVICE)
+    if self.op is Ops.WMMA and self.arg[3] is not None:
+      in_axes = {a for f in self.arg[3][:2] for a, n in f if n > 1} - {a for a, n in self.arg[3][2] if n > 1}
+      return tuple(dedup(r for s in self.src[:2] for r in s.ranges if r.arg in in_axes))
     return ()
 
   # determine what ranges this is in
@@ -797,20 +803,26 @@ class UOp(Mixin, metaclass=UOpMetaClass):
   def device_range_src(device:str|tuple[str, ...]|None) -> tuple[UOp, ...]:
     # BUFFER/ALLOC/COPY carry a DEVICE range when targeting multiple devices
     return (UOp.range(len(device), 0, AxisType.DEVICE),) if isinstance(device, tuple) else ()
+  def storage_numel(self) -> int:
+    if self.op in GroupOp.Defines and self.arg.tile is not None: return self.arg.tile.phys_numel
+    return self.max_numel()
+  def storage_nbytes(self) -> int: return self.storage_numel() * self.dtype.itemsize
+
   @staticmethod
   def _buffer(size:int, dtype:DType, slot:int, addrspace=AddrSpace.GLOBAL, device=None, buffer:Buffer|MultiBuffer|None=None,
-              name:str|None=None) -> UOp:
+              name:str|None=None, tile:Any=None) -> UOp:
     return UOp(Ops.BUFFER, src=(shape_to_shape_arg((size,)),)+UOp.device_range_src(device),
-               arg=ParamArg(slot, dtype, addrspace=addrspace, device=device, buffer=buffer, name=name))
+               arg=ParamArg(slot, dtype, addrspace=addrspace, device=device, tile=tile, buffer=buffer, name=name))
   @staticmethod
-  def new_buffer(device:str|tuple[str, ...], size:int, dtype:DType, num=None):
+  def new_buffer(device:str|tuple[str, ...], size:int, dtype:DType, num=None, tile:Any=None):
     if dtype in dtypes.weaks: raise RuntimeError(f"cannot create storage for weak dtype {dtype}")
     assert dtype.itemsize > 0, f"not a storage dtype: {dtype}"
     assert isinstance(size, int), f"new_buffer size must be a concrete int, got {size}"
     slot = next(UOp.unique_num) if num is None else num
     from tinygrad.device import Buffer, MultiBuffer
-    buf = MultiBuffer(device, size * dtype.itemsize) if isinstance(device, tuple) else Buffer(device, size * dtype.itemsize)
-    return UOp._buffer(size, dtype, slot, device=device, buffer=buf)
+    phys_size = tile.phys_numel if tile is not None else size
+    buf = MultiBuffer(device, phys_size * dtype.itemsize) if isinstance(device, tuple) else Buffer(device, phys_size * dtype.itemsize)
+    return UOp._buffer(size, dtype, slot, device=device, buffer=buf, tile=tile)
   @staticmethod
   def from_buffer(opaque:Buffer|MultiBuffer, dtype:DType, device:str|tuple[str, ...]|None=None):
     if dtype in dtypes.weaks: raise RuntimeError(f"cannot create storage for weak dtype {dtype}")
@@ -1168,10 +1180,10 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
   @staticmethod
   def alloc(shape:tuple[sint, ...], dtype:DType, slot:int|None=None, addrspace=AddrSpace.GLOBAL, device=None, axis:int|None=None,
-            spec:BufferSpec|None=None, bind_on_realize:bool=False, name:str|None=None):
+            spec:BufferSpec|None=None, bind_on_realize:bool=False, name:str|None=None, tile:Any=None):
     ret = UOp(Ops.ALLOC, src=(shape_to_shape_arg((ssimplify(prod(_sshape(shape))),)),)+UOp.device_range_src(device),
               arg=ParamArg(next(UOp.unique_num) if slot is None else slot, strong_dtype(dtype),
-                           addrspace=addrspace, device=device, spec=spec, bind_on_realize=bind_on_realize, name=name))
+                           addrspace=addrspace, device=device, tile=tile, spec=spec, bind_on_realize=bind_on_realize, name=name))
     return ret.reshape(()) if not shape else ret.view_as(shape, axis)
   @staticmethod
   def extern(shape:tuple[int, ...], dtype:DType, device, name:str):
@@ -1201,23 +1213,24 @@ class UOp(Mixin, metaclass=UOpMetaClass):
 
   @staticmethod
   def param(slot:int, dtype:DType, shape:tuple[sint, ...]|sint|None=None, device=None, vmin_vmax:tuple[PyConst, PyConst]|None=None,
-            name=None, addrspace=AddrSpace.GLOBAL, volatile:bool=False):
+            name=None, addrspace=AddrSpace.GLOBAL, volatile:bool=False, tile:Any=None):
     """create a PARAM: a single sint or 1-d shape gives a flat param of that size, a None shape gives a scalar param.
     src[0] stores the concrete max size for runtime-variable shapes, or the exact symbolic size expression for template shapes:
     a multi-dim shape is a RESHAPE on top of the flat param, a runtime-variable shape is a max-size param shrunk to the real shape"""
     if dtype in dtypes.weaks: raise RuntimeError(f"cannot create param for weak dtype {dtype}")
     shape = (shape,) if isinstance(shape, (int, UOp)) else shape or ()
     ret = UOp(Ops.PARAM, src=(shape_to_shape_arg((ssimplify(prod(_sshape(shape))),) if shape else ()),),
-              arg=ParamArg(slot, dtype, vmin_vmax, name, addrspace, device, volatile))
+              arg=ParamArg(slot, dtype, vmin_vmax, name, addrspace, device, volatile, tile=tile))
     return ret.view_as(shape)
   def param_like(self, slot:int, name:str|None=None):
     # Scalar arguments bind by slot; names and values stay at the call site, not in schedule cache keys.
     if self.op in {Ops.PARAM, Ops.EXTERN} and self.addrspace is AddrSpace.ALU:
       return self.replace(op=Ops.PARAM, arg=replace(self.arg, slot=slot, name=name, val=None))
+    tile = self.base.arg.tile if self.base.op in GroupOp.Defines and self.base.arg.tile is not None and self.base.arg.tile.logical_shape == self.max_shard_shape else None
     # multi-device values become a per-shard sized param wrapped in UNSHARD: the sharding lives in the graph, not the arg
     if self.axis is not None and isinstance(self.device, tuple):
-      return UOp.param(slot, self.dtype, prod(to_max_shape(self.shard_shape)), self.device, name=name).view_as(self.shard_shape, self.axis)
-    return UOp.param(slot, self.dtype, self._shape, self.device, name=name)
+      return UOp.param(slot, self.dtype, prod(to_max_shape(self.shard_shape)), self.device, name=name, tile=tile).view_as(self.shard_shape, self.axis)
+    return UOp.param(slot, self.dtype, self._shape, self.device, name=name, tile=tile)
   def view_as(self:UOp, shape:tuple[sint, ...], axis:int|None=None) -> UOp:
     """view flat storage as the given (possibly symbolic) shape, optionally sharded on axis, the UNSHARD gives back the multiplied shape"""
     storage_shape = _sshape(shape := tuple(ssimplify(s) for s in shape))
@@ -1276,9 +1289,12 @@ class UOp(Mixin, metaclass=UOpMetaClass):
       # Declare output storage in the callee's shape, then bind its shape in the caller's scope.
       dev = o.device if o.device is not None else default_dev
       axis = o.axis if isinstance(o.device, tuple) else None
-      buf = UOp.alloc(o.shard_shape, o.dtype, device=dev, axis=axis)
+      from tinygrad.codegen.tile import choose_tile_layout
       shp = tuple(graph_rewrite(s, pm_resolve_params, param_map, walk=True) if isinstance(s, UOp) else s for s in o.shard_shape)
-      return UOp.alloc(shp, o.dtype, slot=buf.buf_uop.arg.slot, device=dev, axis=axis), buf.param_like(p)
+      tl_cal = choose_tile_layout(to_max_shape(o.shard_shape), dev)
+      tl_ret = choose_tile_layout(to_max_shape(shp), dev)
+      buf = UOp.alloc(o.shard_shape, o.dtype, device=dev, axis=axis, tile=tl_cal)
+      return UOp.alloc(shp, o.dtype, slot=buf.buf_uop.arg.slot, device=dev, axis=axis, tile=tl_ret), buf.param_like(p)
     outputs = tuple(mint(o, p) for o, p in zip(values, pos))
     rets = tuple(r for r, _ in outputs)
     body = UOp.sink(*[p.store(v) for v, (_, p) in zip(values, outputs)])

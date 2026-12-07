@@ -70,7 +70,7 @@ class TestTTModels(unittest.TestCase):
       init = {k: v.numpy() for k, v in get_state_dict(g.Transformer(**kw)).items()}
     toks = np.random.default_rng(0).integers(0, 512, (1, 5))
     def run(cpu):
-      with on_cpu(cpu), Context(ALLOW_TF32=1):
+      with on_cpu(cpu):
         m = g.Transformer(**kw)
         for k, v in get_state_dict(m).items(): v.assign(Tensor(init[k])).realize()
         out = [logits(m, Tensor(toks[:, :1]), 0).numpy()]
@@ -109,7 +109,7 @@ class TestTTModels(unittest.TestCase):
       init = {k: v.numpy() for k, v in get_state_dict(bm.Model()).items()}
     def run(cpu):
       for jit in ("train_step", "get_test_acc"): bm.Model.__dict__[jit].reset()
-      with on_cpu(cpu), Context(ALLOW_TF32=1):
+      with on_cpu(cpu):
         model = bm.Model()
         for k, v in get_state_dict(model).items(): v.assign(Tensor(init[k])).realize()
         bm.opt = nn.optim.Adam(get_parameters(model))

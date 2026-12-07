@@ -110,6 +110,12 @@ class ByteRings:
     if self.ctrl - hw.CTRL_BASE > hw.CTRL_MAX: raise MemoryError(f"control region exceeds CTRL_MAX ({hw.CTRL_MAX} B)")
     return addr
 
+  def alloc_raw(self, nbytes:int) -> int:
+    addr = self.data
+    self.data += _align(max(nbytes, 64), 64)
+    if self.data > hw.L1_SIZE: raise MemoryError(f"L1 buffer ends at {self.data:#x}, past worker L1 ({hw.L1_SIZE:#x})")
+    return addr
+
   @property
   def ctrl_bytes(self) -> int: return _align(self.ctrl - hw.CTRL_BASE, 64)
 

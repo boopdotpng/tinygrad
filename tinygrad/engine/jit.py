@@ -151,8 +151,8 @@ class _TinyJit(Generic[ReturnType]):
       # allocated storage in the captured linear (e.g. constants baked in by copies): the memory planner can't suballocate those
       live = {u for tref in list(all_tensors) if (t:=tref()) is not None for u in t.uop.toposort() if u.op is Ops.BUFFER}
       held = tuple(u for u in storage if u in live or u.buffer.is_allocated())
-      table = {u: UOp.alloc((u.max_numel(),), u.dtype, device=u.device) for u in storage}
-      table |= {u: UOp.param(i, u.dtype, u.max_numel(), u.device) for i,u in enumerate(input_buf_uops)}
+      table = {u: UOp.alloc((u.max_numel(),), u.dtype, device=u.device, tile=u.arg.tile) for u in storage}
+      table |= {u: UOp.param(i, u.dtype, u.max_numel(), u.device, tile=u.arg.tile) for i,u in enumerate(input_buf_uops)}
       table |= {u: u.as_extern(len(input_buf_uops)+i) for i,u in enumerate(held)}
       linears = [l.substitute({e: x.unbound() if x.is_variable else table[x] for e,x in externs.items()}, walk=True) for l,externs in exports]
       linear = UOp(Ops.LINEAR, src=tuple(flatten(l.src for l in linears)))

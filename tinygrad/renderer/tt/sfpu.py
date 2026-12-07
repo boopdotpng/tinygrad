@@ -650,14 +650,6 @@ def compile_sfpu_dag(sink:UOp, spill_base_row:int=240, spill_rows:int=16) -> lis
   lin_ctx = SFPULinearContext(ren, lst, spill_base_row=spill_base_row, spill_rows=spill_rows)
   lst = line_rewrite(lst, _PRE_SFPU_REGALLOC, lin_ctx)
   regalloc_ctx = LinearScanRegallocContext(lin_ctx, lst, ren)
-  # Spill words live for one footprint. Reuse each word once its virtual register has had its final read.
-  ends:list[int] = []
-  for v in sorted(regalloc_ctx.spills,key=lambda v: regalloc_ctx.live_range[v][0]):
-    lifetime = regalloc_ctx.live_range[v]
-    slot = next((i for i,end in enumerate(ends) if end < lifetime[0]),len(ends))
-    if slot == len(ends): ends.append(lifetime[-1])
-    else: ends[slot] = lifetime[-1]
-    regalloc_ctx.spills[v] = spill_base_row + slot*spill_rows
   lst = line_rewrite(lst, pm_regalloc_rewrite, regalloc_ctx)
 
   def lno(u:UOp) -> int:

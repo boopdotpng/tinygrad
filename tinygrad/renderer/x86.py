@@ -37,6 +37,7 @@ class LinearContext:
     self.ren, self.stack_size, self.vregs = ren, 0, itertools.count(max([0]+[p.arg.slot+1 for u in uops for p in register_choices(u, ren)]))
   def insert_linearized(self, uops:list[UOp]) -> list[UOp]: return uops
   def assign_spill_slot(self, r:UOp) -> int: raise NotImplementedError("arch specific")
+  def spill_class(self, r:UOp): return None
 
 class ISARenderer(Renderer):
   pre_isel_matcher: PatternMatcher
@@ -489,6 +490,7 @@ class X86LinearContext(LinearContext):
       after.append(UOp.ins(X86Ops.ADDi, (RSP, UOp.cconst(self.stack_size, dtypes.i32)), dtypes.u64, RSP))
     return before + uops[:-1] + after + [uops[-1]]
 
+  def spill_class(self, r:UOp): return r in XMM
   def assign_spill_slot(self, r:UOp) -> int:
     sz = 16 if r in XMM else 8
     offset = self.stack_size + (sz - self.stack_size % sz) %sz

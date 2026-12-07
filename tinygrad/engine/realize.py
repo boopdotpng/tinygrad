@@ -169,9 +169,9 @@ def devices_of(linear:UOp) -> list[str]:
 class LinkCtx: inputs:list[UOp]; refs:list[UOp] = field(default_factory=list) # noqa: E702
 
 def bufferize_buf(ctx:LinkCtx, b:UOp) -> UOp:
-  if b.arg.name is None: return UOp.new_buffer(b.device, b.max_numel(), b.dtype)
+  if b.arg.name is None: return UOp.new_buffer(b.device, b.max_numel(), b.dtype, tile=b.arg.tile)
   dev, spec = Device[b.device], b.arg.spec or BufferSpec(cpu_access=True)
-  r = Buffer(dev.device, max(b.max_numel(), 1) * b.dtype.itemsize, options=spec, preallocate=True)
+  r = Buffer(dev.device, max(b.storage_numel(), 1) * b.dtype.itemsize, options=spec, preallocate=True)
   return UOp.from_buffer(r, b.dtype, HCQ_RUNTIME_DEV.device)
 
 def resolve_extern(ctx:LinkCtx, b:UOp) -> UOp:
@@ -185,7 +185,7 @@ def resolve_extern(ctx:LinkCtx, b:UOp) -> UOp:
 def resolve_getaddr(ctx:LinkCtx, g:UOp) -> UOp|None:
   if unwrap_lane(buf:=(v:=unwrap_view(g.src[0]))[0])[0].op is not Ops.BUFFER: return None # input address, resolved per run
   ctx.refs.append(buf) # add to refs
-  return UOp.const(cast(Buffer, buf.buffer).view(g.src[0].nbytes(), v[1]).get_buf(to_tuple(g.arg)[0]), dtypes.u64)
+  return UOp.const(cast(Buffer, buf.buffer).view(g.src[0].storage_nbytes(), v[1]).get_buf(to_tuple(g.arg)[0]), dtypes.u64)
 
 def _write_host(buf:UOp, writes:list[tuple[int, bytes]]) -> UOp:
   base, off = unwrap_view(buf)

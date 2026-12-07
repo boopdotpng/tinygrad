@@ -11,7 +11,8 @@ from tinygrad.renderer import Renderer
 
 split_targets = {AxisType.UPCAST: (AxisType.GLOBAL, AxisType.LOCAL, AxisType.WEAK),
                  AxisType.LOCAL: (AxisType.GLOBAL, AxisType.WEAK),
-                 AxisType.GLOBAL: (AxisType.WEAK, AxisType.LOOP)} # devices with a fixed core grid loop over several items per core
+                 AxisType.GLOBAL: (AxisType.WEAK, AxisType.LOOP), # devices with a fixed core grid loop over several items per core
+                 AxisType.LOOP: (AxisType.WEAK,)} # a sequential block loop, e.g. streaming K in slabs
 
 class Scheduler:
   def __init__(self, ast:UOp, ren:Renderer):

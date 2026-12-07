@@ -14,7 +14,7 @@ operate purely on logical shapes (identical to CPU/GPU):
 """
 from __future__ import annotations
 from dataclasses import dataclass
-from tinygrad.helpers import all_int, ceildiv, prod, strides_for_shape
+from tinygrad.helpers import all_int, ceildiv, prod, strides_for_shape, getenv
 from tinygrad.uop.ops import Ops, UOp, graph_rewrite, identity_element, sint
 from tinygrad.uop.symbolic import sym
 
@@ -85,6 +85,10 @@ def _ravel(coords:tuple[UOp, ...], shape:tuple[int, ...], dtype) -> UOp:
   for t in terms[1:]: out = out + t
   return out
 
+# which two dims a buffer tiles: "rowmajor" = last two, "narrow" = byte-minimal pair only when the last dim is < tc,
+# "bytes" = always the byte-minimal pair (XLA's compact TPU entry layout)
+TILE_LAYOUT_RULE = getenv("TILE_LAYOUT_RULE", "narrow")
+
 def row_tile(h:int, tr:int) -> int:
   """Rows per tile for a view with `h` rows: the smallest power of two >= h, capped at `tr` (so r in {1, 2, 4, ..., tr})."""
   r = 1
@@ -108,19 +112,19 @@ def default_tile_layout(shape:tuple[sint, ...], ts:tuple[int, int]) -> TileLayou
     return TileLayout(ishape, (1, prod(ishape)), (1, tc))
   # 2. Size-1 dims never affect layout: (77,1,300) == (77,300), (4,77,1) == (4,77), (2,8,1,64) == (2,8,64),
   #    so reshapes that only add/remove 1s are always free (same physical bytes).
-  s = tuple(d for d in ishape if d != 1)
-  # 3. Partition s into (*B, R, C):
-  #    - Full-width last dim (>=tc): C = s[-1]; keep R = s[-2] if >=tr (never straddles BMM/attn),
-  #      only widen R leftwards if s[-2] < tr (avoids 2x-8x bloat on KV caches & SWA).
-  #    - Narrow last dim (<tc): pick the trailing C minimizing phys_numel.
-  def make(k:int) -> TileLayout:
-    c, j = prod(s[k:]), k - 1
-    h = s[j]
-    if h > 1:
-      while h < tr and j > 0: j -= 1; h *= s[j]
-    return TileLayout(ishape, (*s[:j], h, c), (row_tile(h, tr), tc))
-  if s[-1] >= tc: return make(len(s) - 1)
-  return min((make(k) for k in range(1, len(s))), key=lambda l: (l.phys_numel, -len(l.view_shape)))
+  dims = [i for i, d in enumerate(ishape) if d != 1]
+  # 3. The tile covers exactly two logical dims (R rows, C cols); every other dim is an unpadded outer (batch) dim, so a
+  #    tile never mixes batches. Like XLA's compact TPU layout, the two tiled dims may be any pair, the others keep order.
+  def make(ri:int, ci:int) -> TileLayout:
+    outer = [i for i in range(len(ishape)) if i not in (ri, ci)]
+    perm = (*outer, ri, ci)
+    view = (*(ishape[i] for i in outer if ishape[i] != 1), ishape[ri], ishape[ci])
+    return TileLayout(ishape, view, (row_tile(ishape[ri], tr), tc), perm=() if perm == tuple(range(len(ishape))) else perm)
+  row_major = make(dims[-2], dims[-1])
+  if TILE_LAYOUT_RULE == "rowmajor" or (TILE_LAYOUT_RULE == "narrow" and ishape[dims[-1]] >= tc): return row_major
+  # fewest padded bytes, then fuller row tiles, then closest to row-major (C as late as possible, then R)
+  return min((make(ri, ci) for ci in dims for ri in dims if ri != ci),
+             key=lambda l: (l.phys_numel, -l.tile[0], -l.perm[-1] if l.perm else -dims[-1], -l.perm[-2] if l.perm else -dims[-2]))
 
 def choose_tile_layout(shape:tuple[sint, ...], dev:str|tuple[str, ...]|None) -> TileLayout|None:
   if (ts := dev_tile_shape(dev)) is None: return None

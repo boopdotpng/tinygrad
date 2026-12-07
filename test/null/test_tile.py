@@ -71,7 +71,9 @@ class TestTiledStorage(unittest.TestCase):
     self.assertEqual(tiled_dims((8, 4096), ts)[1], (1, 256, 8, 16))
     self.assertEqual(tiled_dims((15, 300), ts)[1], (1, 19, 16, 16))
     self.assertEqual(tiled_dims((77, 1, 1), ts)[1], (1, 5, 1, 16))
-    self.assertEqual(tiled_dims((2, 4, 1, 77), ts)[1], (1, 5, 8, 16))
+    # a tile covers exactly two logical dims: batches are never merged into tile rows
+    self.assertEqual(tiled_dims((2, 4, 1, 77), ts)[1], (2, 1, 5, 4, 16))
+    self.assertEqual(tiled_dims((32, 2, 64), ts)[1], (32, 1, 4, 2, 16))
     # size-1 dims never change the layout, so reshapes that only add/remove 1s are free
     for a, b in [((77, 1, 300), (77, 300)), ((77, 300, 1), (77, 300)), ((4, 77, 1), (4, 77)), ((2, 8, 1, 64), (2, 8, 64)),
                  ((1, 77, 512), (77, 512))]:
@@ -79,8 +81,14 @@ class TestTiledStorage(unittest.TestCase):
       self.assertEqual(default_tile_layout(a, ts).tile, default_tile_layout(b, ts).tile)
     self.assertEqual(tiled_dims((4, 50, 300), ts), ((4, 64, 304), (4, 4, 19, 16, 16)))
     self.assertEqual(tiled_dims((4, 77, 300), ts), ((4, 80, 304), (4, 5, 19, 16, 16)))
-    self.assertEqual(tiled_dims((32, 2, 64), ts)[0], (64, 64))
-    self.assertEqual(tiled_dims((512, 1, 32, 20, 20, 5, 5), ts)[1], (512, 2, 625, 16, 16))
+    # narrow last dim (< 16 wide): the tile takes the byte-minimal pair of dims, the rest become outer dims in order
+    for sh, view, perm in [((8, 16, 14, 14), (14, 14, 8, 16), (2, 3, 0, 1)), ((64, 64, 3, 3), (3, 3, 64, 64), (2, 3, 0, 1)),
+                           ((512, 1, 32, 20, 20, 5, 5), (20, 20, 5, 5, 512, 32), (1, 3, 4, 5, 6, 0, 2))]:
+      tl = default_tile_layout(sh, ts)
+      self.assertEqual((tl.view_shape, tl.perm), (view, perm))
+      self.assertEqual(tl.phys_numel, tl.logical_numel)
+    # full-width last dim stays row-major even when another pair would pad less: (4, 50, 300) must not put batch in rows
+    self.assertEqual(default_tile_layout((4, 50, 300), ts).perm, ())
 
   def test_int_div_no_trap_on_padding(self):
     # padded lanes load 0: integer division must not run on them (SIGFPE on CPU)

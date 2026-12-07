@@ -7,7 +7,7 @@ from tinygrad.codegen.tile import apply_tile_layout
 from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import ceildiv, prod
 from tinygrad.renderer.tt import TTRenderer
-from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, UOp, UPat, graph_rewrite
+from tinygrad.uop.ops import AxisType, BottomUpGate, GroupOp, Ops, PatternMatcher, StageOpts, UOp, UPat, graph_rewrite
 from tinygrad.uop.symbolic import sym
 
 _inner = UPat.var("x").reduce(arg=Ops.ADD, allow_any_len=True, name="inner")
@@ -114,3 +114,35 @@ def grid_size(sink:UOp) -> tuple[int, int, int]:
   assert len(axes) <= 2
   gx,gy,*_ = [r.src[0].arg for r in axes] + [1, 1]
   return gx, gy, 1
+
+SLAB_TILES = 8  # blackhole-py-archive/examples/prefill/summa_projection.ttrv: SG = 8 K tiles per slab
+
+def stage_load(ld:UOp) -> UOp:
+  if ld.op is not Ops.INDEX or (p:=ld.src[0]).op is not Ops.PARAM or p.arg.addrspace is not AddrSpace.GLOBAL: return ld
+  rs = sorted((r for r in ld.ranges if r.axis_type not in (AxisType.GLOBAL, AxisType.LOOP)), key=lambda r: r.axis_id)
+  return ld.stage(*rs, arg=StageOpts(None, AddrSpace.LOCAL)).index(*rs)
+
+def stage_reads(u:UOp) -> UOp:
+  # Stage value edges: the same INDEX can be both a read and a STORE destination.
+  start = int(u.op in (Ops.STORE, Ops.CALL))  # skip the destination or CALL body
+  return u.replace(src=u.src[:start]+tuple(stage_load(ld) for ld in u.src[start:]))
+
+pm_tt_stage_loads = PatternMatcher([(UPat(GroupOp.All, custom_early_reject={Ops.INDEX}, name="u"), stage_reads)])
+def keep_stage(): raise BottomUpGate
+pm_keep_stage = PatternMatcher([(UPat(Ops.STAGE), keep_stage)])
+
+def tt_stage4_stage(sink:UOp, ren:TTRenderer) -> UOp:
+  sched = Scheduler(sink, ren)
+  for r in sorted(sched.reduce_ranges, key=lambda r: r.axis_id):
+    if r.axis_type is AxisType.UPCAST or r.src[0].op is not Ops.CONST: continue
+    tiles = r.src[0].arg
+    sg = next((d for d in range(min(SLAB_TILES, tiles), 1, -1) if tiles % d == 0), 1)
+    # A top split takes the outer extent. One slab already fits in the original WEAK range.
+    if 1 < sg < tiles: sched.apply_opt(Opt(OptOps.SPLIT, sched.rngs.index(r), (tiles//sg, AxisType.LOOP, True)))
+  return graph_rewrite(sched.ast, pm_tt_stage_loads, bpm=pm_keep_stage, name="tt stage4")
+
+def mcast_axes(stage:UOp, sink:UOp) -> tuple[UOp, ...]:
+  return tuple(sorted((r for r in sink.backward_slice if r.op is Ops.RANGE and r.axis_type is AxisType.GLOBAL and r not in stage.src[0].ranges),
+                      key=lambda r: r.axis_id))
+
+def stage_bytes(stage:UOp) -> int: return stage.dtype.itemsize * prod(int(r.src[0].vmax) for r in stage.src[1:])

@@ -1,17 +1,18 @@
-import unittest
+import itertools, unittest
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Device, Tensor, Variable, dtypes
-from tinygrad.dtype import _from_np_dtype
+from tinygrad.dtype import AddrSpace, _from_np_dtype
 from tinygrad.helpers import Context, Target, prod
-from tinygrad.uop.ops import Ops, GroupOp, UOp, AxisType
-from tinygrad.codegen import preprocess_logical_sink, create_linear, schedule_cache
+from tinygrad.uop.ops import Ops, GroupOp, UOp, AxisType, StageOpts, graph_rewrite
+from tinygrad.codegen import preprocess_logical_sink, create_linear, schedule_cache, pm_add_local_buffers
 from tinygrad.codegen.opt import OptOps
 from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.codegen.hcq2 import unwrap_view
 from tinygrad.codegen.tile import apply_tile_layout, default_tile_layout
 from tinygrad.renderer.tt import TTRenderer
-from tinygrad.renderer.tt.lower import dram_b_per_cyc, choose_grid, grid_cycles, grid_size, tt_stage1, tt_stage2, tt_stage3_grid
+from tinygrad.renderer.tt.lower import SLAB_TILES, dram_b_per_cyc, choose_grid, grid_cycles, grid_size, mcast_axes, stage_bytes
+from tinygrad.renderer.tt.lower import tt_stage1, tt_stage2, tt_stage3_grid, tt_stage4_stage
 from tinygrad.renderer.tt.sim import eval_uop_sink, pack_tiled, unpack_tiled, _np_dtype
 
 def _run_uop_sim(fn, *arrs, stage=lambda sink: sink, physical:bool, training:int=0, poison:bool=True) -> list[np.ndarray]:
@@ -281,7 +282,8 @@ class TestUopSim(unittest.TestCase):
     ren = TTRenderer(Target("TT"))
     for name, stage, physical in [("logical", lambda s: s, False), ("stage1", tt_stage1, False),
                                   ("stage2", lambda s: tt_stage2(tt_stage1(s), ren), True),
-                                  ("stage3", lambda s: tt_stage3_grid(tt_stage2(tt_stage1(s), ren), ren), True)]:
+                                  ("stage3", lambda s: tt_stage3_grid(tt_stage2(tt_stage1(s), ren), ren), True),
+                                  ("stage4", lambda s: tt_stage4_stage(tt_stage3_grid(tt_stage2(tt_stage1(s), ren), ren), ren), True)]:
       with self.subTest(stage=name):
         gots = _run_uop_sim(fn, *arrs, stage=stage, physical=physical, training=training, poison=True)
         self.assertEqual(len(gots), len(refs))
@@ -367,6 +369,21 @@ class TestUopSim(unittest.TestCase):
       with self.subTest(op=u.op), self.assertRaisesRegex(NotImplementedError, f"eval_uop_sink: {u.op}"):
         eval_uop_sink(u.sink(), {}, {})
 
+  def test_stage_identity(self):
+    i,j = UOp.range(3, 0), UOp.range(2, 1)
+    dst = UOp.param(0, dtypes.int, 6)
+    for rs in ((i,j), ()):
+      x = (i*2+j).cast(dtypes.int)
+      out = np.full(6, -1, np.int32)
+      eval_uop_sink(dst.index(i*2+j).store(x.stage(*rs, arg=StageOpts(None, AddrSpace.LOCAL)).index(*rs)).end(i,j).sink(), {0:out}, {})
+      np.testing.assert_array_equal(out, np.arange(6))
+
+  def test_unsupported_stage(self):
+    i,j = UOp.range(2, 0), UOp.range(2, 1)
+    stage = (i+j).stage(i, j, arg=StageOpts(None, AddrSpace.LOCAL))
+    for u in (stage, stage.index(i), stage.index(j, i), stage.index(i, j+1)):
+      with self.subTest(u=u), self.assertRaisesRegex(NotImplementedError, "STAGE"): eval_uop_sink(u.sink(), {}, {})
+
 class TestTTStages(unittest.TestCase):
   def setUp(self):
     self.i, self.j = UOp.range(3, 0), UOp.range(5, 1)
@@ -383,6 +400,25 @@ class TestTTStages(unittest.TestCase):
     for g, dependent in [(self.i < 2, False), (self.j < 2, True)]:
       outer = g.where(inner, 0).reduce(self.i, arg=Ops.ADD)
       self.assertIs(tt_stage1(outer.sink()).src[0], outer if dependent else g.where(self.x, 0).reduce(self.j, self.i, arg=Ops.ADD))
+
+  def test_stage4_scalar_read_modify_write(self):
+    idx = UOp.param(0, dtypes.int, 1).index(0)
+    ren = TTRenderer(Target("TT"))
+    staged = tt_stage4_stage(idx.store(idx+1).sink(), ren)
+    (stage,) = (s for s in staged.toposort() if s.op is Ops.STAGE)
+    self.assertEqual(stage.src, (idx,))
+    self.assertEqual(stage_bytes(stage), dtypes.int.itemsize)
+    self.assertIs(staged.src[0], idx.store(stage.index()+1))
+    self.assertIs(tt_stage4_stage(staged, ren), staged)
+
+  def test_stage4_slab_divisors(self):
+    for tiles,sg in ((1,1), (7,7), (11,1), (18,6), (24,8)):
+      with self.subTest(tiles=tiles):
+        k = UOp.range(tiles, 0, AxisType.WEAK)
+        ld = UOp.param(0, dtypes.int, tiles).index(k)
+        red = tt_stage4_stage(ld.reduce(k, arg=Ops.ADD).sink(), TTRenderer(Target("TT"))).src[0]
+        self.assertEqual([r.src[0].arg for r in red.src[1:] if r.axis_type is AxisType.LOOP], [tiles//sg] if 1 < sg < tiles else [])
+        self.assertEqual([r.src[0].arg for r in red.src[1:] if r.axis_type is AxisType.WEAK], [sg if 1 < sg < tiles else tiles])
 
   def test_tile_step_conflict(self):
     i, j = UOp.range(7, 0, AxisType.WEAK), UOp.range(32, 1, AxisType.WEAK)
@@ -475,12 +511,39 @@ class TestTTStages(unittest.TestCase):
         replay = Scheduler(tiles, ren)
         for opt in opts: replay.apply_opt(opt)
         self.assertIs(replay.ast, grid)
-        def lanes(s): return {u.src[0].arg.slot:self.lane_coefficients(u) for u in s.toposort() if u.op is Ops.INDEX}
+        def lanes(s): return {u.src[0].arg.slot:self.lane_coefficients(u) for u in s.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM}
         self.assertEqual(lanes(tiles), lanes(grid))
         if m > 1:
           axes_by_param = {u.src[0].arg.slot:{r for r in u.ranges if r.axis_type is AxisType.GLOBAL} for u in grid.toposort() if u.op is Ops.INDEX}
           self.assertEqual([len(axes_by_param[i]) for i in (1, 2)], [1, 1])
           self.assertTrue(axes_by_param[1].isdisjoint(axes_by_param[2]))
+
+        staged = tt_stage4_stage(grid, ren)
+        topo = staged.toposort()
+        loops = [r for r in topo if r.op is Ops.RANGE and r.axis_type is AxisType.LOOP]
+        self.assertEqual([r.src[0].arg for r in loops], [k//16//SLAB_TILES])
+        (red,) = (r for r in topo if r.op is Ops.REDUCE)
+        self.assertIn(loops[0], red.src[1:])
+        self.assertEqual([r.src[0].arg for r in red.src[1:] if r.axis_type is AxisType.WEAK], [SLAB_TILES])
+        stages = [s for s in topo if s.op is Ops.STAGE]
+        self.assertCountEqual([s.src[0].src[0].arg.slot for s in stages], [1, 2])
+        for s in stages:
+          self.assertIs(s.arg.addrspace, AddrSpace.LOCAL)
+          rs = sorted((r for r in s.src[0].ranges if r.axis_type not in (AxisType.GLOBAL, AxisType.LOOP)), key=lambda r:r.axis_id)
+          self.assertEqual(s.src[1:], tuple(rs))
+          self.assertIn(s.index(*rs), topo)
+        a_axes,b_axes = [mcast_axes(s, staged) for s in sorted(stages, key=lambda s:s.src[0].src[0].arg.slot)]
+        if m > 1:
+          self.assertEqual((len(a_axes), len(b_axes)), (1,1))
+          self.assertNotEqual(a_axes, b_axes)
+        else:
+          self.assertCountEqual(a_axes, [r for r in topo if r.op is Ops.RANGE and r.axis_type is AxisType.GLOBAL])
+          self.assertEqual(b_axes, ())
+        self.assertTrue(all(st.src[0].src[0].op is Ops.PARAM for st in topo if st.op is Ops.STORE))
+        self.assertEqual(lanes(staged), lanes(grid))
+        lowered = graph_rewrite(staged, pm_add_local_buffers, ctx=itertools.count(1+max(p.arg.slot for p in topo if p.op is Ops.PARAM)))
+        bufs = [b for b in lowered.toposort() if b.op is Ops.BUFFER and b.arg.addrspace is AddrSpace.LOCAL]
+        self.assertCountEqual([b.max_numel() for b in bufs], [stage_bytes(s)//s.dtype.itemsize for s in stages])
 
   def test_stage3_common_store_ranges(self):
     ren = TTRenderer(Target("TT"))

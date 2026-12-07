@@ -151,6 +151,7 @@ def eval_uop_sink(sink:UOp, bufs:dict[int, np.ndarray], scalar_args:dict[int, in
       res = LaneVal(np.asarray(scalar_args[u.arg.slot], dtype=_np_dtype(u.dtype)), ())
     elif u.op is Ops.RANGE:
       res = LaneVal(np.arange(u.src[0].arg, dtype=_np_dtype(u.dtype)), (u,))
+    elif u.op is Ops.INDEX and u.src[0].op is Ops.STAGE: res = value(u.src[0].src[0])
     elif u.op is Ops.INDEX:
       buf, indices, valid, _, axes = access(u)
       arr = np.zeros(valid.shape, dtype=buf.dtype)
@@ -184,11 +185,14 @@ def eval_uop_sink(sink:UOp, bufs:dict[int, np.ndarray], scalar_args:dict[int, in
 
   if sink.op is not Ops.SINK: raise NotImplementedError(f"eval_uop_sink: {sink.op}")
   structure = (Ops.END, Ops.NOOP, Ops.SINK)
-  supported = GroupOp.Elementwise | {Ops.RANGE, Ops.CONST, Ops.REDUCE, Ops.STORE, Ops.INDEX, *structure}
+  supported = GroupOp.Elementwise | {Ops.RANGE, Ops.CONST, Ops.REDUCE, Ops.STORE, Ops.INDEX, Ops.STAGE, *structure}
   # PARAM sources describe buffer shapes, not executable values.
   topo = sink.toposort(gate=lambda x: x.op is not Ops.PARAM)
   for u in topo:
     if u.op not in supported or (u.op is Ops.RANGE and u.src[0].op is not Ops.CONST): raise NotImplementedError(f"eval_uop_sink: {u.op}")
+    if any(s.op is Ops.STAGE for s in u.src):
+      if u.op is not Ops.INDEX or u.src[0].op is not Ops.STAGE or u.src[1:] != u.src[0].src[1:] or any(r.op is not Ops.RANGE for r in u.src[1:]):
+        raise NotImplementedError("eval_uop_sink: non-identity STAGE")
   # Even a scalar store independent of its enclosing RANGE has no iterations inside a zero-trip END.
   if empty := {u for u in topo if u.op is Ops.RANGE and u.src[0].arg == 0}:
     topo = sink.toposort(gate=lambda x: x.op is not Ops.PARAM and not (x.op is Ops.END and empty.intersection(x.src[1:])))

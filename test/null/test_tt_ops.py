@@ -6,10 +6,12 @@ from tinygrad.dtype import _from_np_dtype
 from tinygrad.helpers import Context, Target, prod
 from tinygrad.uop.ops import Ops, GroupOp, UOp, AxisType
 from tinygrad.codegen import preprocess_logical_sink, create_linear, schedule_cache
+from tinygrad.codegen.opt import OptOps
+from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.codegen.hcq2 import unwrap_view
 from tinygrad.codegen.tile import apply_tile_layout, default_tile_layout
 from tinygrad.renderer.tt import TTRenderer
-from tinygrad.renderer.tt.lower import tt_stage1, tt_stage2
+from tinygrad.renderer.tt.lower import choose_grid, grid_size, tt_stage1, tt_stage2, tt_stage3_grid
 from tinygrad.renderer.tt.ops import tt_lower_to_ops, tt_plan_stats
 from tinygrad.renderer.tt.sim import eval_uop_sink, pack_tiled, unpack_tiled, sim_tt_sink, _np_dtype
 
@@ -487,7 +489,8 @@ class TestUopSim(unittest.TestCase):
     refs = _run_cpu_ref(fn, *arrs, training=training)
     ren = TTRenderer(Target("TT"))
     for name, stage, physical in [("logical", lambda s: s, False), ("stage1", tt_stage1, False),
-                                  ("stage2", lambda s: tt_stage2(tt_stage1(s), ren), True)]:
+                                  ("stage2", lambda s: tt_stage2(tt_stage1(s), ren), True),
+                                  ("stage3", lambda s: tt_stage3_grid(tt_stage2(tt_stage1(s), ren), ren), True)]:
       with self.subTest(stage=name):
         gots = _run_uop_sim(fn, *arrs, stage=stage, physical=physical, training=training, poison=True)
         self.assertEqual(len(gots), len(refs))
@@ -600,10 +603,9 @@ class TestTTStages(unittest.TestCase):
     self.assertEqual(steps, {UOp.range(8, 0, AxisType.WEAK):8, j:16})
     self.assertTrue(steps.keys() <= physical.toposort().keys())
 
-  def tile_lanes(self, idx, tc):
+  def lane_coefficients(self, idx):
     offset = idx.src[1].get_idx()
     lanes = {r for r in offset.ranges if r.axis_type is AxisType.UPCAST}
-    self.assertEqual(len(lanes), 2)
     for u in offset.toposort():
       if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD): self.assertTrue(lanes.isdisjoint(u.ranges), offset.render(simplify=False))
     coeffs = {}
@@ -612,8 +614,12 @@ class TestTTStages(unittest.TestCase):
       lane, coef = (term.src[0], term.src[1].arg) if term.op is Ops.MUL and term.src[1].op is Ops.CONST else (term, 1)
       self.assertIn(lane, lanes)
       coeffs[lane] = coeffs.get(lane, 0) + coef
+    return coeffs
+
+  def tile_lanes(self, idx, tc):
+    coeffs = self.lane_coefficients(idx)
     self.assertCountEqual(coeffs.values(), (tc, 1))
-    return tuple(sorted(lanes, key=coeffs.__getitem__, reverse=True))
+    return tuple(sorted(coeffs, key=coeffs.__getitem__, reverse=True))
 
   def test_stage2_tile_indices(self):
     for matmul, shapes in [(False, ((77, 1000), (77, 1000))), (True, ((77, 300), (300, 200)))]:
@@ -633,6 +639,57 @@ class TestTTStages(unittest.TestCase):
           self.assertEqual((lanes[1][0], lanes[2][1]), (row, col))
           self.assertIs(lanes[1][1], lanes[2][0])
         else: self.assertEqual((lanes[1], lanes[2]), ((row, col), (row, col)))
+
+  def test_choose_grid(self):
+    for sizes, axes, makespan in [((1, 256), ((1, 13), (1, 10)), 2), ((32, 32), ((0, 11), (1, 8)), 12),
+                                  ((5,), ((0, 5), None), 1), ((), (None, None), 1)]:
+      with self.subTest(sizes=sizes):
+        choice = choose_grid(sizes)
+        self.assertEqual(choice, axes)
+        parts = [1] * len(sizes)
+        for a in choice:
+          if a is not None: parts[a[0]] *= a[1]
+        self.assertEqual(prod((t+g-1)//g for t,g in zip(sizes, parts)), makespan)
+
+  def test_stage3_matmul_grid(self):
+    ren = TTRenderer(Target("TT"))
+    for m,k,n in ((1,4096,4096), (512,512,512)):
+      with self.subTest(m=m), patch.object(Device.get_class("NULL"), "tile_shape", (16, 16)), Context(DEV="NULL", NO_MEMORY_PLANNER=1):
+        schedule_cache.clear()
+        a,b = (Tensor.empty(*s, dtype=dtypes.float32, device="NULL").realize() for s in ((m,k), (k,n)))
+        lin = create_linear((a @ b).export()[0])
+        (tiles,) = (tt_stage2(tt_stage1(preprocess_logical_sink(c.body)), ren) for c in lin.src if c.op is Ops.CALL and c.body.op is Ops.SINK)
+        grid = tt_stage3_grid(tiles, ren)
+        axes = choose_grid(((m+15)//16, n//16))
+        self.assertEqual(grid_size(grid), (*[a[1] if a else 1 for a in axes], 1))
+        self.assertEqual(sum(r.op is Ops.RANGE and r.axis_type is AxisType.GLOBAL for r in grid.backward_slice), sum(a is not None for a in axes))
+        opts = grid.arg.applied_opts
+        self.assertEqual([o.arg for o in opts if o.op is OptOps.PADTO], [130 if m == 1 else 11])
+        self.assertEqual([o.arg for o in opts if o.op is OptOps.SPLIT], [(a[1], AxisType.GLOBAL, True) for a in reversed(axes) if a])
+        replay = Scheduler(tiles, ren)
+        for opt in opts: replay.apply_opt(opt)
+        self.assertIs(replay.ast, grid)
+        def lanes(s): return {u.src[0].arg.slot:self.lane_coefficients(u) for u in s.toposort() if u.op is Ops.INDEX}
+        self.assertEqual(lanes(tiles), lanes(grid))
+
+  def test_stage3_common_store_ranges(self):
+    ren = TTRenderer(Target("TT"))
+    i,j = UOp.range(3, 0, AxisType.WEAK), UOp.range(5, 1, AxisType.WEAK)
+    p,q = UOp.param(0, dtypes.int, 15), UOp.param(1, dtypes.int, 5)
+    store = q.index(j).store(2).end(j)
+    self.assertEqual(grid_size(tt_stage3_grid(store.sink(p.index(i*5+j).store(1).end(i, j)), ren)), (5, 1, 1))
+    disjoint = store.sink(p.index(i).store(1).end(i))
+    self.assertIs(tt_stage3_grid(disjoint, ren), disjoint)
+    self.assertEqual(grid_size(disjoint), (1, 1, 1))
+
+  def test_stage3_padded_store(self):
+    i = UOp.range(256, 0, AxisType.WEAK)
+    dst = UOp.param(0, dtypes.int, 260)
+    grid = tt_stage3_grid(dst.index(i).store(i.cast(dtypes.int)).end(i).sink(), TTRenderer(Target("TT")))
+    buf = np.full(260, -1, np.int32)
+    eval_uop_sink(grid, {0: buf}, {})
+    np.testing.assert_array_equal(buf[:256], np.arange(256))
+    np.testing.assert_array_equal(buf[256:], -1)
 
 if __name__ == "__main__":
   unittest.main()

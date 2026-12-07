@@ -55,7 +55,7 @@ class TTCompiler(Compiler): # TT programs are assembled by the renderer; this on
 class TTRenderer(ISARenderer):
   device = "TT"
   has_local = False
-  global_max = (138, 10, 1)
+  global_max = (13, 10, 1)
   code_for_op = {x: lambda: None for x in (
     Ops.ADD, Ops.SUB, Ops.MUL, Ops.NEG, Ops.MAX, Ops.RECIP, Ops.EXP2, Ops.LOG2, Ops.SQRT, Ops.SIN,
     Ops.THREEFRY, Ops.CMPLT, Ops.CMPEQ, Ops.CMPNE, Ops.AND, Ops.OR, Ops.XOR, Ops.SHL, Ops.SHR, Ops.TRUNCDIV, Ops.TRUNCMOD,

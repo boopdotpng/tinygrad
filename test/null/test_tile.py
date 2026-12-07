@@ -51,12 +51,12 @@ class TestTiledStorage(unittest.TestCase):
       self.assertEqual(len(cmps), 1)
       self.assertEqual(cmps[0].src[1].arg, 300)
 
-      # Softmax [77, 1000]: final normalize kernel has zero masks and zero div/mod
+      # Softmax [77, 1000]: one kernel (row max and row sum fused), zero div/mod, masks only on the two reduction K tails
       lin = a.softmax(-1).schedule_linear()
       sinks = [lower_sink(c.src[0]) for c in lin.src if c.src[0].op is Ops.SINK]
-      self.assertEqual(len(sinks), 3)
-      self.assertEqual(sum(1 for u in sinks[-1].toposort() if u.op is Ops.WHERE), 0)
-      self.assertEqual(sum(1 for u in sinks[-1].toposort() if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD)), 0)
+      self.assertEqual(len(sinks), 1)
+      self.assertLessEqual(sum(1 for u in sinks[0].toposort() if u.op is Ops.WHERE), 2)
+      self.assertEqual(sum(1 for u in sinks[0].toposort() if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD)), 0)
 
       # Decode [2, 4, 1, 77]: H=1 uses r=1 (zero 8x row bloat)
       d = Tensor.empty(2, 4, 1, 77, device="NULL").realize()
@@ -105,6 +105,23 @@ class TestTiledStorage(unittest.TestCase):
     on = gathers()
     self.assertLess(on, off)
     self.assertLessEqual(on, 1)  # only the first conv's sliding window over the (boundary) input's tiled H, W
+
+  def test_row_reductions_fuse(self):
+    # tiled devices: a row statistic fuses into its broadcast consumer, no graph-level reduce split (the lowering reduces
+    # across cores); matmuls (contractions) are never inlined, BatchNorm (channel axis in the middle) stays split
+    from tinygrad.codegen import schedule_cache
+    def nk(t): return sum(c.src[0].op is Ops.SINK for c in t.schedule_linear().src)
+    with patch.object(Device.get_class("NULL"), "tile_shape", (16, 16)), Context(DEV="NULL", TRAINING=1):
+      schedule_cache.clear()
+      x = Tensor.empty(77, 4096)
+      self.assertEqual(nk(x * (x.square().mean(-1, keepdim=True) + 1e-5).rsqrt()), 1)
+      self.assertEqual(nk(Tensor.empty(1, 4096).square().mean(-1, keepdim=True).rsqrt() * Tensor.empty(1, 4096)), 1)
+      self.assertEqual(nk(x.layernorm()), 1)
+      self.assertEqual(nk(Tensor.empty(8, 77, 77).softmax(-1)), 1)
+      self.assertEqual(nk(Tensor.empty(4096, 4096).sum()), 1)
+      q, k = Tensor.empty(8, 77, 64), Tensor.empty(8, 77, 64)
+      self.assertEqual(nk((q @ k.transpose(-1, -2)).softmax(-1) @ k), 2)  # the scores matmul is realized, not recomputed
+      self.assertGreater(nk(nn.BatchNorm(64)(Tensor.empty(8, 64, 28, 28))), 1)
 
   def test_int_div_no_trap_on_padding(self):
     # padded lanes load 0: integer division must not run on them (SIGFPE on CPU)

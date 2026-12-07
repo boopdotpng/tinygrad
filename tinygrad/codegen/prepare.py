@@ -7,7 +7,7 @@ from tinygrad.helpers import prod, getenv, all_int, DEBUG, SPLIT_REDUCEOP, OPENP
 from tinygrad.codegen.indexing import apply_movement_op
 from tinygrad.codegen.allreduce import create_allreduce_function
 from tinygrad.codegen.multi import multi_pm
-from tinygrad.codegen.tile import choose_tile_layout, _can_compute
+from tinygrad.codegen.tile import dev_tile_shape, choose_tile_layout, _can_compute
 
 def forward_call_outputs(sink:UOp) -> UOp:
   placed:dict[UOp, UOp] = {}
@@ -109,6 +109,9 @@ def _no_local_workers(dev) -> int:
 def split_reduceop(reduce:UOp, x:UOp):
   if prod(reduce.shape) == 0: return None
   if not SPLIT_REDUCEOP or not all_int(x.shape): return None
+  # tiled devices (Tenstorrent) reduce across cores inside one kernel: a graph-level split would only add a kernel boundary
+  # (and break reduce->broadcast fusion), so the reduce stays whole for the lowering to distribute
+  if dev_tile_shape(x.device) is not None: return None
   workers = _no_local_workers(x.device)
   # Without local workgroup reduces (GROUP), split medium-sized reduces across global workers when outputs won't saturate them.
   threshold = getenv("REDUCEOP_SPLIT_THRESHOLD", 1024 if workers > 1 and prod(reduce.shape) < workers*512 else 32768)

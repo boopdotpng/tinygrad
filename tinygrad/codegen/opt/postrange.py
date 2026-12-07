@@ -10,7 +10,8 @@ from tinygrad.codegen.simplify import pm_flatten_range
 from tinygrad.renderer import Renderer
 
 split_targets = {AxisType.UPCAST: (AxisType.GLOBAL, AxisType.LOCAL, AxisType.WEAK),
-                 AxisType.LOCAL: (AxisType.GLOBAL, AxisType.WEAK)}
+                 AxisType.LOCAL: (AxisType.GLOBAL, AxisType.WEAK),
+                 AxisType.GLOBAL: (AxisType.WEAK, AxisType.LOOP)} # devices with a fixed core grid loop over several items per core
 
 class Scheduler:
   def __init__(self, ast:UOp, ren:Renderer):

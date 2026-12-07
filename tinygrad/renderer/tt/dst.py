@@ -1,12 +1,12 @@
 # flake8: noqa: E702
-"""Physical-slot Dst allocator, L1 byte-ring allocator, and field-level Tensix config StateTracker."""
+"""Physical-slot Dst allocator and field-level Tensix config StateTracker."""
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.renderer.tt.isa import ins
-from tinygrad.runtime.autogen.tt import cfg, hw, tensix
+from tinygrad.runtime.autogen.tt import cfg, tensix
 
 DST_HALF_SLOTS = 64
 DST_TOTAL_SLOTS = 128
@@ -59,65 +59,6 @@ def alloc_dst(items:list[tuple[Any, int, tuple[Any, ...], bool]], loops:list[tup
   return DstLayout(slots, formats, peak, peak <= DST_HALF_SLOTS and not mixed)
 
 # ---- Byte-based L1 circular buffer (ring) allocator ----
-
-@dataclass(frozen=True)
-class Ring:
-  """Byte-addressed L1 circular buffer shared between two RISCs (e.g. BRISC->TRISC0 or TRISC2->NCRISC).
-  Control block in hot GP_L1 window [CTRL_BASE, CTRL_BASE+0x1000) (zeroed by worker firmware after each kernel):
-    ctrl + 0: wr_bytes (monotonic bytes published by producer)
-    ctrl + 4: rd_bytes (monotonic bytes consumed by consumer)
-    ctrl + 8: mcast/aux state (optional)
-  """
-  base: int        # L1 data start (64-byte aligned for DRAM C64)
-  ctrl: int        # L1 control block in [CTRL_BASE, CTRL_BASE + CTRL_MAX)
-  slot_bytes: int  # bytes per ring slot (64-byte aligned)
-  depth: int       # number of slots (>= 2; power of 2 preferred)
-  @property
-  def ring_bytes(self) -> int: return self.slot_bytes * self.depth
-  @property
-  def buffer(self) -> UOp:
-    return UOp.placeholder((self.ring_bytes,), dtypes.uint8, self.base, AddrSpace.LOCAL, name="ring")
-  @property
-  def address(self) -> UOp: return self.buffer.getaddr("TT").cast(dtypes.int32)
-
-  @property
-  def wr_ptr(self) -> int: return self.ctrl
-  @property
-  def rd_ptr(self) -> int: return self.ctrl + 4
-
-def _align(x:int, a:int) -> int: return (x + a - 1) & ~(a - 1)
-
-class ByteRings:
-  def __init__(self):
-    self.ctrl = hw.CTRL_BASE
-    self.data = hw.CTRL_BASE + hw.CTRL_MAX
-    self.rings: list[Ring] = []
-
-  def alloc(self, slot_bytes:int, depth:int=4, ctrl_size:int=32) -> Ring:
-    assert depth >= 2, "every ring must be at least double-buffered"
-    sb = _align(max(slot_bytes, 64), 64)
-    r = Ring(self.data, self.ctrl, sb, depth)
-    self.ctrl += _align(ctrl_size, 32)
-    self.data += r.ring_bytes
-    if self.ctrl - hw.CTRL_BASE > hw.CTRL_MAX: raise MemoryError(f"ring control exceeds CTRL_MAX ({hw.CTRL_MAX} B)")
-    if self.data > hw.L1_SIZE: raise MemoryError(f"rings end at {self.data:#x}, past worker L1 ({hw.L1_SIZE:#x})")
-    self.rings.append(r)
-    return r
-
-  def alloc_ctrl(self, nbytes:int) -> int:
-    addr = self.ctrl
-    self.ctrl += _align(nbytes, 32)
-    if self.ctrl - hw.CTRL_BASE > hw.CTRL_MAX: raise MemoryError(f"control region exceeds CTRL_MAX ({hw.CTRL_MAX} B)")
-    return addr
-
-  def alloc_raw(self, nbytes:int) -> int:
-    addr = self.data
-    self.data += _align(max(nbytes, 64), 64)
-    if self.data > hw.L1_SIZE: raise MemoryError(f"L1 buffer ends at {self.data:#x}, past worker L1 ({hw.L1_SIZE:#x})")
-    return addr
-
-  @property
-  def ctrl_bytes(self) -> int: return _align(self.ctrl - hw.CTRL_BASE, 64)
 
 # ---- Field-level Tensix config StateTracker ----
 

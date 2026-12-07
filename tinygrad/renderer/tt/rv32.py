@@ -5,7 +5,7 @@ from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.helpers import Target, flatten
 from tinygrad.uop import FastEnum, Ops, auto
 from tinygrad.uop.ops import PatternMatcher, UOp, UPat, graph_rewrite
-from tinygrad.renderer.x86 import ISARenderer, LinearContext, regs, rdef, vdef, vreg, reg_req
+from tinygrad.renderer.x86 import ISARenderer, LinearContext, regs, rdef, vdef, vreg
 from tinygrad.renderer.tt.isa import TensixInsn
 from tinygrad.runtime.autogen.tt import hw, rv32, tensix
 
@@ -60,9 +60,6 @@ def _is_imm(x:UOp) -> bool: return _strip_cast(x).op is Ops.CONST
 def _imm_val(x:UOp) -> int: return int(_strip_cast(x).arg)
 def _fits12(v:int) -> bool: return -2048 <= v <= 2047
 def _cc(v:int) -> UOp: return UOp.cconst(v, dtypes.int32)
-def _pin(x:UOp, r:UOp) -> UOp:
-  dt = dtypes.int32 if x.dtype in dtypes.weaks else x.dtype
-  return UOp.ins(RVOps.MOV, (x,), dt, reg_req(dt, (r,)))
 def _label(x:UOp) -> UOp: return UOp.ins(RVOps.LABEL, (x,), dtypes.void)
 
 def rv_li_words(rd:int, val:int) -> list[int]:

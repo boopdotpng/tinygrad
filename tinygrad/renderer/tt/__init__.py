@@ -30,12 +30,6 @@ class Role:
   ctrl_bytes: int
   grid_2d: bool = False
 
-def split_threefry(counter:UOp, key:UOp) -> UOp:
-  from tinygrad.renderer.tt.sfpu import SFPUOps
-  halves = tuple(w.cast(dtypes.uint32) for x in (counter, key) for w in (x, x >> 32))
-  lo, hi = (UOp.ins(op, halves, dtypes.uint32).cast(dtypes.uint64) for op in (SFPUOps.THREEFRY_LO, SFPUOps.THREEFRY_HI))
-  return lo | (hi << 32)
-
 def program_info_from_logical_sink(sink:UOp, global_size:tuple[int, int, int], target:Target) -> ProgramInfo:
   """Extract ProgramInfo from a logical SINK (before pm_add_loads, where buffer reads are bare Ops.INDEX on PARAM)."""
   topo = sink.toposort()

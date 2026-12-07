@@ -1,35 +1,11 @@
-import functools, unittest, numpy as np
+import unittest, numpy as np
 from tinygrad import Tensor, Device, TinyJit, Variable, dtypes
 from tinygrad.device import Buffer
-from tinygrad.uop.ops import UOp, Ops, KernelInfo, ProgramInfo
-from tinygrad.renderer.tt import pack_program
 from tinygrad.runtime.ops_tt import RING_DEPTH
-
-@functools.cache
-def plus_one(n:int) -> tuple[bytes, int]:
-  """x + 1 on n float32s, the kernel tinygrad schedules for it lowered by the TT compiler against the layout a realized [n]
-  buffer gets (dense rows of 16 in T(8) tiles) -> the packed program and the workers it runs on"""
-  from tinygrad.renderer.tt import lower, tile, uir
-  from tinygrad.renderer.tt.dtype import dtypes as tt_dtypes
-  from tinygrad.renderer.tt.layout import default_layout, of_tuple
-  lay, pitch = of_tuple(default_layout((n,), dtypes.float32))
-  ((k, _),) = uir.tinygrad_calls((Tensor.empty(n, dtype=dtypes.float32, device="CPU") + 1).contiguous())
-  args = [uir.Arg(f"b{i}", i, tt_dtypes.fp32, (-(-n // pitch), pitch), lay) for i in range(2)]
-  workers = 10 * int(Device[Device.DEFAULT].renderer.target.get("cols", 14)) - 2
-  images, layout, _, _ = lower.lower(tile.tile(k, workers, pitch), args)
-  return pack_program(images, layout.ctrl_bytes), workers
-
-def add_one(out:UOp, inp:UOp) -> UOp:
-  assert out.numel() % 128 == 0, "whole 8 x 16 tiles"
-  image, workers = plus_one(out.numel())
-  sink = UOp.sink(out.base, inp.base, arg=KernelInfo(f"plus_one_{out.numel()}"))
-  info = ProgramInfo.from_sink(sink, Device[Device.DEFAULT].renderer.target)
-  info = ProgramInfo((workers, 1, 1), (1, 1, 1), info.params, info.globals, (0,), (1,), info.target)
-  return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR), UOp(Ops.SOURCE, arg=""), UOp(Ops.BINARY, arg=image)), arg=info)
 
 def tt(x, dtype=np.float32) -> Tensor: return Tensor(np.array(x, dtype=dtype), device=Device.DEFAULT).realize()
 def empty(n:int) -> Tensor: return Tensor.empty(n, dtype=dtypes.float32, device=Device.DEFAULT).contiguous().realize()
-def add(x:Tensor) -> Tensor: return Tensor.custom_kernel(empty(x.numel()), x, fxn=add_one)[0]
+def add(x:Tensor, n:Tensor|int=1) -> Tensor: return (x + n).contiguous()
 
 @unittest.skipUnless(Device.DEFAULT.split(":")[0] == "TT", "requires a TT device")
 class TestTT(unittest.TestCase):

@@ -30,7 +30,7 @@ class RegisterStage(StageOpts):
 def _restage(x:UOp, opts:StageOpts, axes:tuple[UOp, ...]) -> UOp: return x.stage(*axes, arg=opts).index(*axes)
 
 def tt_stage5_dst(sink:UOp) -> UOp:
-  from tinygrad.renderer.tt.lower import contraction, stage_axes
+  from tinygrad.renderer.tt.lower import contraction, index_stride, stage_axes, strip_operand
   def place(st:UOp) -> UOp:
     idx, val = st.src[:2]
     if _staged(val, AddrSpace.LOCAL) and not (val.src[0].src[0].op is Ops.INDEX and val.src[0].src[0].src[0].op is Ops.PARAM): return st
@@ -53,13 +53,15 @@ def tt_stage5_dst(sink:UOp) -> UOp:
       while body.op in (Ops.CAST, Ops.WHERE):
         if body.op is Ops.WHERE: guards.append(body.src[0])
         body = body.src[int(body.op is Ops.WHERE)]
-      # The operand containing the contiguous output lane (N) is the right matrix, read through SrcA.
-      off = idx.src[1].get_idx()
-      n = next((r for r in _lanes(idx) if r in off.split_uop(Ops.ADD)), None)
+      # The operand with the most contiguous output lane only it reads (N) is the right matrix, read through SrcA (as lower.matrix_lanes).
+      excl = [r for r in _lanes(idx) if (r in body.src[0].ranges) != (r in body.src[1].ranges)]
+      n = min(excl, key=lambda r:s if (s:=index_stride(idx, r)) is not None and s > 0 else 1 << 62, default=None)
       operands = []
       for i,x in enumerate(body.src):
         reg = "SrcA" if (n in x.ranges if n is not None else i == 1) else "SrcB"
-        operands.append(unpack(x, RegisterStage(None, AddrSpace.REG, register=reg), guards))
+        # The unpacker converts between float formats, and a zero gate on one operand is its INDEX's own valid.
+        x, own = strip_operand(x)
+        operands.append(unpack(x, RegisterStage(None, AddrSpace.REG, register=reg), guards+own))
       term = operands[0]*operands[1]
       subs[red] = red.replace(src=(term.cast(red.src[0].dtype), *red.src[1:]))
     val = val.substitute(subs, walk=True)

@@ -95,9 +95,21 @@ def contraction_operands(r:UOp) -> tuple[UOp, UOp]:
   while body.op in (Ops.CAST, Ops.WHERE): body = body.src[1] if body.op is Ops.WHERE else body.src[0]
   return body.src[0], body.src[1]
 
+def is_zero(x:UOp) -> bool:
+  while x.op is Ops.CAST: x = x.src[0]
+  return x.op is Ops.CONST and float(x.arg) == 0
+
+def strip_operand(x:UOp) -> tuple[UOp, list[UOp]]:
+  """A matrix operand without float conversions (the unpacker's) and zero gates (which become the INDEX's own valid)."""
+  gates = []
+  while (x.op is Ops.CAST and dtypes.is_float(x.dtype) and dtypes.is_float(x.src[0].dtype)) or (x.op is Ops.WHERE and is_zero(x.src[2])):
+    if x.op is Ops.WHERE: gates.append(x.src[0])
+    x = x.src[1] if x.op is Ops.WHERE else x.src[0]
+  return x, gates
+
 def operand_index(x:UOp) -> UOp|None:
-  """The one INDEX a matrix operand reads, through float conversions (the unpacker's) and zero gates (the INDEX's own valid)."""
-  while x.op is Ops.CAST and dtypes.is_float(x.dtype) and dtypes.is_float(x.src[0].dtype): x = x.src[0]
+  """The one INDEX a matrix operand reads."""
+  x = strip_operand(x)[0]
   return x if x.op is Ops.INDEX and x.src[0].op is Ops.PARAM else None
 
 def index_stride(idx:UOp, r:UOp) -> int|None:

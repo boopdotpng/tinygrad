@@ -223,8 +223,12 @@ def choose_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...], writes
   def widths(n:int): return sorted({n, *(1<<j for j in range(n.bit_length()))}, reverse=True)
   # A reduction axis is either resident whole (its operands are read once) or streamed in slabs of at most SLAB_TILES.
   # A reduction axis is resident whole only up to SLAB_TILES: its tiles are live in Dst at once.
-  slabs = list(itertools.product(*({n if n <= SLAB_TILES else d, d} if (d:=next(d for d in widths(n) if d <= SLAB_TILES and
+  # Several reduction axes are resident together only while an operand's window along them stays within SLAB_TILES fp32 tiles (SFPU
+  # programs hold it in Dst).
+  slabs = list(itertools.product(*({n if n <= SLAB_TILES else d, d, 1} if (d:=next(d for d in widths(n) if d <= SLAB_TILES and
                                     (i not in no_pad or n%d == 0))) else {n} for i,n in enumerate(ks,nout))))
+  def resident(ld:Access, window:tuple[int, ...]) -> bool:
+    return ld.per_tile * prod(window[i] for i in ld.axes if i >= nout) <= SLAB_TILES*256*4
   @functools.cache
   def windows(output:tuple[int, ...]):
     candidates = []
@@ -235,7 +239,7 @@ def choose_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...], writes
       for slab in slabs:
         window = block+slab
         free = L1_BUDGET - sum(ring_bytes(ld.size(window)) for ld in reads+writes)
-        if free < 0: continue
+        if free < 0 or not all(resident(ld, window) for ld in reads): continue
         trips = tuple(n//d for n,d in zip(output,block)) + tuple(ceildiv(n,d) for n,d in zip(ks,slab))
         extent = tuple(d*t for d,t in zip(window,trips))
         local = tuple(ld.read_bytes(window, trips) for ld in reads)

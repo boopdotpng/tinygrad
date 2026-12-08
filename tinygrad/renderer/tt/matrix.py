@@ -7,9 +7,9 @@ the next writer of a slot once it has unpacked what the slot held. TRISC0 unpack
 one Dst half per output block while TRISC2 packs the other: the FP32 partial is added to L1 by the packer, and in the last slab
 TRISC0 first unpacks the partial back into Dst, so the block leaves through the packer in the output format."""
 from __future__ import annotations
-import itertools, math
+import itertools
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import ceildiv, getenv, prod, round_up
+from tinygrad.helpers import DEBUG, ceildiv, prod, round_up
 from tinygrad.renderer.tt import roles as tt
 from tinygrad.renderer.tt.dst import config
 from tinygrad.renderer.tt.isa import ins, immediate
@@ -20,7 +20,7 @@ from tinygrad.runtime.autogen.tt import cfg, hw, tensix
 from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, UOp, UPat, graph_rewrite
 from tinygrad.uop.symbolic import symbolic
 
-SLOTS = getenv("TT_MM_SLOTS", 3)   # slab buffers per operand, at most
+SLOTS = 3        # slab buffers per operand, at most
 TID = 4          # NoC transaction ids: TID A's reads, TID+1 B's, TID+2 the output's writes (0..3 belong to the firmware)
 SEM = 1          # math -> pack: Dst halves holding a finished block
 MAX_BURST = 0x4000
@@ -155,8 +155,7 @@ def emit_matrix(sink, schedule):
   def words(n): return [l1.control(16) for _ in range(n)]
   flag, cred, need = {x:words(nslot) for x in (a,b)}, {x:words(nslot) for x in (a,b)}, {x:words(nslot) for x in (a,b)}
   consumed, packed, loaded, out_wr, out_rd, staged = words(6)
-  if getenv("TT_MM_DEBUG"): print(f"matmul PM={PM} PN={PN} nM={nM} nN={nN} nS={nS} rm={rm} rn={rn} rk={rk} rows={rows} nslot={nslot} slots={slot_a},{slot_b} "
-                                  f"part={part_bytes} L1 end={l1.data:#x} ctrl={l1.ctrl:#x}")
+  if DEBUG >= 4: print(f"TT matmul: window {nM}x{nN} blocks of {rm}x{rn} faces, {nS} K slabs of {rk}, {PM}x{PN} passes, {nslot} slots")
 
   # ---- windows: the axes of a slab of each operand (rows outer) and of an output block, in L1 order ----
   grid = grid_axes(sink)
@@ -171,8 +170,9 @@ def emit_matrix(sink, schedule):
   care_src = {x:[c for c in clauses_of(idxs[x]) if c not in clauses_of(idxs[out])] for x in (a,b)}
   pass_sub: dict[UOp, dict[UOp, UOp]] = {a:{}, b:{}}
   def split(x, loop, npass, nper, ids):
-    pr, win = UOp.range(npass, ids[0], AxisType.LOOP), UOp.range(nper, ids[1], AxisType.LOOP)
-    pass_sub[x] = {loop:pr*nper+win}
+    # A pass one block wide has no window axis along that dimension.
+    pr, win = UOp.range(npass, ids[0], AxisType.LOOP), (UOp.range(nper, ids[1], AxisType.LOOP) if nper > 1 else None)
+    pass_sub[x] = {loop:pr*nper+win if win is not None else pr}
     expr = graph_rewrite(idxs[x].src[1].substitute(pass_sub[x]), symbolic+pm_distribute, name="tt matmul pass")
     idxs[x] = idxs[x].replace(src=(idxs[x].src[0], expr))
     return pr, win
@@ -215,9 +215,6 @@ def emit_matrix(sink, schedule):
       if 0 < (t:=int(c.src[1].vmin)-(nloops-1)*block) < block: return t
     return block
   tm, tn = tail(mloop,mr,rm,nM,PM), tail(nloop,nr,rn,nN,PN)
-  if getenv("TT_MM_DEBUG"):
-    for x in idxs: print("rows_at", x.arg.name if x.op is Ops.BUFFER else x, rows_at[x] if rows_at[x] is None else (len(rows_at[x][0]), rows_at[x][1]),
-                          "valid", [c.render() for c in idxs[x].src[1].get_valid().split_uop(Ops.AND)], "idx", idxs[x].src[1].get_idx().render())
   groups = {}
   for x in (a,b):
     missing = [g for g in grid if g not in idxs[x].ranges]

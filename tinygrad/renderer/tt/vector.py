@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.helpers import ceildiv, prod
 from tinygrad.uop.ops import AxisType, Ops, UOp, identity_element
-from tinygrad.renderer.tt.sfpu import SFPUOps, LANE_REDUCE, _op_src
+from tinygrad.renderer.tt.sfpu import SFPUOps, LANE_REDUCE, byte_pairs, dst_load, dst_store
 
 def footprints(n:int) -> int: return 2*ceildiv(n, 64)
 
@@ -55,7 +55,9 @@ def vector_program(st:UOp, dst, lanes_of, iota_row:int|None, tile_stride:dict[UO
     if u in carried: ret = carried[u]
     elif u.op is Ops.INDEX:
       row = place(u, lay, env)
-      ret = [UOp.ins(SFPUOps.LOAD, (_dst(dst.dtypes[u.buf_uop], row+2*f),), u.dtype) for f in range(nf)]
+      dt = dst.dtypes[u.buf_uop]
+      ret = [dst_load(_dst(dt, row+4*(f>>1)), u.dtype, f&1) if byte_pairs(dt, u.dtype) else dst_load(_dst(dt, row+2*f), u.dtype)
+             for f in range(nf)]
     elif u.op is Ops.RANGE:
       if u in env: ret = [_const(u.dtype, env[u])]*nf
       elif u in lay.strides:
@@ -133,5 +135,6 @@ def vector_program(st:UOp, dst, lanes_of, iota_row:int|None, tile_stride:dict[UO
     carried[dest] = vals
   row = place(dest, lay, {})
   out_dt = dst.dtypes[dest.buf_uop]
-  stores = [UOp.ins(SFPUOps.STORE, (_op_src(v), _dst(out_dt, row+2*f)), dtypes.void) for f,v in enumerate(vals)]
+  if byte_pairs(out_dt, dest.dtype): stores = [dst_store(vals[f], _dst(out_dt, row+2*f), vals[f+1]) for f in range(0, len(vals), 2)]
+  else: stores = [dst_store(v, _dst(out_dt, row+2*f)) for f,v in enumerate(vals)]
   return UOp.sink(*stores), len(vals)

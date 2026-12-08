@@ -20,8 +20,8 @@ class DstLayout:
 
   def row(self, value) -> int: return 8 * self.slots[value] // self.width(value)
   def width(self, value) -> int: return 2 if self.dtypes[value].itemsize == 4 else 1
-  def buffer(self, value, faces:int) -> UOp:
-    return UOp.placeholder((faces*128,), self.dtypes[value], self.row(value), AddrSpace.REG, name="dst")
+  def buffer(self, value, faces:int, offset:int=0) -> UOp:
+    return UOp.placeholder((faces*128,), self.dtypes[value], self.row(value)+offset, AddrSpace.REG, name="dst")
 
 def alloc_dst(items:list[tuple[Any, int, tuple[Any, ...], bool]], loops:list[tuple[int, int]]|None=None,
               formats:dict[Any,DType]|None=None) -> DstLayout:

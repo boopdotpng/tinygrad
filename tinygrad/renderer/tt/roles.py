@@ -287,7 +287,12 @@ def _pack_config(dt, reg_dt=dtypes.float):
           config(m[0].ysrc_incr(4),m[0].ydst_incr(4),m[1].ysrc_clear(1),m[1].ydst_clear(1),m[1].zsrc_clear(1))]
 
 def _pack(p, row, addr, rows):
-  p(_seq([ins(tensix.SETADC,counters=tensix.Adc.PACK,dim=3,value=row//64),ins(tensix.SETADC,counters=tensix.Adc.PACK,dim=1,value=row%64)],p.dep))
+  """Pack `rows` Dst rows from `row` (an int, or known at runtime) to L1 `addr`."""
+  if isinstance(row, int):
+    p(_seq([ins(tensix.SETADC,counters=tensix.Adc.PACK,dim=3,value=row//64),ins(tensix.SETADC,counters=tensix.Adc.PACK,dim=1,value=row%64)],p.dep))
+  else:
+    p(_push(immediate(ins(tensix.SETADC,counters=tensix.Adc.PACK,dim=3)) | (row >> _cc(6)),p.dep))
+    p(_push(immediate(ins(tensix.SETADC,counters=tensix.Adc.PACK,dim=1)) | (row & _cc(63)),p.dep))
   p(_dma_reg(addr,6,p.dep))
   p(_seq([ins(tensix.STALLWAIT,stall=tensix.Stall.CFG,wait=tensix.Wait.THCON|tensix.Wait.PACK0),
              ins(tensix.WRCFG,gpr=6,word=cfg.PACK.ctx[0].l1_dest_addr.word),ins(tensix.NOP),ins(tensix.NOP),

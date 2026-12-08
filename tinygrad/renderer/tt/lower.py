@@ -10,7 +10,7 @@ from tinygrad.codegen.opt.postrange import Scheduler, split_targets
 from tinygrad.codegen.simplify import pm_flatten_range, pm_reduce_unparented, mark_range_mod
 from tinygrad.codegen.tile import apply_tile_layout, has_unsafe_val_op, view_coords
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import DISABLE_FAST_IDIV, ceildiv, prod
+from tinygrad.helpers import DISABLE_FAST_IDIV, ceildiv, prod, round_up
 from tinygrad.renderer.tt import TTRenderer
 from tinygrad.renderer.tt.roles import ring_bytes, SCRATCH_BYTES, PACK_TAIL_BYTES
 from tinygrad.runtime.autogen.tt import hw
@@ -183,6 +183,47 @@ def choose_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...], writes
   if choice is None: raise MemoryError("TT has no output block and K slab fitting worker L1")
   return choice
 
+def choose_matmul_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...], writes:tuple[Access,...], blockable:frozenset[int],
+                       no_pad:frozenset[int], grids:Iterable[Grid], banks:int, phases:int) -> tuple[Grid, tuple[int, ...]]:
+  """The grid, Dst block and K slab of a contraction lowered with K slabs outermost (matrix.py): every core keeps its whole output
+  window in L1 as FP32 partials, and per slab receives the window's rows of each operand once."""
+  ks = sizes[nout:]
+  def slabs_of(n:int, i:int): return sorted({d for d in (n, 32, 16, 8, 4, 2, 1) if d <= n and (i not in no_pad or n%d == 0)}, reverse=True)
+  best, choice = None, None
+  for grid in grids:
+    splits = dict(grid)
+    parts = tuple(splits.get(i,1) for i in range(nout))
+    if any(sizes[i]%g and i in no_pad for i,g in grid): continue
+    output = tuple(ceildiv(n,g) for n,g in zip(sizes,parts))
+    cores = prod(parts)
+    groups = tuple(prod(parts[i] for i in ld.axes if i < nout) for ld in reads)
+    for block in itertools.product(*([4,2,1] if i in blockable else [1] for i in range(nout))):
+      if prod(block) > 16: continue
+      ext = tuple(round_up(o,b) for o,b in zip(output,block))
+      if any(e != o and i in no_pad for i,(e,o) in enumerate(zip(ext,output))): continue
+      nB = prod(e//b for e,b in zip(ext,block))
+      for slab in itertools.product(*(slabs_of(n,i) for i,n in enumerate(ks,nout))):
+        nS = prod(ceildiv(n,d) for n,d in zip(ks,slab))
+        window = ext+slab
+        slab_bytes = sum(round_up(ld.size(window)*ld.outer,64) for ld in reads)
+        part = nB*prod(block)*1024 if nB > 1 and nS > 1 else 0
+        ring = sum(4*round_up(w.size(block+(1,)*len(ks))*w.outer,64) for w in writes)
+        used = min(2,nS)*slab_bytes + part + ring
+        if used > L1_BUDGET: continue
+        # A K face of a block: MVMULs (two 8-row groups per face pair, per fidelity phase), the unpack of its two operand banks at
+        # 128 B/cycle each, and about 30 cycles of RISC issue. A block-slab ends in a Dst handoff, a block's last slab in a preload.
+        kstep = max(2*prod(block)*phases, 30)
+        compute = nB*nS*(prod(slab)*kstep + 150) + nS*400 + (nB*700 if part else 0)
+        read = sum(ld.size(ext+tuple(d*ceildiv(n,d) for n,d in zip(ks,slab)))*ld.outer*g for ld,g in zip(reads,groups))
+        dram = read/dram_b_per_cyc(min(cores, max(1,read//DRAM_PAGE)), banks)
+        # Each slab is one read round trip on its feeding RISC (a leader reads 1/members of them, but every core waits on it).
+        feed = nS*(1500 + slab_bytes/32)
+        time = 1550 + 4*cores + slab_bytes/32 + max(compute, dram, feed)
+        cost = (time, cores, -prod(block))
+        if best is None or cost < best: best, choice = cost, (grid, block+slab)
+  if choice is None: raise MemoryError("TT has no output block and K slab fitting worker L1")
+  return choice
+
 def tt_stage3_grid(sink:UOp, ren:TTRenderer) -> UOp:
   if isinstance(sink.arg, TTKernelInfo): return sink
   sched = Scheduler(sink, ren)
@@ -218,7 +259,10 @@ def tt_stage3_grid(sink:UOp, ren:TTRenderer) -> UOp:
   no_pad = frozenset(i for i,r in enumerate(ranges) if unsafe or any(u.op is Ops.CALL and r in u.ranges for u in topo))
   sizes = tuple(r.src[0].arg for r in ranges)
   grids = ((),) if assigned else grid_choices(sizes[:len(out)], cols)
-  grid, block = choose_grid(sizes, len(out), loads, writes, work, blockable, no_pad, grids, banks)
+  if macs:
+    phases = 3 if all(u.dtype.itemsize == 2 for m in macs for u in m.toposort() if u.op is Ops.INDEX) else 4
+    grid, block = choose_matmul_grid(sizes, len(out), loads, writes, blockable, no_pad, grids, banks, phases)
+  else: grid, block = choose_grid(sizes, len(out), loads, writes, work, blockable, no_pad, grids, banks)
   ids = [r.axis_id for r in assigned]
   for i,g in grid:
     r = ranges[i]

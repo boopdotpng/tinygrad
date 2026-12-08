@@ -4,7 +4,7 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.helpers import ceildiv, prod, round_up
+from tinygrad.helpers import ceildiv, getenv, prod, round_up
 from tinygrad.uop.ops import AxisType, GroupOp, Ops, StageOpts, UOp, graph_rewrite, identity_element
 from tinygrad.renderer.tt.isa import ins, immediate
 from tinygrad.renderer.tt.dst import alloc_dst, config
@@ -485,6 +485,9 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
                                                                     r.axis_type in (AxisType.UPCAST, AxisType.WEAK)})
       prog, nfp = vector_program(st.replace(src=(st.src[0],expr)), dst, data_lanes, dst.row(IOTA), tile_stride)
       programs[st] = (*build_sfpu_program(compile_sfpu_dag(prog,spill_base_row=spill,spill_rows=2),1), 1)
+      if getenv("TT_SFPU_STATS"):
+        from collections import Counter
+        print("vector program", len(programs[st][1]), "words:", Counter(w.body.arg.code.op.name for w in programs[st][1]).most_common(12))
       continue
     # Byte pairs combine both column parities of a footprint group: then each step evaluates a group, not a footprint.
     out_buf = st.src[0].buf_uop

@@ -616,6 +616,9 @@ _SFPU_ISEL = PatternMatcher([
   (UPat(Ops.MUL, dtypes.ints, name="x"), _int_mul),
   (UPat(Ops.NEG, dtypes.ints, name="x"), lambda x: UOp.ins(SFPUOps.ISUB,(L_ZERO,_op_src(x.src[0])),x.dtype)),
   (UPat(Ops.MAX, dtypes.ints, src=(UPat.var("a"),UPat.var("b"))), lambda a,b: (a<b).where(b,a)),
+  # bools are 1.0 or 0: max is OR, mul is AND
+  (UPat((Ops.MAX, Ops.MUL), dtypes.bool, name="x"), lambda x: UOp.ins(SFPUOps.OR if x.op is Ops.MAX else SFPUOps.AND,
+                                                                     tuple(map(_op_src, x.src)), x.dtype)),
   (UPat(Ops.CAST, dtypes.ints, src=(UPat.var("a", dtypes.ints),), name="x"), _narrow_cast),
   (UPat((Ops.TRUNCDIV,Ops.TRUNCMOD), dtypes.ints, name="x"), lambda x: UOp.ins(
     {(True,True):SFPUOps.IDIV,(True,False):SFPUOps.IREM,(False,True):SFPUOps.UDIV,(False,False):SFPUOps.UREM}[

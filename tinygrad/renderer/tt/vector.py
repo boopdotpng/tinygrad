@@ -156,12 +156,19 @@ def vector_program(st:UOp, dst, lanes_of, iota_row:int|None, tile_stride:dict[UO
     return lane_reduce(acc, op, u.dtype, lay_in, set(lane_r), lay) if lane_r else acc
 
   def lane_reduce(X:list[UOp], op:Ops, dt:DType, lay:Layout, reduced:set[UOp], out:Layout) -> list[UOp]:
+    # SFPU combines float add, max and mul and integer add in one instruction (bools are 1.0 or 0, so max and mul work as floats).
+    # Any other op combines the moved lanes as ordinary values: ROWBCAST for rows, ROR for lanes.
     kind = {Ops.ADD:"add" if dtypes.is_float(dt) else "iadd", Ops.MAX:"max", Ops.MUL:"mul"}[op]
-    if kind in ("max", "mul") and not dtypes.is_float(dt): raise NotImplementedError(f"TT SFPU lane {op} of {dt}")
+    native = kind in ("add", "iadd") or dtypes.is_float(dt) or dt is dtypes.bool
     if any(z & (z-1) for z in lay.sizes): raise NotImplementedError(f"TT SFPU lane reduction over {lay.sizes}")
     ident = _const(dt, identity_element(op, dt))
-    def rows4(v:UOp) -> UOp: return UOp.ins(LANE_REDUCE[("rows4", kind)], (v,), dt)
-    def lanes8(v:UOp) -> UOp: return UOp.ins(LANE_REDUCE[("lanes8", kind)], (v,), dt)
+    def rows4(v:UOp) -> UOp:
+      if native: return UOp.ins(LANE_REDUCE[("rows4", kind)], (v,), dt)
+      return functools.reduce(lambda a,b: a.alu(op, b), [UOp.ins(ROWBCAST[r], (v,), dt) for r in range(4)])
+    def lanes8(v:UOp) -> UOp:
+      if native: return UOp.ins(LANE_REDUCE[("lanes8", kind)], (v,), dt)
+      for k in (4, 2, 1): v = v.alu(op, ror(v, k))
+      return v
     def fold(vs:list[UOp]) -> UOp: return functools.reduce(lambda a,b: a.alu(op, b), vs)
     # Element bits: 0 the footprint parity, 1-3 the lane in an 8-lane row, 4-5 the LReg row, 6+ the footprint group.
     kept = [r for r in lay.lanes if r not in reduced]

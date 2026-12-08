@@ -108,24 +108,27 @@ def strip_operand(x:UOp) -> tuple[UOp, list[UOp]]:
   return x, gates
 
 def operand_index(x:UOp) -> UOp|None:
-  """The one INDEX a matrix operand reads."""
+  """The one INDEX (of a buffer, or of its L1 stage) a matrix operand reads."""
   x = strip_operand(x)[0]
-  return x if x.op is Ops.INDEX and x.src[0].op is Ops.PARAM else None
+  return x if x.op is Ops.INDEX and x.src[0].op in (Ops.PARAM, Ops.STAGE) else None
 
 def index_stride(idx:UOp, r:UOp) -> int|None:
   off = idx.src[1].get_idx()
   d = (off.substitute({r:r.const_like(1)}) - off.substitute({r:r.const_like(0)})).simplify()
   return int(d.arg) if d.op is Ops.CONST else None
 
+def matrix_contraction(r:UOp) -> bool:
+  """A contraction the FPU multiplies: both operands are reads (MVMUL takes SrcA and SrcB straight from the unpacker)."""
+  return contraction(r) and all(operand_index(x) is not None for x in contraction_operands(r))
+
 def matrix_lanes(ast:UOp) -> tuple[UOp|None, UOp|None, UOp]|None:
   """The (M, N, K) ranges of the face of a kernel's one contraction `out[M,N] = sum_K A[M,K] * B[K,N]`, or None if it has none.
   N is the output's most contiguous range read by only one operand (B, unpacked to SrcA), M the most contiguous one read only by
   the other, K the reduction range both read that is most contiguous in A. An output with no such range has no M or N lane."""
   topo = ast.toposort()
-  reds, stores = [u for u in topo if u.op is Ops.REDUCE and contraction(u)], [u for u in topo if u.op is Ops.STORE]
+  reds, stores = [u for u in topo if u.op is Ops.REDUCE and matrix_contraction(u)], [u for u in topo if u.op is Ops.STORE]
   if len(reds) != 1 or len(stores) != 1: return None
   idxs = [operand_index(x) for x in contraction_operands(reds[0])]
-  if any(i is None for i in idxs): return None
   out = stores[0].src[0]
   def stride(idx:UOp, r:UOp) -> int: return s if (s:=index_stride(idx, r)) is not None and s > 0 else 1 << 62
   def only(i:int) -> list[UOp]: return [r for r in out.ranges if r.op is Ops.RANGE and r in idxs[i].ranges and r not in idxs[1-i].ranges]
@@ -380,10 +383,12 @@ def tt_stage3_grid(sink:UOp, ren:TTRenderer) -> UOp:
   reads = dict.fromkeys(s for u in topo for s in u.src[int(u.op in (Ops.STORE, Ops.CALL)):] if global_index(s))
   loads = tuple(access(set(s.ranges), s.dtype.itemsize) for s in reads)
   writes = tuple(access(set(u.src[0].ranges), u.src[0].dtype.itemsize) for u in stores)
-  macs = {r for r in sched.reduceops if contraction(r)}
+  macs = {r for r in sched.reduceops if matrix_contraction(r)}
   # MVMUL runs 512 MACs per cycle at four fidelity phases. Other work is costed as one lane per eighth of a cycle.
   work = tuple(access(set(r.ranges)|set(r.src[1:]), 2 if r in macs else 8) for r in sched.reduceops) + tuple(access(set(u.ranges), 8) for u in stores)
-  blockable = frozenset(i for i,r in enumerate(out) if r.axis_type is AxisType.WEAK and any(r in m.ranges for m in macs))
+  # A contraction's output block spans M and N, the axes only one operand reads (a batch axis is a pass, not part of a block).
+  blockable = frozenset(i for i,r in enumerate(out) if r.axis_type is AxisType.WEAK and
+                        any((r in x.ranges) != (r in y.ranges) for m in macs for x,y in [contraction_operands(m)]))
   unsafe = has_unsafe_val_op(sink)
   no_pad = frozenset(i for i,r in enumerate(ranges) if unsafe or any(u.op is Ops.CALL and r in u.ranges for u in topo))
   sizes = tuple(r.src[0].arg for r in ranges)

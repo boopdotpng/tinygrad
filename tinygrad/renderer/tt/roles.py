@@ -30,7 +30,7 @@ class RegisterStage(StageOpts):
 def _restage(x:UOp, opts:StageOpts, axes:tuple[UOp, ...]) -> UOp: return x.stage(*axes, arg=opts).index(*axes)
 
 def tt_stage5_dst(sink:UOp) -> UOp:
-  from tinygrad.renderer.tt.lower import contraction, index_stride, stage_axes, strip_operand
+  from tinygrad.renderer.tt.lower import index_stride, matrix_contraction, stage_axes, strip_operand
   def place(st:UOp) -> UOp:
     idx, val = st.src[:2]
     if _staged(val, AddrSpace.LOCAL) and not (val.src[0].src[0].op is Ops.INDEX and val.src[0].src[0].src[0].op is Ops.PARAM): return st
@@ -48,7 +48,7 @@ def tt_stage5_dst(sink:UOp) -> UOp:
       return x.substitute(subs, walk=True)
     subs = {}
     for red in val.toposort():
-      if red.op is not Ops.REDUCE or not contraction(red): continue
+      if red.op is not Ops.REDUCE or not matrix_contraction(red): continue
       body, guards = red.src[0], []
       while body.op in (Ops.CAST, Ops.WHERE):
         if body.op is Ops.WHERE: guards.append(body.src[0])

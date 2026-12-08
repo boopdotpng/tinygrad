@@ -506,6 +506,8 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
       continue
     output = dst_store(evaluate(0),dst.buffer(out_buf,faces))
     programs[st] = (*build_sfpu_program(compile_sfpu_dag(output.sink(),spill_base_row=spill,spill_rows=2),2*ceildiv(n,64)), 2*ceildiv(n,64))
+    if getenv("TT_SFPU_STATS") >= 2:
+      for w in [*programs[st][0], *programs[st][1]][:getenv("TT_SFPU_STATS")]: print(w.body.arg.code)
   periods = {op.node:op.period for ops in schedule.programs.values() for op in ops if op.op=="publish"}
   def setup(role,p):
     if role in ("brisc","ncrisc"): p(_kapi(hw.KAPI_NOC_INIT,(_cc(int(role=="ncrisc")),)))
@@ -600,7 +602,10 @@ def move_tile(p, idx, lanes, subs, loc, grid, stream, write):
     val = UOp.ins(_LW[sz],(line,_cc(0),*_dep(p.dep)),dtypes.int32)
     p(UOp.ins(_SW[sz],(loc+i*sz,val & -allowed.cast(dtypes.int32),_cc(0)),dtypes.void))
   base = contiguous_base(off, lanes)
-  if base is None or (write and any(r in valid.ranges for r in lanes)): return p.loop(count,lane)
+  # A whole-face transfer keeps the DRAM address's low bits in L1 (64B congruence on reads, 16B on writes): one whose start isn't
+  # provably aligned (an untiled buffer, a slice) goes lane by lane through the aligned transfer line.
+  if base is None or (write and any(r in valid.ranges for r in lanes)) or ((base*sz) % (16 if write else 64)).simplify().vmax != 0:
+    return p.loop(count,lane)
   # Simplify the base before inserting program counters: their dependency chains contain side effects.
   start = base.substitute(subs)
   if write: return p.gate(valid.substitute(subs),lambda:dma(start*sz,loc,count*sz))

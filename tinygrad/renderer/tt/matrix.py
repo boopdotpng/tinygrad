@@ -9,7 +9,7 @@ TRISC0 first unpacks the partial back into Dst, so the block leaves through the 
 from __future__ import annotations
 import itertools, math
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import ceildiv, prod, round_up
+from tinygrad.helpers import ceildiv, getenv, prod, round_up
 from tinygrad.renderer.tt import roles as tt
 from tinygrad.renderer.tt.dst import config
 from tinygrad.renderer.tt.isa import ins, immediate
@@ -20,7 +20,7 @@ from tinygrad.runtime.autogen.tt import cfg, hw, tensix
 from tinygrad.uop.ops import AxisType, Ops, UOp
 
 SLOTS = 3        # slab buffers per operand, at most
-TID = 4          # NoC transaction id of a slab's reads (0..3 belong to the firmware)
+TID = 4          # NoC transaction ids: TID A's reads, TID+1 B's, TID+2 the output's writes (0..3 belong to the firmware)
 SEM = 1          # math -> pack: Dst halves holding a finished block
 MAX_BURST = 0x4000
 GRID_ROWS, WORKER_X_GAP = 10, 7
@@ -140,7 +140,9 @@ def emit_matrix(sink, schedule):
   part, oring = alloc(part_bytes), alloc(tt.RING_DEPTH*out_slot)
   def words(n): return [l1.control(16) for _ in range(n)]
   flag, cred, need = {x:words(nslot) for x in (a,b)}, {x:words(nslot) for x in (a,b)}, {x:words(nslot) for x in (a,b)}
-  consumed, packed, loaded, out_wr, out_rd = words(5)
+  consumed, packed, loaded, out_wr, out_rd, staged = words(6)
+  if getenv("TT_MM_DEBUG"): print(f"matmul nM={nM} nN={nN} nS={nS} rm={rm} rn={rn} rk={rk} rows={rows} nslot={nslot} slots={slot_a},{slot_b} "
+                                  f"part={part_bytes} L1 end={l1.data:#x} ctrl={l1.ctrl:#x}")
 
   # ---- windows: the axes of a slab of each operand (rows outer) and of an output block, in L1 order ----
   grid = grid_axes(sink)
@@ -176,13 +178,14 @@ def emit_matrix(sink, schedule):
     groups[x] = missing[0] if missing else None
   phases = fidelity_phases(a.dtype,b.dtype)
 
-  def transfer(p, x, subs, loc, niu, write):
-    """Move the window of x (its free axes, the others fixed by subs) between L1 `loc` and DRAM. Reads complete at KAPI_DMA_WAIT."""
+  def transfer(p, x, subs, loc, niu, write, tid):
+    """Issue the moves of the window of x (its free axes, the others fixed by subs) between L1 `loc` and DRAM on NoC transaction id
+    `tid`. Returns finish(), which waits for them (and zeroes the lanes the contraction must not see)."""
     idx, sz = idxs[x], x.dtype.itemsize
     axes = win_axes(x)
     ext = S0+_cc(8*idx.src[0].arg.slot)
     def dma(byte_off, l1, size):
-      p(tt._kapi(hw.KAPI_DMA,(byte_off,ext,l1,size,_cc(TID),_cc(int(write)),_cc(niu)),p.dep))
+      p(tt._kapi(hw.KAPI_DMA,(byte_off,ext,l1,size,_cc(tid),_cc(int(write)),_cc(niu)),p.dep))
     if rows_at[x] is None:
       # Face by face through the generic mover, synchronously.
       lanes = tuple(r for r in windows[x][1] if r is not None)
@@ -194,7 +197,8 @@ def emit_matrix(sink, schedule):
           smap[r] = (t//div % extent(r)).cast(r.dtype)
           div *= extent(r)
         tt.move_tile(p,idx,lanes,smap,loc+t*face,(),None,write)
-      return p.loop(prod(map(extent,outer)),tile)
+      p.loop(prod(map(extent,outer)),tile)
+      return lambda: None
     outer,run,care = rows_at[x]
     off, coef = idx.src[1].get_idx(), tt.affine_strides(idx.src[1].get_idx(),axes)
     base = off.substitute({r:r.const_like(0) for r in axes}).simplify().substitute(subs)
@@ -220,74 +224,90 @@ def emit_matrix(sink, schedule):
       p.gate(inside>1,lambda:move_rows(start,l1,inside-1,_cc(run*sz)))
       p.gate(inside>0,lambda:dma(last,l1+(inside-1)*(run*sz),(_cc(end)-last).minimum(_cc(run*sz))))
     p.loop(prod(map(extent,outer[:-1])),rows)
-    p(tt._kapi(hw.KAPI_DMA_WAIT,(_cc(TID),_cc(int(write)),_cc(niu)),p.dep))
-    if write or not care: return
-    # Zero the lanes the contraction must not see (K padding).
-    lanes = tuple(r for r in windows[x][1] if r is not None)
-    faces = tuple(r for r in windows[x][0] if r is not None)
-    h,w = (extent(r) for r in windows[x][1])
-    def mask_face(t):
-      smap, div = dict(subs), 1
-      for r in reversed(faces):
-        smap[r] = (t//div % extent(r)).cast(r.dtype)
-        div *= extent(r)
-      def ok(coords): return prod(care).substitute(smap|coords)
-      corners = prod(ok(tt.lane_coords(lanes,_cc(i))) for i in {0,w-1,(h-1)*w,h*w-1})
-      def zero(i): p(UOp.ins(tt._SW[sz],(loc+(t*(h*w)+i)*sz,_cc(0),_cc(0),*tt._dep(p.dep)),dtypes.void))
-      def mask(i): p.gate(ok(tt.lane_coords(lanes,i)).logical_not(),lambda:zero(i))
-      p.gate(corners.logical_not(),lambda:p.loop(h*w,mask))
-    p.loop(prod(map(extent,faces)),mask_face)
+    def finish():
+      p(tt._kapi(hw.KAPI_DMA_WAIT,(_cc(tid),_cc(int(write)),_cc(niu)),p.dep))
+      if write or not care: return
+      # Zero the lanes the contraction must not see (K padding).
+      lanes = tuple(r for r in windows[x][1] if r is not None)
+      faces = tuple(r for r in windows[x][0] if r is not None)
+      h,w = (extent(r) for r in windows[x][1])
+      def mask_face(t):
+        smap, div = dict(subs), 1
+        for r in reversed(faces):
+          smap[r] = (t//div % extent(r)).cast(r.dtype)
+          div *= extent(r)
+        def ok(coords): return prod(care).substitute(smap|coords)
+        corners = prod(ok(tt.lane_coords(lanes,_cc(i))) for i in {0,w-1,(h-1)*w,h*w-1})
+        def zero(i): p(UOp.ins(tt._SW[sz],(loc+(t*(h*w)+i)*sz,_cc(0),_cc(0),*tt._dep(p.dep)),dtypes.void))
+        def mask(i): p.gate(ok(tt.lane_coords(lanes,i)).logical_not(),lambda:zero(i))
+        p.gate(corners.logical_not(),lambda:p.loop(h*w,mask))
+      p.loop(prod(map(extent,faces)),mask_face)
+    return finish
 
-  # ---- the data movers: BRISC feeds A over NoC0, NCRISC feeds B over NoC1, then writes the output ----
-  def feed(p, x, niu):
-    g = groups[x]
-    grp = Group(grid, g) if g is not None else None
+  # ---- the data movers: BRISC reads every slab over NoC0 (DRAM reads stay off NoC1) and multicasts A along its group; NCRISC
+  # multicasts B over NoC1, then writes the output. A core leads the slabs s with s % members == its position in the group.
+  grps = {x:Group(grid,groups[x]) if groups[x] is not None else None for x in (a,b)}
+  def slot_of(x, s): return _cc(bufs[x]) + (s % nslot)*slot_bytes[x]
+  def select(p, q, fn):  # fn(qq) for the slot qq == q
+    for qq in range(nslot): p.gate(q.eq(qq) if nslot > 1 else _cc(1),lambda qq=qq:fn(qq))
+  def leads(x, s): return _cc(1) if grps[x] is None else (s % grps[x].members).eq(grps[x].me)
+  def multicast(p, x, s, niu):
+    """Slab s of x from this core's slot to the other cores of its group, then its arrival flag on the same route."""
+    rect, loc, size = grps[x].rect(niu), slot_of(x,s), slot_bytes[x]
+    chunks = ceildiv(size,MAX_BURST)
+    for c in range(chunks):
+      n, final = min(MAX_BURST,size-c*MAX_BURST), c == chunks-1
+      p(tt._kapi(hw.KAPI_MCAST,(rect,loc+c*MAX_BURST,loc+c*MAX_BURST,_cc(n),s+1 if final else _cc(0),
+                                _cc(flag[x][0])+(s % nslot)*16 if final else _cc(0),_cc(0),_cc(niu)),p.dep))
+  def brisc(p):
     def slab(s):
-      q = s % nslot
-      loc = _cc(bufs[x]) + q*slot_bytes[x]
-      later = s >= nslot
+      q, later = s % nslot, s >= nslot
       # The slot is free here once this core unpacked the slab it held before.
       p.gate(later,lambda:p.wait_count(consumed,s-nslot+1))
-      def fill():
-        transfer(p,x,specials|{kloop:s} if kloop is not None else specials,loc,niu,False)
-        if grp is not None:
-          rect = grp.rect(niu)
-          size = slot_bytes[x]
-          chunks = ceildiv(size,MAX_BURST)
-          for c in range(chunks):
-            n, final = min(MAX_BURST,size-c*MAX_BURST), c == chunks-1
-            # The flag rides the same route after the payload, so it lands last.
-            p(tt._kapi(hw.KAPI_MCAST,(rect,loc+c*MAX_BURST,loc+c*MAX_BURST,_cc(n),s+1 if final else _cc(0),
-                                      _cc(flag[x][0])+q*16 if final else _cc(0),_cc(0),_cc(niu)),p.dep))
-        for qq in range(nslot):
-          p.gate(q.eq(qq) if nslot > 1 else _cc(1),lambda qq=qq:p.publish(flag[x][qq],s+1))
-      if grp is None: return fill()
-      lead = (s % grp.members).eq(grp.me)
-      leader = grp.coord(s % grp.members)
-      def credit():
-        for qq in range(nslot):
-          p.gate(q.eq(qq) if nslot > 1 else _cc(1),
-                 lambda qq=qq:p(tt._kapi(hw.KAPI_ATOMIC,(_cc(cred[x][qq]),leader,_cc(1),_cc(niu)),p.dep)))
-      p.gate(lead.logical_not() & later,credit)
-      def own():
-        def wait_credits(qq):
-          total = tt._lw_abs(need[x][qq],p.dep) + grp.members - 1
-          p(tt._sw_abs(total,need[x][qq],p.dep))
-          p.wait_count(cred[x][qq],total)
-        for qq in range(nslot): p.gate(later & (q.eq(qq) if nslot > 1 else _cc(1)),lambda qq=qq:wait_credits(qq))
-        fill()
-      p.gate(lead,own)
+      finish = {}
+      for i,x in enumerate((a,b)):
+        g = grps[x]
+        if g is not None:
+          # The next writer of a slot waits for a credit from every other core of its group.
+          leader = g.coord(s % g.members)
+          p.gate(leads(x,s).logical_not() & later,
+                 lambda x=x,leader=leader:select(p,q,lambda qq:p(tt._kapi(hw.KAPI_ATOMIC,(_cc(cred[x][qq]),leader,_cc(1),_cc(0)),p.dep))))
+          def wait_credits(qq, x=x, g=g):
+            total = tt._lw_abs(need[x][qq],p.dep) + g.members - 1
+            p(tt._sw_abs(total,need[x][qq],p.dep))
+            p.wait_count(cred[x][qq],total)
+          p.gate(leads(x,s) & later,lambda wait_credits=wait_credits:select(p,q,wait_credits))
+        def issue(x=x, i=i):
+          finish[x] = transfer(p,x,specials|({kloop:s} if kloop is not None else {}),slot_of(x,s),0,False,TID+i)
+        p.gate(leads(x,s),issue)
+      def land(x):
+        finish[x]()
+        if grps[x] is None: return select(p,q,lambda qq:p.publish(flag[x][qq],s+1))
+        if x is a:
+          multicast(p,x,s,0)
+          select(p,q,lambda qq:p.publish(flag[x][qq],s+1))
+        else: p.publish(staged,s+1)   # NCRISC multicasts it
+      for x in (a,b): p.gate(leads(x,s),lambda x=x:land(x))
     p.loop(nS,slab)
-
-  def write_out(p):
+  def ncrisc(p):
+    if grps[b] is not None:
+      def slab(s):
+        def send():
+          p.wait_count(staged,s+1)
+          multicast(p,b,s,1)
+          select(p,s % nslot,lambda qq:p.publish(flag[b][qq],s+1))
+        p.gate(leads(b,s),send)
+      p.loop(nS,slab)
     def block(bw):
       p.wait_count(out_wr,bw+1)
       smap = dict(specials)
       if mloop is not None: smap[mloop] = (bw//nN).cast(mloop.dtype)
       if nloop is not None: smap[nloop] = (bw%nN).cast(nloop.dtype)
-      transfer(p,out,smap,_cc(oring)+(bw & (tt.RING_DEPTH-1))*out_slot,1,True)
+      transfer(p,out,smap,_cc(oring)+(bw & (tt.RING_DEPTH-1))*out_slot,1,True,TID+2)()
       p.publish(out_rd,bw+1)
     p.loop(nB,block)
+    # Every write is acknowledged before the kernel returns: the next launch's NoC init clears the transaction counters.
+    p(tt._kapi(hw.KAPI_DMA_WAIT,(_cc(TID+2),_cc(2),_cc(1)),p.dep))
 
   # ---- unpack: per K face, four A faces into SrcB (64 rows) and four B faces into SrcA (64 columns) ----
   def banks(n): return [range(i,min(i+4,n)) for i in range(0,n,4)]
@@ -450,8 +470,8 @@ def emit_matrix(sink, schedule):
   uid, progs = itertools.count(9000), {}
   for role in tt.ROLES:
     p = tt.Program(uid)
-    if role == "brisc": p(tt._kapi(hw.KAPI_NOC_INIT,(_cc(0),),p.dep)); feed(p,a,0)
-    elif role == "ncrisc": p(tt._kapi(hw.KAPI_NOC_INIT,(_cc(1),),p.dep)); feed(p,b,1); write_out(p)
+    if role == "brisc": p(tt._kapi(hw.KAPI_NOC_INIT,(_cc(0),),p.dep)); brisc(p)
+    elif role == "ncrisc": p(tt._kapi(hw.KAPI_NOC_INIT,(_cc(1),),p.dep)); ncrisc(p)
     elif role == "trisc0": trisc0(p)
     elif role == "trisc1": trisc1(p)
     else: trisc2(p)

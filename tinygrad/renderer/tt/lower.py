@@ -191,7 +191,7 @@ def choose_matmul_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...],
   window in L1 as FP32 partials, and per slab receives the window's rows of each operand once."""
   ks = sizes[nout:]
   def slabs_of(n:int, i:int): return sorted({d for d in (n, 32, 16, 8, 4, 2, 1) if d <= n and (i not in no_pad or n%d == 0)}, reverse=True)
-  best, choice = None, None
+  best, choice, cands = None, None, []
   for grid in grids:
     splits = dict(grid)
     parts = tuple(splits.get(i,1) for i in range(nout))
@@ -231,12 +231,17 @@ def choose_matmul_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...],
         dram = read/dram_b_per_cyc(min(cores, max(1,read//DRAM_PAGE)), banks)
         # Each slab is one read round trip on its feeding RISC (a leader reads 1/members of them, but every core waits on it).
         feed = P*nS*(1500 + slab_bytes/32)
-        time = 1550 + 4*cores + slab_bytes/32 + max(compute, dram, feed)
+        # Every byte of a core's windows arrives through its group's leaders (a DRAM read, then a multicast): measured ~10 B/cycle.
+        recv = sum(ld.size(ext+kext)*ld.outer*(PN if 0 in ld.axes else PM) for ld in reads)/10
+        time = 1550 + 4*cores + slab_bytes/32 + max(compute, dram, feed, recv)
         cost = (time, cores, -prod(block))
         if (force:=getenv("TT_MM_FORCE", "")) and str(block+slab) != force: continue
+        if (gforce:=getenv("TT_MM_GRID", "")) and str(grid) != gforce: continue
+        if getenv("TT_MM_DEBUG") > 1: cands.append((cost, grid, block+slab, (PM, PN), int(compute), int(dram), int(feed), int(recv)))
         if best is None or cost < best: best, choice = cost, (grid, block+slab)
   if choice is None: raise MemoryError("TT has no output block and K slab fitting worker L1")
   if getenv("TT_MM_DEBUG"): print("matmul grid (output axis, cores) in x,y order:", choice[0], "block+slab", choice[1])
+  for c in sorted(cands)[:8]: print("  cand", c)
   return choice
 
 def tt_stage3_grid(sink:UOp, ren:TTRenderer) -> UOp:

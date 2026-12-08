@@ -31,10 +31,10 @@ def fidelity_phases(a, b):
   """Phases 0..2 multiply everything but low(SrcA)*low(SrcB). For 16-bit floats that product is below the result's last bit."""
   return 3 if a.itemsize == b.itemsize == 2 else 4
 
-def _unpack_config(unit, n, dt, z_dim=1):
+def _unpack_config(unit, n, dt, z_dim=1, transpose=0):
   up, fmt = cfg.UNPACK[unit], tt.FMT[dt]
   src_fmt = cfg.DataFormat.TF32 if dt is dtypes.float else fmt
-  fields = [up.in_fmt(fmt),up.out_fmt(src_fmt),up.x_dim(n),up.y_dim(1),up.z_dim(z_dim),up.override_fmt(1),up.transpose(0),
+  fields = [up.in_fmt(fmt),up.out_fmt(src_fmt),up.x_dim(n),up.y_dim(1),up.z_dim(z_dim),up.override_fmt(1),up.transpose(transpose),
             up.lf8_e4m3(0),up.row_stride(16*dt.itemsize),up.face_stride(n*dt.itemsize),up.context_in_fmt[0](fmt),
             up.context_out_fmt[0](src_fmt),up.disable_zero_compress[0](1),up.unpack_to_dst[0](0)]
   if unit == 0: fields += [up.add_dst_addr_cntr(1),up.tile_x_dim[0](n),up.dst_addr[0](64),cfg.MATH.srca_fmt(src_fmt)]
@@ -178,7 +178,6 @@ def emit_matrix(sink, schedule):
   flag, cred, need = {x:words(nslot) for x in (a,b)}, {x:words(nslot) for x in (a,b)}, {x:words(nslot) for x in (a,b)}
   consumed, packed, loaded, out_wr, out_rd, staged = words(6)
   epi_ready, epi_used, mathed, epi_loaded = words(4)
-  if DEBUG >= 4: print(f"TT matmul: window {nM}x{nN} blocks of {rm}x{rn} faces, {nS} K slabs of {rk}, {nBt}x{PM}x{PN} passes, {nslot} slots")
 
   # ---- windows: the axes of a slab of each operand (rows outer) and of an output block, in L1 order ----
   grid = grid_axes(sink)
@@ -243,6 +242,17 @@ def emit_matrix(sink, schedule):
       if x is out and any(held[r] for i,r in enumerate(axes) if i not in (n-1,n)): return None
     return axes[:n], run, care
   rows_at = {x:rows_of(x) for x in idxs}
+  # A B stored with N rows of contiguous K (A @ B.T) lands in L1 as such faces, and the unpacker transposes each into SrcA.
+  transposed = False
+  if rows_at[b] is None and nl is not None and nl in idxs[b].ranges:
+    windows[b] = (windows[b][0], (nl, kl))
+    rows_at[b] = rows_of(b)
+    if rows_at[b] is not None: transposed = True
+    else: windows[b] = (windows[b][0], (kl, nl))
+  if DEBUG >= 4:
+    print(f"TT matmul: window {nM}x{nN} blocks of {rm}x{rn} faces of {rows} rows, {nS} K slabs of {rk}, {nBt}x{PM}x{PN} passes, {nslot} slots,",
+          "face by face:", [{a:"A",b:"B",out:"out"}.get(x, "epilogue") for x in rows_at if rows_at[x] is None],
+          "B transposed" if transposed else "")
   def tail(loop, r, block, nloops, npass):
     """The faces of the window's last block along an axis that the output keeps (`loop*block + r < W` with W short of the window)."""
     if len(loop) != 1 or len(r) != 1 or npass > 1: return block
@@ -412,7 +422,7 @@ def emit_matrix(sink, schedule):
   def seq(p, *words): p(tt._seq(list(words),p.dep))
   def unpack_config(p):
     # Unpacker 1 reads face W*z_dim+Z: W walks M across the K faces of the slab.
-    seq(p,*_unpack_config(0,256*len(ngroups[0]),b.dtype),*_unpack_config(1,rows*16,a.dtype,rk),ins(tensix.SETADCXX,counters=2,x_end=rows*16-1))
+    seq(p,*_unpack_config(0,256*len(ngroups[0]),b.dtype,transpose=int(transposed)),*_unpack_config(1,rows*16,a.dtype,rk),ins(tensix.SETADCXX,counters=2,x_end=rows*16-1))
   def unpack_block(p, q, mb, nb, mgroups=mgroups, ngroups=ngroups):
     base_a = _cc(bufs[a])+q*slot_a+mb*(rm*rk*face_a)
     base_b = _cc(bufs[b])+q*slot_b+nb*(rn*face_b)

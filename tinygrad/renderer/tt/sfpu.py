@@ -170,7 +170,18 @@ def param_words(rd:int, slot:int) -> list[UOp]:
 
 def param_word(w:UOp) -> tuple[int, int]|None:
   """`(kernarg slot, shift)` of a runtime-scalar SFPLOADI from `param_words`, None for a static word."""
-  return w.src[1].arg if len(w.src) == 2 and w.src[1].op is Ops.NOOP and isinstance(w.src[1].arg, tuple) else None
+  tag = w.src[1].arg if len(w.src) == 2 and w.src[1].op is Ops.NOOP else None
+  return tag if isinstance(tag, tuple) and len(tag) == 2 else None
+
+def scalar_words(rd:int, k:int) -> list[UOp]:
+  """Broadcast step scalar `k` (a value TRISC1 computes once per step) into LReg `rd`, tagged like `param_words`."""
+  return [UOp.ins(TensixInsn.named("SFPLOADI", lreg=rd, mode=m), (UOp(Ops.NOOP, arg=("step", k, sh)),), dtypes.void)
+          for m, sh in ((tensix.LoadImm.UPPER, 16), (tensix.LoadImm.LOWER, 0))]
+
+def scalar_word(w:UOp) -> tuple[int, int]|None:
+  """`(step scalar, shift)` of an SFPLOADI from `scalar_words`, None otherwise."""
+  tag = w.src[1].arg if len(w.src) == 2 and w.src[1].op is Ops.NOOP else None
+  return tag[1:] if isinstance(tag, tuple) and len(tag) == 3 and tag[0] == "step" else None
 
 def _emit_recip(w:list[UOp], x:int, t0:int, t1:int, t2:int):
   w.append(ins(tensix.SFPARECIP, src=x, dest=t0))
@@ -316,7 +327,7 @@ def emit_threefry2x32(w:list[UOp], x0:int=0, x1:int=1, k0:int=2, k1:int=3, k2:in
 
 class SFPUOps(FastEnum):
   def __reduce_ex__(self, protocol): return getattr, (type(self), self.name)
-  LOAD = auto(); STORE = auto(); LOADI = auto(); LOADP = auto(); MOV = auto()
+  LOAD = auto(); STORE = auto(); LOADI = auto(); LOADP = auto(); LOADS = auto(); MOV = auto()
   FADD = auto(); FSUB = auto(); FMUL = auto(); FMAD = auto(); FNEG = auto(); FMAX = auto()
   IADD = auto(); ISUB = auto(); AND = auto(); OR = auto(); XOR = auto(); SHL = auto(); SHR = auto(); SAR = auto()
   MUL_LO = auto(); MUL_HI = auto(); VSHL = auto(); VSAR = auto()
@@ -671,6 +682,7 @@ def compile_sfpu_dag(sink:UOp, spill_base_row:int=240, spill_rows:int=16) -> lis
     elif op is SFPUOps.LOADI:
       w.extend(li_f32_words(lno(u), _imm_val(srcs[0]), bool(_imm_val(srcs[1]))))
     elif op is SFPUOps.LOADP: w.extend(param_words(lno(u), _imm_val(srcs[0])))
+    elif op is SFPUOps.LOADS: w.extend(scalar_words(lno(u), _imm_val(srcs[0])))
     elif op is SFPUOps.MOV:
       rd, rs = lno(u), lno(srcs[0])
       if rd != rs: w.append(ins(tensix.SFPMOV, src=rs, dest=rd))

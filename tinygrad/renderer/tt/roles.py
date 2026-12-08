@@ -9,7 +9,7 @@ from tinygrad.uop.ops import AxisType, GroupOp, Ops, StageOpts, UOp, graph_rewri
 from tinygrad.renderer.tt.isa import ins, immediate
 from tinygrad.renderer.tt.dst import alloc_dst, config
 from tinygrad.renderer.tt.rv32 import RVOps, S0, _cc
-from tinygrad.renderer.tt.sfpu import SFPUOps, build_sfpu_program, compile_sfpu_dag, param_word, _op_src
+from tinygrad.renderer.tt.sfpu import SFPUOps, build_sfpu_program, compile_sfpu_dag, fix_sfpu_hazards, param_word, scalar_word, _op_src
 from tinygrad.runtime.autogen.tt import cfg, hw, tensix
 
 ROLES = ("brisc", "ncrisc", "trisc0", "trisc1", "trisc2")
@@ -318,6 +318,71 @@ def riscv_work(prog:UOp) -> int:
     return KAPI_CYCLES.get(int(u.src[1].vmin), 100) if u.body.arg.code is RVOps.CALL_KAPI else 1
   return sum(c*prod(trips(r) for r in u.ranges) for u in prog.toposort() if (c:=cost(u)))
 
+# **** values of an SFPU program: Dst tiles, lane coordinates and per-step scalars ****
+
+IOTA = "iota"  # the Dst key of the lane index tile
+
+def value_ranges(expr:UOp) -> set[UOp]:
+  """The RANGEs a STORE uses as data (not only to address its INDEXes)."""
+  return {u for u in expr.toposort(gate=lambda x:x.op is not Ops.INDEX) if u.op is Ops.RANGE}
+
+def lane_values(value:UOp, lanes:tuple[UOp, ...], iota:UOp|None, scalars:list[UOp]) -> UOp:
+  """Replace the lane coordinates in `value` with arithmetic on the Dst iota, and every integer subexpression that is the same in
+  all lanes of a step (loop counters, core coordinates, kernel params) with a step scalar TRISC1 pushes."""
+  strides = {r:prod(int(q.vmax)+1 for q in lanes[i+1:]) for i,r in enumerate(lanes)}
+  kind: dict[UOp, int] = {}  # 0: constant, 1: uniform over a step's lanes, 2: varies by lane
+  for u in value.toposort():
+    if u.op is Ops.RANGE: kind[u] = 2 if u in strides else 1
+    elif u.op is Ops.SPECIAL: kind[u] = 1
+    elif u.op is Ops.CALL: kind[u] = 2
+    else: kind[u] = max((kind[s] for s in u.src), default=0)
+  def coord(r:UOp) -> UOp:
+    assert iota is not None
+    st, sz = strides[r], int(r.vmax)+1
+    c = iota >> _cc(st.bit_length()-1) if st & (st-1) == 0 else iota // _cc(st)
+    if st*sz < 1 << 31: c = c & _cc(sz-1) if sz & (sz-1) == 0 else c % _cc(sz)
+    return c if r.dtype in (dtypes.int32, *dtypes.weaks) else c.cast(r.dtype)
+  memo: dict[UOp, UOp] = {}
+  def rw(u:UOp) -> UOp:
+    if u in memo: return memo[u]
+    if kind[u] == 1 and (u.dtype in dtypes.ints or u.dtype in dtypes.weaks or u.dtype is dtypes.bool):
+      if u not in scalars: scalars.append(u)
+      ret = UOp.ins(SFPUOps.LOADS, (_cc(scalars.index(u)),), dtypes.bool if u.dtype is dtypes.bool else
+                    dtypes.int32 if u.dtype in dtypes.weaks else u.dtype)
+    elif u.op is Ops.RANGE and u in strides: ret = coord(u)
+    elif kind[u] == 0 or u.op is Ops.CALL: ret = u
+    else: ret = u.replace(src=tuple(rw(s) for s in u.src))
+    memo[u] = ret
+    return ret
+  return rw(value)
+
+def scalar_bits(v:UOp) -> UOp:
+  """A step scalar as the 32 bits its SFPU lanes hold: integers as is, booleans as the 1.0 the SFPU comparisons produce."""
+  if v.dtype is dtypes.bool: return v.where(_cc(0x3f800000), _cc(0))
+  return v if v.dtype is dtypes.int32 else v.cast(dtypes.int32)
+
+def _seq_bound(p, words:list[UOp], vals:list[UOp]) -> None:
+  """Push SFPU words, filling each step scalar SFPLOADI with its half of the value."""
+  for w in words:
+    if (t:=scalar_word(w)) is None:
+      p(_word(w,p.dep))
+      continue
+    k, sh = t
+    v = vals[k] >> _cc(sh) if sh else vals[k]
+    p(_push(immediate(w) | (v & _cc(0xFFFF)), p.dep))
+
+def iota_words(row:int, footprints:int) -> list[UOp]:
+  """Write each lane's element index into Dst from `row`. Unpack lays elements out row-major in rows of 16, and an SFPU
+  footprint f holds rows 4*(f>>1)..+3 at column parity f&1, so lane L (lane_x2 = 2L) of footprint f is element
+  lane_x2 + 64*(f>>1) + (f&1)."""
+  body = []
+  for f in range(footprints):
+    body += [ins(tensix.SFPLOADI, lreg=0, mode=tensix.LoadImm.USHORT, imm=64*(f>>1)+(f&1)),
+             ins(tensix.SFPIADD, src=tensix.LReg.LANE_X2, dest=0, mode=4),
+             ins(tensix.SFPSTORE, lreg=0, format=tensix.SfpuFormat.INT32, addr=row+2*f)]
+  return [ins(tensix.SETC16,word=cfg.THREAD.dst_offset.word,value=0), ins(tensix.SETRWC,mask=15), *fix_sfpu_hazards(body),
+          ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.SFPU)]
+
 def emit_roles(sink, schedule, l1, setup, step):
   """Every RISC advances the same flat output-major loop. Instruction selection only supplies the role's work at one step."""
   from tinygrad.renderer.tt.lower import grid_axes
@@ -367,23 +432,32 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
   regs = tuple(dict.fromkeys(st.src[0].buf_uop for role in ("trisc0","trisc1") for st in stores[role]))
   faces = ceildiv(n,128)
   formats = {b:b.dtype if b.dtype.itemsize==2 else dtypes.float if b.dtype in dtypes.floats else dtypes.int for b in regs}
-  dst = alloc_dst([*((b,faces,(),False) for b in regs),(sink,0,regs,False)],formats=formats)
+  # Lane coordinates used as values read a Dst iota TRISC1 writes once. Every step's values share it.
+  scalars: list[UOp] = []
+  lane_used = any(r in out_axes for st in stores["trisc1"] for r in value_ranges(st.src[1]))
+  live = (*regs, IOTA) if lane_used else regs
+  if lane_used: formats[IOTA] = dtypes.int
+  dst = alloc_dst([*((b,faces,(),False) for b in live),(sink,0,live,False)],formats=formats)
   sync = {b:(addr,addr+4) for b in regs if (addr:=l1.control(8))}
   scratch = l1.data
   if any(axes[b] != out_axes for b in idxs):
     l1.data += n*4
     if l1.data > hw.L1_SIZE-SCRATCH_BYTES: raise MemoryError("TT broadcast scratch exceeds worker L1")
   programs = {}
+  iota_load = UOp.ins(SFPUOps.LOAD,(dst.buffer(IOTA,faces),),dtypes.int32) if IOTA in dst.slots else None
   for st in stores["trisc1"]:
     expr = st.src[1]
     value = expr.substitute({v:UOp.ins(SFPUOps.LOAD,(dst.buffer(v.buf_uop,faces),),v.dtype) for v in value_indices(expr)})
+    value = lane_values(value, out_axes, iota_load, scalars)
     output = UOp.ins(SFPUOps.STORE,(_op_src(value),dst.buffer(st.src[0].buf_uop,faces)),dtypes.void)
     programs[st] = build_sfpu_program(compile_sfpu_dag(output.sink(),spill_base_row=ceildiv(dst.peak_slots,2)*8,spill_rows=2),2*ceildiv(n,64))
   periods = {op.node:op.period for ops in schedule.programs.values() for op in ops if op.op=="publish"}
   def setup(role,p):
     if role in ("brisc","ncrisc"): p(_kapi(hw.KAPI_NOC_INIT,(_cc(int(role=="ncrisc")),)))
     if role=="trisc0": p(_word(config(cfg.THREAD.srca_override_addr(0)),p.dep))
-    if role=="trisc1": p(_word(config(cfg.MATH.fp32_dst_acc(1),cfg.MATH.sfpu_fp32_acc(1),cfg.MATH.dst_fmt(cfg.DataFormat.FLOAT32)),p.dep))
+    if role=="trisc1":
+      p(_word(config(cfg.MATH.fp32_dst_acc(1),cfg.MATH.sfpu_fp32_acc(1),cfg.MATH.dst_fmt(cfg.DataFormat.FLOAT32)),p.dep))
+      if IOTA in dst.slots: p(_seq(iota_words(dst.row(IOTA),2*ceildiv(n,64)),p.dep))
     if role=="trisc2":
       pack, = stores[role]
       p(_seq(_pack_config(out.dtype,dst.dtypes[pack.src[1].buf_uop]),p.dep))
@@ -425,8 +499,10 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
                 ins(tensix.UNPACR,unpacker=0,steps=0x11,per_ctx=1,last=1),ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.UNPACK0)],p.dep))
       elif role=="trisc1":
         pre,body,nops = programs[b]
-        p(_seq([ins(tensix.SETC16,word=cfg.THREAD.dst_offset.word,value=0),ins(tensix.SETRWC,mask=15),*pre],p.dep))
-        p.loop(2*ceildiv(n,64),lambda _:p(_seq([*body[:-1],ins(tensix.STALLWAIT,stall=tensix.Stall.MATH,wait=tensix.Wait.SFPU),body[-1]],p.dep)))
+        vals = [scalar_bits(s.substitute(subs)) for s in scalars]
+        p(_seq([ins(tensix.SETC16,word=cfg.THREAD.dst_offset.word,value=0),ins(tensix.SETRWC,mask=15)],p.dep))
+        _seq_bound(p,pre,vals)
+        p.loop(2*ceildiv(n,64),lambda _:_seq_bound(p,[*body[:-1],ins(tensix.STALLWAIT,stall=tensix.Stall.MATH,wait=tensix.Wait.SFPU),body[-1]],vals))
         p(_seq([*[ins(tensix.SFPNOP)]*nops,ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.MATH|tensix.Wait.SFPU)],p.dep))
       else: _pack(p,dst.row(expr.buf_uop),addr(out),ceildiv(n,16))
       p(_consume(_lw_abs(hw.PC_BUF+4,p.dep)))

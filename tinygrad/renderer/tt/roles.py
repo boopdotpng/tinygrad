@@ -91,6 +91,11 @@ def tt_stage6_materialize(sink:UOp) -> UOp:
       offset = offset*(int(r.vmax)+1) + r
     return UOp.placeholder((size,), dtype, next(slots), space, name), offset
   subs: dict[UOp, UOp] = {}
+  # A reduction restarts at every iteration of the loops around the STOREs using it, also those its value does not depend on.
+  outer: dict[UOp, set[UOp]] = {}
+  for st in (u for u in sink.toposort() if u.op is Ops.STORE):
+    for red in (u for u in st.src[1].toposort() if u.op is Ops.REDUCE):
+      outer.setdefault(red, set()).update(r for r in st.ranges if r.op is Ops.RANGE and r.axis_type is AxisType.LOOP)
   for u in sink.toposort():
     if u.op is Ops.INDEX and u.src[0].op is Ops.STAGE:
       stage, axes = u.src[0], u.src[1:]
@@ -105,7 +110,8 @@ def tt_stage6_materialize(sink:UOp) -> UOp:
     elif u.op is Ops.REDUCE:
       axes = stage_axes(u)
       acc, off = buffer(u.dtype, axes, AddrSpace.REG, "Dst")
-      init = acc.after(*(r for r in u.ranges if r not in axes)).index(off).store(UOp.const(identity_element(u.arg[0], u.dtype), u.dtype))
+      init = acc.after(*(r for r in dict.fromkeys([*u.ranges, *sorted(outer.get(u, ()), key=lambda r:r.axis_id)]) if r not in axes)) \
+                .index(off).store(UOp.const(identity_element(u.arg[0], u.dtype), u.dtype))
       dst = acc.after(init.end(*axes)).index(off)
       lanes = tuple(r for r in u.src[1:] if r.axis_type is AxisType.UPCAST)
       term = subs[u.src[0]]

@@ -155,13 +155,33 @@ def plan_matrix_lanes(sched:Scheduler) -> bool:
     else: sched.ast = sched.ast.substitute({st:new.end(n)})
   return True
 
+def broadcast_lanes(ast:UOp, steps:dict[UOp, int]) -> set[UOp]:
+  """Output tile ranges that a reduction's operand, read along a reduced tile range, does not depend on. They stay loops: the reduced
+  value is the same at every position along them, and a lane layout would need the operand gathered across output and reduced lanes."""
+  topo = ast.toposort()
+  out = {r for st in topo if st.op is Ops.STORE for r in st.src[0].ranges if r in steps}
+  ret: set[UOp] = set()
+  for red in (u for u in topo if u.op is Ops.REDUCE):
+    lanes = {r for r in red.src[1:] if r in steps}
+    for idx in (u for u in red.src[0].toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM):
+      if lanes & set(idx.ranges): ret |= out - set(idx.ranges)
+  return ret
+
+def reduced_rows(ast:UOp, steps:dict[UOp, int]) -> set[UOp]:
+  """The column ranges of a reduction's operands: SFPU lane reductions take whole 16-lane rows, so these pad to 16 lanes even where
+  another buffer tiles them shorter."""
+  return {r for red in ast.toposort() if red.op is Ops.REDUCE for idx in red.src[0].toposort()
+          if idx.op is Ops.INDEX and idx.src[0].op is Ops.PARAM for r in idx.ranges if r in steps and index_stride(idx, r) == 1}
+
 def tt_stage2(sink:UOp, ren:TTRenderer) -> UOp:
   sink = split_view_ranges(sink)
   tile_steps: dict[UOp, int] = {}
   sched = Scheduler(apply_tile_layout(sink, pad=True, tile_steps=tile_steps), ren)
   if not plan_matrix_lanes(sched):
+    bcast, rows = broadcast_lanes(sched.ast, tile_steps), reduced_rows(sched.ast, tile_steps)
     for rng, step in tile_steps.items():
-      if step > 1 and rng.src[0].op is Ops.CONST and rng.src[0].arg % step == 0:
+      if rng in rows and rng not in bcast: sched.shift_to(pad_range(sched, rng, 16), 16, AxisType.UPCAST)
+      elif step > 1 and rng.src[0].op is Ops.CONST and rng.src[0].arg % step == 0 and rng not in bcast:
         sched.shift_to(rng, step, AxisType.UPCAST)
   # sym folds a one-tile outer RANGE to zero. Drop that constant from END and REDUCE range lists.
   return lower_values(graph_rewrite(sched.ast, sym + pm_flatten_range, name="tt stage2 sym"), ren)

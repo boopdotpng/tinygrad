@@ -17,7 +17,8 @@ from tinygrad.renderer.tt.sfpu import SFPUOps, build_sfpu_program, compile_sfpu_
 from tinygrad.renderer.tt.lower import grid_axes
 from tinygrad.renderer.tt.rv32 import S0, _cc
 from tinygrad.runtime.autogen.tt import cfg, hw, tensix
-from tinygrad.uop.ops import AxisType, Ops, UOp
+from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, UOp, UPat, graph_rewrite
+from tinygrad.uop.symbolic import symbolic
 
 SLOTS = 3        # slab buffers per operand, at most
 TID = 4          # NoC transaction ids: TID A's reads, TID+1 B's, TID+2 the output's writes (0..3 belong to the firmware)
@@ -48,6 +49,9 @@ def _dst_unpack_config():
                 up.row_stride(64),up.face_stride(1024),up.context_in_fmt[0](fp),up.context_out_fmt[0](fp),up.disable_zero_compress[0](1),
                 up.unpack_to_dst[0](1),up.add_dst_addr_cntr(1),up.tile_x_dim[0](256),
                 pre_stall=(tensix.Stall.SYNC,tensix.Wait.UNPACK0)), config(cfg.THREAD.srca_override_addr(0))]
+
+# (x+y)*c -> x*c+y*c, so a window axis substituted into a strided index stays one affine term
+pm_distribute = PatternMatcher([((UPat.var("x")+UPat.var("y"))*UPat.cvar("c"), lambda x,y,c: x*c+y*c)])
 
 def _imm_word(factory, value:UOp, **fields) -> UOp: return immediate(ins(factory, **fields)) | value
 
@@ -102,9 +106,6 @@ def emit_matrix(sink, schedule):
   rm,rn,rk,rows,cols = map(extent,(mr,nr,kr,ml,nl))
   nM,nN,nS = map(extent,(mloop,nloop,kloop))
   if extent(kl)!=16 or cols!=16 or rows not in (1,2,4,8,16): raise NotImplementedError(f"matrix face {rows}x{extent(kl)}x{cols}")
-  nB, Mw, Nw = nM*nN, nM*rm, nN*rn
-  # With one block per window the accumulator stays in Dst across slabs; otherwise each slab adds an FP32 partial to L1.
-  resident = nB == 1
   sa, sb, so = a.dtype.itemsize, b.dtype.itemsize, out.dtype.itemsize
   face_a, face_b, face_o = rows*16*sa, 256*sb, rows*16*so
   block_faces = rm*rn
@@ -120,18 +121,31 @@ def emit_matrix(sink, schedule):
   if val.op is Ops.CAST and val.dtype is out.dtype: val = val.src[0]   # the packer narrows
   pre,body_sfpu,nops = ([],[],0) if val is values[acc] else build_sfpu_program(
     compile_sfpu_dag(UOp.ins(SFPUOps.STORE,(val,dst_tile),dtypes.void).sink(),spill_base_row=256),block_faces*8)
-  # The epilogue spills into Dst rows 256 and up, the second half.
-  halves = 1 if body_sfpu or resident else 2
 
   # ---- L1: slab slots, the partials, the output ring; control words ----
+  # A window whose partials and slabs don't fit runs in PM x PN passes, all K slabs per pass: A is read once per N pass, B once per
+  # M pass. The passes with the least re-reading that fit are taken.
   l1 = tt.L1Plan()
-  slot_a, slot_b = round_up(Mw*rk*face_a, 64), round_up(rk*Nw*face_b, 64)
-  part_bytes = 0 if resident or nS == 1 else nB*block_faces*1024
   # PACR emits at least four rows. Successive short tiles overwrite the preceding tile's padding.
   out_slot = round_up(block_faces*face_o + max(0,4-rows)*16*so, 64)
-  free = hw.L1_SIZE - tt.SCRATCH_BYTES - l1.data - part_bytes - tt.RING_DEPTH*out_slot
-  nslot = min(SLOTS, nS, free // (slot_a + slot_b))
-  if nslot < min(2, nS) or nslot < 1: raise MemoryError(f"TT matmul window needs {part_bytes + 2*(slot_a+slot_b)} bytes of worker L1")
+  def divisors(n): return [d for d in range(1,n+1) if n % d == 0]
+  def plan(PM, PN):
+    nMp, nNp = nM//PM, nN//PN
+    nB = nMp*nNp
+    slot_a, slot_b = round_up(nMp*rm*rk*face_a, 64), round_up(rk*nNp*rn*face_b, 64)
+    part_bytes = 0 if nB == 1 or nS == 1 else nB*block_faces*1024
+    free = hw.L1_SIZE - tt.SCRATCH_BYTES - l1.data - part_bytes - tt.RING_DEPTH*out_slot
+    return nMp, nNp, nB, slot_a, slot_b, part_bytes, min(SLOTS, nS, free // (slot_a + slot_b))
+  fits = [(PN*nM*rm*sa + PM*nN*rn*sb, PM*PN, PM, PN) for PM in divisors(nM) for PN in divisors(nN) if plan(PM,PN)[-1] >= max(1, min(2, nS))]
+  if not fits: raise MemoryError("TT matmul has no pass fitting worker L1")
+  _, _, PM, PN = min(fits)
+  nMp, nNp, nB, slot_a, slot_b, part_bytes, nslot = plan(PM, PN)
+  P, Mw, Nw = PM*PN, nMp*rm, nNp*rn
+  # With one block per window the accumulator stays in Dst across slabs; otherwise each slab adds an FP32 partial to L1.
+  resident = nB == 1
+  nT = P*nS   # slabs over all passes
+  # The epilogue spills into Dst rows 256 and up, the second half.
+  halves = 1 if body_sfpu or resident else 2
   def alloc(n):
     addr, l1.data = l1.data, l1.data + n
     return addr
@@ -141,14 +155,27 @@ def emit_matrix(sink, schedule):
   def words(n): return [l1.control(16) for _ in range(n)]
   flag, cred, need = {x:words(nslot) for x in (a,b)}, {x:words(nslot) for x in (a,b)}, {x:words(nslot) for x in (a,b)}
   consumed, packed, loaded, out_wr, out_rd, staged = words(6)
-  if getenv("TT_MM_DEBUG"): print(f"matmul nM={nM} nN={nN} nS={nS} rm={rm} rn={rn} rk={rk} rows={rows} nslot={nslot} slots={slot_a},{slot_b} "
+  if getenv("TT_MM_DEBUG"): print(f"matmul PM={PM} PN={PN} nM={nM} nN={nN} nS={nS} rm={rm} rn={rn} rk={rk} rows={rows} nslot={nslot} slots={slot_a},{slot_b} "
                                   f"part={part_bytes} L1 end={l1.data:#x} ctrl={l1.ctrl:#x}")
 
   # ---- windows: the axes of a slab of each operand (rows outer) and of an output block, in L1 order ----
   grid = grid_axes(sink)
   specials = {r:r.replace(op=Ops.SPECIAL,arg=f"gidx{i}") for i,r in enumerate(grid)}
   idxs = {**inputs,out:write.src[0]}
-  windows = {a:((mloop,mr,kr),(ml,kl)), b:((kr,nloop,nr),(kl,nl)), out:((mr,nr),(ml,nl))}
+  # A pass covers nMp x nNp of the window's blocks: an operand's window axis is the block within the pass, passm / passn the pass.
+  passm, mwin, passn, nwin = None, mloop, None, nloop
+  def split(x, loop, npass, nper, ids):
+    pr, win = UOp.range(npass, ids[0], AxisType.LOOP), UOp.range(nper, ids[1], AxisType.LOOP)
+    expr = graph_rewrite(idxs[x].src[1].substitute({loop:pr*nper+win}), symbolic+pm_distribute, name="tt matmul pass")
+    idxs[x] = idxs[x].replace(src=(idxs[x].src[0], expr))
+    return pr, win
+  if PM > 1: passm, mwin = split(a, mloop, PM, nMp, (9990, 9991))
+  if PN > 1: passn, nwin = split(b, nloop, PN, nNp, (9992, 9993))
+  windows = {a:((mwin,mr,kr),(ml,kl)), b:((kr,nwin,nr),(kl,nl)), out:((mr,nr),(ml,nl))}
+  def slab_subs(t):  # the K slab and the pass of global slab t
+    pi = t//nS
+    return (specials|({kloop:t % nS} if kloop is not None else {})|({passm:pi//PN} if passm is not None else {})|
+            ({passn:pi%PN} if passn is not None else {}))
   def win_axes(x): return tuple(r for group in windows[x] for r in group if r is not None)
   def clauses(x): return [c for c in idxs[x].src[1].get_valid().split_uop(Ops.AND) if not c.vmin]
   def rows_of(x):
@@ -171,6 +198,9 @@ def emit_matrix(sink, schedule):
       if x is out and any(held[r] for i,r in enumerate(axes) if i not in (n-1,n)): return None
     return axes[:n], run, care
   rows_at = {x:rows_of(x) for x in idxs}
+  if getenv("TT_MM_DEBUG"):
+    for x in idxs: print("rows_at", x.arg.name if x.op is Ops.BUFFER else x, rows_at[x] if rows_at[x] is None else (len(rows_at[x][0]), rows_at[x][1]),
+                          "valid", [c.render() for c in idxs[x].src[1].get_valid().split_uop(Ops.AND)], "idx", idxs[x].src[1].get_idx().render())
   groups = {}
   for x in (a,b):
     missing = [g for g in grid if g not in idxs[x].ranges]
@@ -278,7 +308,7 @@ def emit_matrix(sink, schedule):
             p.wait_count(cred[x][qq],total)
           p.gate(leads(x,s) & later,lambda wait_credits=wait_credits:select(p,q,wait_credits))
         def issue(x=x, i=i):
-          finish[x] = transfer(p,x,specials|({kloop:s} if kloop is not None else {}),slot_of(x,s),0,False,TID+i)
+          finish[x] = transfer(p,x,slab_subs(s),slot_of(x,s),0,False,TID+i)
         p.gate(leads(x,s),issue)
       def land(x):
         finish[x]()
@@ -288,24 +318,28 @@ def emit_matrix(sink, schedule):
           select(p,q,lambda qq:p.publish(flag[x][qq],s+1))
         else: p.publish(staged,s+1)   # NCRISC multicasts it
       for x in (a,b): p.gate(leads(x,s),lambda x=x:land(x))
-    p.loop(nS,slab)
+    p.loop(nT,slab)
   def ncrisc(p):
-    if grps[b] is not None:
-      def slab(s):
+    def write_pass(pp):
+      def block(bw):
+        o = pp*nB+bw
+        p.wait_count(out_wr,o+1)
+        smap = dict(specials)
+        if mloop is not None: smap[mloop] = ((pp//PN)*nMp+bw//nNp).cast(mloop.dtype)
+        if nloop is not None: smap[nloop] = ((pp%PN)*nNp+bw%nNp).cast(nloop.dtype)
+        transfer(p,out,smap,_cc(oring)+(o & (tt.RING_DEPTH-1))*out_slot,1,True,TID+2)()
+        p.publish(out_rd,o+1)
+      p.loop(nB,block)
+    def slab(t):
+      if grps[b] is not None:
         def send():
-          p.wait_count(staged,s+1)
-          multicast(p,b,s,1)
-          select(p,s % nslot,lambda qq:p.publish(flag[b][qq],s+1))
-        p.gate(leads(b,s),send)
-      p.loop(nS,slab)
-    def block(bw):
-      p.wait_count(out_wr,bw+1)
-      smap = dict(specials)
-      if mloop is not None: smap[mloop] = (bw//nN).cast(mloop.dtype)
-      if nloop is not None: smap[nloop] = (bw%nN).cast(nloop.dtype)
-      transfer(p,out,smap,_cc(oring)+(bw & (tt.RING_DEPTH-1))*out_slot,1,True,TID+2)()
-      p.publish(out_rd,bw+1)
-    p.loop(nB,block)
+          p.wait_count(staged,t+1)
+          multicast(p,b,t,1)
+          select(p,t % nslot,lambda qq:p.publish(flag[b][qq],t+1))
+        p.gate(leads(b,t),send)
+      # A pass's output leaves as its last slab is packed, before this core multicasts the next pass's slabs.
+      p.gate((t % nS).eq(nS-1),lambda:write_pass(t//nS))
+    p.loop(nT,slab)
     # Every write is acknowledged before the kernel returns: the next launch's NoC init clears the transaction counters.
     p(tt._kapi(hw.KAPI_DMA_WAIT,(_cc(TID+2),_cc(2),_cc(1)),p.dep))
 
@@ -335,16 +369,19 @@ def emit_matrix(sink, schedule):
         seq(p,ins(tensix.SETADCZW,counters=2,mask=15))
     p.loop(rk,k_step)
   def walk(p, block, begin=None, end=None):
-    """Every slab and every block of the window in order: block(s, bw, half, first, last). Slab 0 is first, slab nS-1 last; a
-    block's Dst half alternates with its global index s*nB+bw."""
-    def slab(s, first, last):
-      if begin is not None: begin(s, first, last)
-      p.loop(nB,lambda bw:block(s,bw,(s*nB+bw) & 1 if halves > 1 else _cc(0),first,last))
-      if end is not None: end(s, first, last)
-    if nS == 1: return slab(_cc(0),True,True)
-    slab(_cc(0),True,False)
-    if nS > 2: p.loop(nS-2,lambda s:slab(s+1,False,False))
-    slab(_cc(nS-1),False,True)
+    """Every pass, slab and block of the window in order: block(t, bw, half, first, last), t the slab counted over all passes. A pass's
+    slab 0 is first and slab nS-1 last; a block's Dst half alternates with its global index t*nB+bw."""
+    def slab(t, first, last):
+      if begin is not None: begin(t, first, last)
+      p.loop(nB,lambda bw:block(t,bw,(t*nB+bw) & 1 if halves > 1 else _cc(0),first,last))
+      if end is not None: end(t, first, last)
+    def one_pass(pp):
+      t0 = pp*nS
+      if nS == 1: return slab(t0,True,True)
+      slab(t0,True,False)
+      if nS > 2: p.loop(nS-2,lambda s:slab(t0+s+1,False,False))
+      slab(t0+nS-1,False,True)
+    p.loop(P,lambda pp:one_pass(pp))
 
   def set_gpr(gpr, val, dep):
     """GPR `gpr` = val (a 32-bit value) through two SETDMAREGs."""
@@ -385,7 +422,7 @@ def emit_matrix(sink, schedule):
         for qq in range(nslot): p.gate(q.eq(qq) if nslot > 1 else _cc(1),lambda qq=qq,x=x:p.wait_count(flag[x][qq],s+1))
     def block(s, bw, half, first, last):
       if last and part_bytes: preload(p,bw,s*nB+bw,half)
-      unpack_block(p,s % nslot,bw//nN,bw%nN)
+      unpack_block(p,s % nslot,bw//nNp,bw%nNp)
     def end(s, first, last):
       seq(p,ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.UNPACK0|tensix.Wait.UNPACK1))
       p(tt._consume(tt._lw_abs(hw.PC_BUF+4,p.dep)))
@@ -452,16 +489,17 @@ def emit_matrix(sink, schedule):
       if resident and not last: return
       blk = s*nB+bw
       seq(p,ins(tensix.SEMWAIT,stall=tensix.Stall.PACK|tensix.Stall.SYNC,sems=1<<SEM,cond=tensix.SemWait.STALL_ON_ZERO))
+      o = (s//nS)*nB+bw   # the block's place in the output ring, counted over passes
       if last:
-        p.wait_space(out_rd,bw)
-        pack_faces(half,_cc(oring)+(bw & (tt.RING_DEPTH-1))*out_slot,face_o,rows)
+        p.wait_space(out_rd,o)
+        pack_faces(half,_cc(oring)+(o & (tt.RING_DEPTH-1))*out_slot,face_o,rows)
       else:
         seq(p,config(cfg.PACK.ctx[0].l1_acc(int(not first)),pre_stall=(tensix.Stall.CFG,tensix.Wait.PACK0)))
         pack_faces(half,_cc(part)+bw*(block_faces*1024),1024,16)
       seq(p,ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.PACK0))
       p(tt._consume(tt._lw_abs(hw.PC_BUF+4,p.dep)))
       seq(p,ins(tensix.SEMGET,sems=1<<SEM))
-      if last: p.publish(out_wr,bw+1)
+      if last: p.publish(out_wr,o+1)
       p.publish(packed,blk+1)
     walk(p,block,begin)
 

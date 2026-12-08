@@ -183,6 +183,8 @@ def choose_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...], writes
   if choice is None: raise MemoryError("TT has no output block and K slab fitting worker L1")
   return choice
 
+def divisors(n:int) -> list[int]: return [d for d in range(1,n+1) if n % d == 0]
+
 def choose_matmul_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...], writes:tuple[Access,...], blockable:frozenset[int],
                        no_pad:frozenset[int], grids:Iterable[Grid], banks:int, phases:int) -> tuple[Grid, tuple[int, ...]]:
   """The grid, Dst block and K slab of a contraction lowered with K slabs outermost (matrix.py): every core keeps its whole output
@@ -204,20 +206,31 @@ def choose_matmul_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...],
       nB = prod(e//b for e,b in zip(ext,block))
       for slab in itertools.product(*(slabs_of(n,i) for i,n in enumerate(ks,nout))):
         nS = prod(ceildiv(n,d) for n,d in zip(ks,slab))
-        window = ext+slab
-        slab_bytes = sum(round_up(ld.size(window)*ld.outer,64) for ld in reads)
-        part = nB*prod(block)*1024 if nB > 1 and nS > 1 else 0
         ring = sum(4*round_up(w.size(block+(1,)*len(ks))*w.outer,64) for w in writes)
-        used = min(2,nS)*slab_bytes + part + ring
-        if used > L1_BUDGET: continue
+        # A window that doesn't fit runs in PM x PN passes along output axes 0 and 1 (matrix.py's M and N): an operand is re-read once
+        # per pass along the other axis. Of the passes that fit, the ones re-reading the fewest bytes (matrix.py picks the same).
+        nm, nn = ext[0]//block[0], (ext[1]//block[1] if nout > 1 else 1)
+        def fit(PM, PN):
+          window = (ext[0]//PM,)+((ext[1]//PN,)+ext[2:] if nout > 1 else ext[1:])+slab
+          slab_bytes = sum(round_up(ld.size(window)*ld.outer,64) for ld in reads)
+          part = nB//(PM*PN)*prod(block)*1024 if nB//(PM*PN) > 1 and nS > 1 else 0
+          return slab_bytes if min(2,nS)*slab_bytes + part + ring <= L1_BUDGET else None
+        def reread(PM, PN): return sum(ld.size(ext+slab)*(PN if 0 in ld.axes else PM) for ld in reads)
+        fits = [(reread(PM,PN), PM*PN, PM, PN) for PM in divisors(nm) for PN in divisors(nn) if fit(PM,PN) is not None]
+        if not fits: continue
+        _, P, PM, PN = min(fits)
+        slab_bytes = fit(PM, PN)
+        part = nB//P*prod(block)*1024 if nB//P > 1 and nS > 1 else 0
         # A K face of a block: MVMULs (two 8-row groups per face pair, per fidelity phase), the unpack of its two operand banks at
         # 128 B/cycle each, and about 30 cycles of RISC issue. A block-slab ends in a Dst handoff, a block's last slab in a preload.
+        # Every pass refills the slab pipeline.
         kstep = max(2*prod(block)*phases, 30)
-        compute = nB*nS*(prod(slab)*kstep + 150) + nS*400 + (nB*700 if part else 0)
-        read = sum(ld.size(ext+tuple(d*ceildiv(n,d) for n,d in zip(ks,slab)))*ld.outer*g for ld,g in zip(reads,groups))
+        compute = nB*nS*(prod(slab)*kstep + 150) + P*nS*400 + (nB*700 if part else 0) + P*(slab_bytes/32 + 3000)
+        kext = tuple(d*ceildiv(n,d) for n,d in zip(ks,slab))
+        read = sum(ld.size(ext+kext)*ld.outer*g*(PN if 0 in ld.axes else PM) for ld,g in zip(reads,groups))
         dram = read/dram_b_per_cyc(min(cores, max(1,read//DRAM_PAGE)), banks)
         # Each slab is one read round trip on its feeding RISC (a leader reads 1/members of them, but every core waits on it).
-        feed = nS*(1500 + slab_bytes/32)
+        feed = P*nS*(1500 + slab_bytes/32)
         time = 1550 + 4*cores + slab_bytes/32 + max(compute, dram, feed)
         cost = (time, cores, -prod(block))
         if (force:=getenv("TT_MM_FORCE", "")) and str(block+slab) != force: continue

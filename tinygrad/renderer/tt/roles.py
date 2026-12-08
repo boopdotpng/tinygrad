@@ -472,7 +472,11 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
   lane_used = bool(reducing) or any(r in out_axes for st in stores["trisc1"] for r in value_ranges(st.src[1]))
   live = (*regs, IOTA) if lane_used else regs
   # the iota covers the largest layout a vector program evaluates in: at most all lanes its value and reductions use
-  def lane_span(st:UOp) -> int: return prod(int(r.vmax)+1 for r in {r for u in st.toposort() for r in _lanes(u)})
+  def lane_span(st:UOp) -> int:
+    value = st.src[1].toposort(gate=lambda x:x.op is not Ops.INDEX)
+    return prod(int(r.vmax)+1 for r in {r for u in value for r in (u.src[1:] if u.op is Ops.REDUCE else (u,) if u.op is Ops.RANGE else ())
+                                        if r.axis_type is AxisType.UPCAST} | set(lane_order(st.src[0])) |
+                {r for v in value_indices(st.src[1]) for r in data_lanes(v)})
   if lane_used: formats[IOTA], numel[IOTA] = dtypes.int, max([n, *(t for t,_ in tile_stride.values()), *map(lane_span, reducing)])
   dst = alloc_dst([*((b,ceildiv(numel[b],128),(),False) for b in live),(sink,0,live,False)],formats=formats)
   sync = {b:(addr,addr+4) for b in regs if (addr:=l1.control(8))}

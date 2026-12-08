@@ -73,6 +73,8 @@ def lower_values(sink:UOp, ren:TTRenderer) -> UOp:
     sink = graph_rewrite(sink, pm_read_edges, ctx=lambda idx: idx.load())
     sink = graph_rewrite(sink, pm_dtype_decomps, ctx=ren)
     sink = graph_rewrite(sink, devectorizer2 + sym + pm_bare_read)
+    # the word-split arithmetic divides and shifts by constants: decompose those like any value op
+    sink = graph_rewrite(sink, symbolic_simple + late, bpm=pm_value_leaves, ctx=ren, name="tt word value decompositions")
   return graph_rewrite(sink, pm_cast_const, bpm=pm_value_leaves, name="tt value constants")
 
 def tt_stage2(sink:UOp, ren:TTRenderer) -> UOp:

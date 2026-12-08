@@ -340,6 +340,8 @@ class SFPUOps(FastEnum):
   # each row (SFPSHFT2 rotate). The result is broadcast over the reduced lanes.
   ROWS4_ADD = auto(); ROWS4_IADD = auto(); ROWS4_MUL = auto(); ROWS4_MAX = auto()
   LANES8_ADD = auto(); LANES8_IADD = auto(); LANES8_MUL = auto(); LANES8_MAX = auto()
+  # Lane moves: ROR rotates each 8-lane row right by one lane (lane i takes lane i-1). ROWBCASTr puts row r in all four rows.
+  ROR = auto(); ROWBCAST0 = auto(); ROWBCAST1 = auto(); ROWBCAST2 = auto(); ROWBCAST3 = auto()
 
 _TWO_ADDR = {SFPUOps.VSHL, SFPUOps.VSAR, SFPUOps.IADD, SFPUOps.ISUB, SFPUOps.AND, SFPUOps.OR, SFPUOps.XOR, SFPUOps.FMAX}
 _FIXED_REGS = {SFPUOps.RECIP:4, SFPUOps.EXP2:8, SFPUOps.LOG2:7, SFPUOps.SQRT:8, SFPUOps.SIN:7, SFPUOps.CAST_F2I:4}
@@ -347,6 +349,8 @@ _ROWS4 = {SFPUOps.ROWS4_ADD:"add", SFPUOps.ROWS4_IADD:"iadd", SFPUOps.ROWS4_MUL:
 _LANES8 = {SFPUOps.LANES8_ADD:"add", SFPUOps.LANES8_IADD:"iadd", SFPUOps.LANES8_MUL:"mul", SFPUOps.LANES8_MAX:"max"}
 _FIXED_REGS.update({op:8 for op in _ROWS4})   # SFPTRANSP permutes L4-L7 too
 _FIXED_REGS.update({op:2 for op in _LANES8})
+ROWBCAST = (SFPUOps.ROWBCAST0, SFPUOps.ROWBCAST1, SFPUOps.ROWBCAST2, SFPUOps.ROWBCAST3)
+_FIXED_REGS.update({op:8 for op in ROWBCAST})
 LANE_REDUCE = {(kind, op.name.split("_")[1].lower()):op for kind,ops in (("rows4",_ROWS4),("lanes8",_LANES8)) for op in ops}
 
 def _combine(d:int, s:int, kind:str) -> UOp:
@@ -398,9 +402,45 @@ class SFPURenderer(ISARenderer):
 
 def _dst_format(buf:UOp) -> tensix.SfpuFormat:
   if buf.op is Ops.BUFFER:
+    if buf.dtype.itemsize == 1: return tensix.SfpuFormat.INT8  # an unpacked byte, as 0..255
     return {dtypes.float16:tensix.SfpuFormat.FP16, dtypes.bfloat16:tensix.SfpuFormat.BF16,
             dtypes.uint16:tensix.SfpuFormat.UINT16, dtypes.int16:tensix.SfpuFormat.UINT16}.get(buf.dtype, tensix.SfpuFormat.INT32)
   return tensix.SfpuFormat.INT32  # spills always hold raw LReg bits
+
+# Narrow integers sit in 16-bit Dst rows as their unsigned bits: the unpacker gives a byte as 0..255 (with math.srca_unsigned) and a
+# half zero-extended. Bytes TRISC1 writes leave Dst as pairs: elements 2m and 2m+1 are the same lane of the two column parities of a
+# footprint group, and become the low and high byte of one UINT16 datum at the group's even columns; the packer keeps only those
+# (downsample mask 0x5555), which writes the bytes in element order (UINT16 identity pack, verified for every byte value).
+# Why not the packer's INT8 output: tt-isa-documentation Packers/FormatConversion.md gives INT32 Dst -> INT8 as In_data_format=INT8,
+# Read_32b_data=1, Read_unsigned=1 (min(mag, 255)). blackhole-py-archive/cfgprobe/t1_int.py reproduces that on this card (also with
+# SFPU-written Dst) when TRISC0 issues the PACRs, but from TRISC2 in this pipeline every INT8 (and INT16-from-32-bit) output comes out
+# zero, with Round_10b_mant, INT_DESCALE_Enable and Dstacc_override cleared, Read_raw on or off, and the config set before every pack;
+# INT32 and FLOAT32 identity packs of the same Dst are correct. 16-bit Dst with INT8 in/out also packs garbage. Unexplained.
+# An LReg holds every integer as int32, and a bool as the 1.0 (or 0) the SFPU comparisons produce.
+def byte_pairs(buf_dtype, dtype) -> bool: return dtype.itemsize == 1 and buf_dtype == dtypes.uint16
+
+def dst_load(buf:UOp, dtype, parity:int=0) -> UOp:
+  """The value of `dtype` a Dst buffer holds, in LReg form. A byte pair buffer is addressed at its group, `parity` picks the byte."""
+  if buf.dtype.itemsize == 4 or buf.dtype in dtypes.floats: return UOp.ins(SFPUOps.LOAD, (buf,), dtype)
+  raw = UOp.ins(SFPUOps.LOAD, (buf,), dtypes.int32)
+  if byte_pairs(buf.dtype, dtype): raw = _binary(SFPUOps.AND, _shift(raw, -8) if parity else raw, 0xff)
+  if dtype is dtypes.bool: return UOp.ins(SFPUOps.WHERE, (raw, L_ONE, L_ZERO), dtype)
+  if dtype in dtypes.sints and (sh:=32-8*dtype.itemsize): return UOp.ins(SFPUOps.SAR, (_shift(raw, sh), _cc(sh)), dtype)
+  return UOp.ins(SFPUOps.MOV, (raw,), dtype)
+
+def _narrow_bits(val:UOp, bits:int) -> UOp:
+  if val.dtype is dtypes.bool: return UOp.ins(SFPUOps.WHERE, (_op_src(val), _sfpu_const_uop(UOp.const(1, dtypes.uint32)), L_ZERO), dtypes.uint32)
+  return _binary(SFPUOps.AND, val, (1 << bits)-1)
+
+def dst_store(val:UOp, buf:UOp, odd:UOp|None=None) -> UOp:
+  """Store an LReg value into a Dst buffer, narrow integers as their unsigned bits. A byte pair buffer stores the even parity value
+  `val` and the odd parity value `odd` of a footprint group."""
+  if byte_pairs(buf.dtype, val.dtype):
+    assert odd is not None, "a byte pair store needs both column parities"
+    v = _binary(SFPUOps.OR, _narrow_bits(val, 8), _shift(_narrow_bits(odd, 8), 8))
+  elif buf.dtype.itemsize < 4 and buf.dtype not in dtypes.floats: v = _narrow_bits(val, 8*buf.dtype.itemsize)
+  else: v = _op_src(val)
+  return UOp.ins(SFPUOps.STORE, (v, buf), dtypes.void)
 
 def _sfpu_const_uop(c:UOp) -> UOp:
   v = c.arg if c.op is Ops.CONST else c.src[0].arg
@@ -580,6 +620,9 @@ _SFPU_ISEL = PatternMatcher([
   (UPat(Ops.MUL, dtypes.ints, name="x"), _int_mul),
   (UPat(Ops.NEG, dtypes.ints, name="x"), lambda x: UOp.ins(SFPUOps.ISUB,(L_ZERO,_op_src(x.src[0])),x.dtype)),
   (UPat(Ops.MAX, dtypes.ints, src=(UPat.var("a"),UPat.var("b"))), lambda a,b: (a<b).where(b,a)),
+  # bools are 1.0 or 0: max is OR, mul is AND
+  (UPat((Ops.MAX, Ops.MUL), dtypes.bool, name="x"), lambda x: UOp.ins(SFPUOps.OR if x.op is Ops.MAX else SFPUOps.AND,
+                                                                     tuple(map(_op_src, x.src)), x.dtype)),
   (UPat(Ops.CAST, dtypes.ints, src=(UPat.var("a", dtypes.ints),), name="x"), _narrow_cast),
   (UPat((Ops.TRUNCDIV,Ops.TRUNCMOD), dtypes.ints, name="x"), lambda x: UOp.ins(
     {(True,True):SFPUOps.IDIV,(True,False):SFPUOps.IREM,(False,True):SFPUOps.UDIV,(False,False):SFPUOps.UREM}[
@@ -790,6 +833,11 @@ def compile_sfpu_dag(sink:UOp, spill_base_row:int=240, spill_rows:int=16) -> lis
       w.append(ins(tensix.SFPMUL, a=0, b=7, c=tensix.LReg.ZERO, dest=0))
     elif op is SFPUOps.SIN: _emit_sin(w, 0, 1, 2, 3, 4, 5, 6)
     elif op in _ROWS4: _emit_rows4(w, _ROWS4[op])
+    elif op in ROWBCAST:
+      # blackhole-py-archive examples/common/reduce_lanes.ttrv: with L0-L3 equal, SFPTRANSP puts row i of L0 in every row of Li.
+      w += [*(ins(tensix.SFPMOV, src=0, dest=r) for r in (1,2,3)), ins(tensix.SFPTRANSP)]
+      if (r:=ROWBCAST.index(op)): w.append(ins(tensix.SFPMOV, src=r, dest=0))
+    elif op is SFPUOps.ROR: w += [ins(tensix.SFPSHFT2, src=lno(srcs[0]), dest=lno(u), mode=3), ins(tensix.SFPNOP)]
     elif op in _LANES8: _emit_lanes8(w, _LANES8[op])
   return w
 
@@ -874,7 +922,7 @@ def loadmacro_setup_words(tmpls:dict[int, UOp], macros:dict[int, int], uses_load
   setup.append(ins(tensix.SFPNOP))
   return setup
 
-def build_sfpu_program(raw_words:list[UOp], n_footprints:int) -> tuple[list[UOp], list[UOp], int]:
+def build_sfpu_program(raw_words:list[UOp], n_footprints:int, step:int=2) -> tuple[list[UOp], list[UOp], int]:
   """Prepare an SFPU footprint body for zero-overhead MOP+REPLAY execution.
   Returns `(prologue_words, replay_body_with_incrwc, epilogue_nops)`.
   When `len(replay_body) <= 32`, TRISC1 records it into REPLAY once and runs all `n_footprints` via ONE `MOP(template=1)`."""
@@ -888,4 +936,4 @@ def build_sfpu_program(raw_words:list[UOp], n_footprints:int) -> tuple[list[UOp]
   for _, g in sorted(consts.items()): setup.extend(g)
   if setup: setup = fix_sfpu_hazards(setup)
   epilogue = (4 + max_delay) if macros else 0
-  return setup, body + [ins(tensix.INCRWC, dst=2)], epilogue
+  return setup, body + [ins(tensix.INCRWC, dst=step)], epilogue

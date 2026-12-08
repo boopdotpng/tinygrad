@@ -10,7 +10,7 @@ from tinygrad.renderer.tt.isa import ins, immediate
 from tinygrad.renderer.tt.dst import alloc_dst, config
 from tinygrad.renderer.tt.rv32 import RVOps, S0, _cc
 from tinygrad.renderer.tt.vector import vector_program
-from tinygrad.renderer.tt.sfpu import SFPUOps, build_sfpu_program, compile_sfpu_dag, fix_sfpu_hazards, param_word, scalar_word, _op_src
+from tinygrad.renderer.tt.sfpu import SFPUOps, build_sfpu_program, compile_sfpu_dag, fix_sfpu_hazards, param_word, scalar_word, byte_pairs, dst_load, dst_store
 from tinygrad.runtime.autogen.tt import cfg, hw, tensix
 
 ROLES = ("brisc", "ncrisc", "trisc0", "trisc1", "trisc2")
@@ -19,9 +19,16 @@ UNPACK_CHUNK = 1024
 SCRATCH_BYTES = 2 * 64  # the two NoC transfer lines
 PACK_TAIL_BYTES = RING_DEPTH * 3*16*4  # maximum space after a short final tile in each output slot
 FMT: dict[DType, cfg.DataFormat] = {dtypes.float32: cfg.DataFormat.FLOAT32, dtypes.float16: cfg.DataFormat.FLOAT16,
-                                    dtypes.bfloat16: cfg.DataFormat.FLOAT16_B, dtypes.int32: cfg.DataFormat.INT32}
+                                    dtypes.bfloat16: cfg.DataFormat.FLOAT16_B, dtypes.int32: cfg.DataFormat.INT32,
+                                    dtypes.uint32: cfg.DataFormat.INT32, dtypes.int16: cfg.DataFormat.UINT16,
+                                    dtypes.uint16: cfg.DataFormat.UINT16, **{dt:cfg.DataFormat.INT8 for dt in (dtypes.bool,dtypes.int8,dtypes.uint8)}}
 
 def _lanes(u:UOp) -> tuple[UOp, ...]: return tuple(sorted((r for r in u.ranges if r.axis_type is AxisType.UPCAST), key=lambda r: r.axis_id))
+def lane_order(idx:UOp) -> tuple[UOp, ...]:
+  """The lanes of an INDEX, outermost first: in the order its elements are laid out in memory."""
+  off = idx.src[1].get_idx()
+  def stride(r): return (off.substitute({r:r.const_like(1)})-off.substitute({r:r.const_like(0)})).simplify().vmin
+  return tuple(sorted(_lanes(idx),key=stride,reverse=True))
 def _staged(x:UOp, space:AddrSpace) -> bool: return x.op is Ops.INDEX and x.src[0].op is Ops.STAGE and x.src[0].arg.addrspace is space
 @dataclass(frozen=True)
 class RegisterStage(StageOpts):
@@ -89,13 +96,22 @@ def tt_stage6_materialize(sink:UOp) -> UOp:
       offset = offset*(int(r.vmax)+1) + r
     return UOp.placeholder((size,), dtype, next(slots), space, name), offset
   subs: dict[UOp, UOp] = {}
-  for u in sink.toposort():
+  topo = sink.toposort()
+  dests = {u.src[1].src[0]:u.src[0] for u in topo if u.op is Ops.STORE and u.src[1].op is Ops.INDEX and u.src[1].src[0].op is Ops.STAGE}
+  def unpacked_as_is(stage:UOp, val:UOp) -> bool:
+    """A tile unpacked into Dst is packed straight back only if its lanes are in the output's order, and it is not bytes (bytes
+    leave Dst as the pairs TRISC1 makes). Otherwise TRISC1 copies it: a lane permutation moves in that copy."""
+    if not (val.op is Ops.INDEX and val.src[0].addrspace is AddrSpace.REG and val.dtype.itemsize > 1): return False
+    reads = [x for x in stage.src[0].toposort() if x.op is Ops.INDEX and x.src[0].op is Ops.PARAM]
+    return stage not in dests or (len(reads) == 1 and lane_order(reads[0]) == lane_order(dests[stage]))
+  for u in topo:
     if u.op is Ops.INDEX and u.src[0].op is Ops.STAGE:
       stage, axes = u.src[0], u.src[1:]
       assert axes == stage.src[1:]
       val, opts = subs[stage.src[0]], stage.arg
-      if opts.addrspace is AddrSpace.LOCAL and not (stage.src[0].op is Ops.INDEX and stage.src[0].src[0].op is Ops.PARAM) and not (
-          val.op is Ops.INDEX and val.src[0].addrspace is AddrSpace.REG):
+      # A packed value is a Dst tile TRISC1 writes, unless it was unpacked as is.
+      if opts.addrspace is AddrSpace.LOCAL and not (stage.src[0].op is Ops.INDEX and stage.src[0].src[0].op is Ops.PARAM) and \
+          not unpacked_as_is(stage, val):
         dst, off = buffer(val.dtype, axes, AddrSpace.REG, "Dst")
         val = dst.after(dst.index(off).store(val).end(*axes)).index(off)
       buf, off = buffer(val.dtype, axes, opts.addrspace, getattr(opts, "register", None))
@@ -279,18 +295,23 @@ def _unpack_sets(n:int, i:int, dt:DType, row:int) -> list[cfg.Set]:
   return [up.in_fmt(fmt), up.out_fmt(out), up.y_dim(1), up.z_dim(1), up.x_dim(n), up.transpose(0), up.lf8_e4m3(0),
           up.override_fmt(1), up.row_stride(16*sz), up.face_stride(n*sz), up.add_dst_addr_cntr(1),
           up.disable_zero_compress[i](1), up.context_in_fmt[i](fmt), up.context_out_fmt[i](out), up.unpack_to_dst[i](1),
-          up.tile_x_dim[i](n), up.dst_addr[i](64 + row*16)]
+          up.tile_x_dim[i](n), up.dst_addr[i](64 + row*16), cfg.MATH.srca_unsigned(int(sz == 1))]
 
-_LW = {4: RVOps.LW, 2: RVOps.LHU}
-_SW = {4: RVOps.SW, 2: RVOps.SH}
+_LW = {4: RVOps.LW, 2: RVOps.LHU, 1: RVOps.LBU}
+_SW = {4: RVOps.SW, 2: RVOps.SH, 1: RVOps.SB}
 
 def _pack_config(dt, reg_dt=dtypes.float):
   pk, pc, m = cfg.PACK, cfg.PACK.ctx[0], cfg.PACK_ADDR_MOD
-  return [config(pc.disable_zero_compress(1),pc.in_fmt(FMT[reg_dt] if reg_dt.itemsize==2 else cfg.DataFormat.FLOAT32),pc.out_fmt(FMT[dt]),
-                 pk.lf8_e4m3(0),
-                 pc.exp_section_size(0),pc.l1_acc(0),pc.disable_pack_zero_flags(0),pk.read_32b(int(reg_dt.itemsize==4)),
-                 pk.y_stride(16*reg_dt.itemsize),pk.z_stride(256*reg_dt.itemsize),
-                 pk.w_stride(1024*reg_dt.itemsize),pc.pack_per_xy_plane(0),pc.pack_reads_per_xy_plane(16),pk.edge_mask[0](0xffff),pk.edge_mode(0),
+  row = 4 if reg_dt.itemsize == 4 else 2  # bytes of a Dst datum: narrow integers sit in 16-bit rows
+  # Bytes leave Dst as pairs in the 16-bit datums of even columns (see sfpu.dst_store): pack those as UINT16, the rest dropped.
+  pairs = dt.itemsize == 1
+  assert not pairs or reg_dt == dtypes.uint16, f"TT packs {dt} only from byte pairs, not {reg_dt}"
+  return [config(pc.disable_zero_compress(1),pc.in_fmt(FMT[reg_dt] if row==2 else cfg.DataFormat.FLOAT32),
+                 pc.out_fmt(cfg.DataFormat.UINT16 if pairs else FMT[dt]),pc.downsample_mask(0x5555 if pairs else 0xffff),
+                 pk.lf8_e4m3(0),pk.read_unsigned(0),pk.read_int8(0),
+                 pc.exp_section_size(0),pc.l1_acc(0),pc.disable_pack_zero_flags(0),pk.read_32b(int(row==4)),
+                 pk.y_stride(16*row),pk.z_stride(256*row),
+                 pk.w_stride(1024*row),pc.pack_per_xy_plane(0),pc.pack_reads_per_xy_plane(16),pk.edge_mask[0](0xffff),pk.edge_mode(0),
                  pk.row_set_select(0),pk.row_set_mapping[0](0),pre_stall=(tensix.Stall.CFG,tensix.Wait.PACK0)),
           config(m[0].ysrc_incr(4),m[0].ydst_incr(4),m[1].ysrc_clear(1),m[1].ydst_clear(1),m[1].zsrc_clear(1))]
 
@@ -386,6 +407,12 @@ def iota_words(row:int, footprints:int) -> list[UOp]:
   return [ins(tensix.SETC16,word=cfg.THREAD.dst_offset.word,value=0), ins(tensix.SETRWC,mask=15), *fix_sfpu_hazards(body),
           ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.SFPU)]
 
+def check_dst_rows(words:list[UOp]) -> None:
+  """32-bit SFPLOAD/SFPSTORE address 512 Dst rows; spills past them would wrap onto live values."""
+  wide = (tensix.SfpuFormat.FP32, tensix.SfpuFormat.INT32, tensix.SfpuFormat.DEFAULT)
+  if any((c:=w.body.arg.code).op.name in ("SFPLOAD","SFPSTORE") and c.field("format") in wide and c.field("addr") >= 512 for w in words):
+    raise MemoryError("TT SFPU program spills past the end of Dst")
+
 def emit_roles(sink, schedule, l1, setup, step):
   """Every RISC advances the same flat output-major loop. Instruction selection only supplies the role's work at one step."""
   from tinygrad.renderer.tt.lower import grid_axes
@@ -413,23 +440,18 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
   schedule = role_schedule(sink)
   if any(u.op is Ops.BUFFER and u.arg.name in ("SrcA","SrcB") for u in sink.toposort()): return emit_matrix(sink,schedule)
   stores = {role:[op.node for op in ops if op.op=="store"] for role,ops in schedule.programs.items()}
-  if len(stores["ncrisc"]) != 1: raise NotImplementedError("TT SFPU multiple outputs")
-  write, = stores["ncrisc"]
-  dest = write.src[0]
-  def lanes(idx):
-    off = idx.src[1].get_idx()
-    def stride(r): return (off.substitute({r:r.const_like(1)})-off.substitute({r:r.const_like(0)})).simplify().vmin
-    return tuple(sorted(_lanes(idx),key=stride,reverse=True))
-  out_axes = lanes(dest)
+  lanes = lane_order
+  # Every output (e.g. the words of a decomposed wide integer) is written in the same lanes: the SFPU programs evaluate them alike.
+  outs = {st.src[1].buf_uop:st.src[0] for st in stores["ncrisc"]}
+  out_axes = lanes(stores["ncrisc"][0].src[0])
+  if any(lanes(dest) != out_axes for dest in outs.values()): raise NotImplementedError("TT SFPU outputs in different lanes")
   n = prod(int(r.vmax)+1 for r in out_axes)
   l1 = L1Plan()
-  idxs = {st.src[0].buf_uop:st.src[1] for st in stores["brisc"]}
-  out = write.src[1].buf_uop
-  idxs[out] = dest
+  idxs = {st.src[0].buf_uop:st.src[1] for st in stores["brisc"]} | outs
   axes = {b:lanes(idx) for b,idx in idxs.items()}
-  rings = {b:l1.ring(max(64 if b is out else 1,b.max_numel())*b.dtype.itemsize) for b in idxs}
+  rings = {b:l1.ring(max(64 if b in outs else 1,b.max_numel())*b.dtype.itemsize) for b in idxs}
   grid = grid_axes(sink)
-  streams = {b:l1.control(64) for b in idxs if b is not out and any(r not in idxs[b].ranges for r in grid)}
+  streams = {b:l1.control(64) for b in idxs if b not in outs and any(r not in idxs[b].ranges for r in grid)}
   # An unpacked operand can span multiple output windows. Keep it disjoint from Dst values owned by math and pack.
   regs = tuple(dict.fromkeys(st.src[0].buf_uop for role in ("trisc0","trisc1") for st in stores[role]))
   faces = ceildiv(n,128)
@@ -439,30 +461,32 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
   tile_stride = {b:(t, round_up(t,64) if t % 64 and b.max_numel() > t else t)
                  for b,ln in unpacked.items() if (t:=prod(int(r.vmax)+1 for r in ln))}
   numel = {b:max(n,b.max_numel()//tile_stride[b][0]*tile_stride[b][1] if b in tile_stride else b.max_numel()) for b in regs}
-  formats = {b:b.dtype if b.dtype.itemsize==2 else dtypes.float if b.dtype in dtypes.floats else dtypes.int for b in regs}
+  formats = {b:b.dtype if b.dtype.itemsize<4 else dtypes.float if b.dtype in dtypes.floats else dtypes.int for b in regs}
+  # bytes TRISC1 writes are byte pairs in 16-bit datums (sfpu.dst_store)
+  formats.update({b:dtypes.uint16 for st in stores["trisc1"] if (b:=st.src[0].buf_uop).dtype.itemsize == 1})
   # Lane coordinates used as values, and lane reductions, read a Dst iota TRISC1 writes once. Every step's values share it.
   scalars: list[UOp] = []
-  # A value that reduces, or a STORE repeated over resident (WEAK) positions, is evaluated footprint by footprint.
-  reducing = {st for st in stores["trisc1"] if any(u.op is Ops.REDUCE for u in st.src[1].toposort()) or
-              any(r.op is Ops.RANGE and r.axis_type is AxisType.WEAK for r in st.ranges)}
-  lane_used = bool(reducing) or any(r in out_axes for st in stores["trisc1"] for r in value_ranges(st.src[1]))
-  live = (*regs, IOTA) if lane_used else regs
-  if lane_used: formats[IOTA], numel[IOTA] = dtypes.int, max([n, *(t for t,_ in tile_stride.values())])
-  dst = alloc_dst([*((b,ceildiv(numel[b],128),(),False) for b in live),(sink,0,live,False)],formats=formats)
-  sync = {b:(addr,addr+4) for b in regs if (addr:=l1.control(8))}
-  scratch = l1.data
-  # Operands whose lanes are not the output's, in the output's order, are regathered on TRISC0. Vector programs (lane
-  # reductions) read any order, so there only operands missing an output lane are.
-  broadcast = {b for b in idxs if b is not out and (not set(out_axes) <= set(axes[b]) if reducing else axes[b] != out_axes)}
-  if broadcast:
-    l1.data += n*4
-    if l1.data > hw.L1_SIZE-SCRATCH_BYTES: raise MemoryError("TT broadcast scratch exceeds worker L1")
-  programs = {}
-  iota_load = UOp.ins(SFPUOps.LOAD,(dst.buffer(IOTA,faces),),dtypes.int32) if IOTA in dst.slots else None
-  spill = ceildiv(dst.peak_slots,2)*8
   def data_lanes(idx:UOp) -> tuple[UOp, ...]:
     if idx.buf_uop in unpacked: return unpacked[idx.buf_uop]
     return out_axes if set(own:=lanes(idx)) == set(out_axes) else own
+  # A value that reduces, a STORE repeated over resident (WEAK) positions, or one reading an operand in other lanes than the output's
+  # (a broadcast, or a permutation the vector program regathers) is evaluated footprint by footprint.
+  reducing = {st for st in stores["trisc1"] if any(u.op is Ops.REDUCE for u in st.src[1].toposort()) or
+              any(r.op is Ops.RANGE and r.axis_type is AxisType.WEAK for r in st.ranges) or
+              any(data_lanes(v) != out_axes for v in value_indices(st.src[1]))}
+  lane_used = bool(reducing) or any(r in out_axes for st in stores["trisc1"] for r in value_ranges(st.src[1]))
+  live = (*regs, IOTA) if lane_used else regs
+  # the iota covers the largest layout a vector program evaluates in: at most all lanes its value and reductions use
+  def lane_span(st:UOp) -> int:
+    value = st.src[1].toposort(gate=lambda x:x.op is not Ops.INDEX)
+    return prod(int(r.vmax)+1 for r in {r for u in value for r in (u.src[1:] if u.op is Ops.REDUCE else (u,) if u.op is Ops.RANGE else ())
+                                        if r.axis_type is AxisType.UPCAST} | set(lane_order(st.src[0])) |
+                {r for v in value_indices(st.src[1]) for r in data_lanes(v)})
+  if lane_used: formats[IOTA], numel[IOTA] = dtypes.int, max([n, *(t for t,_ in tile_stride.values()), *map(lane_span, reducing)])
+  dst = alloc_dst([*((b,ceildiv(numel[b],128),(),False) for b in live),(sink,0,live,False)],formats=formats)
+  sync = {b:(addr,addr+4) for b in regs if (addr:=l1.control(8))}
+  programs = {}
+  spill = ceildiv(dst.peak_slots,2)*8
   for st in stores["trisc1"]:
     expr = st.src[1]
     if st in reducing:
@@ -471,21 +495,35 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
                                                                     r.axis_type in (AxisType.UPCAST, AxisType.WEAK)})
       prog, nfp = vector_program(st.replace(src=(st.src[0],expr)), dst, data_lanes, dst.row(IOTA), tile_stride)
       programs[st] = (*build_sfpu_program(compile_sfpu_dag(prog,spill_base_row=spill,spill_rows=2),1), 1)
+      check_dst_rows(programs[st][1])
       continue
-    value = expr.substitute({v:UOp.ins(SFPUOps.LOAD,(dst.buffer(v.buf_uop,faces),),v.dtype) for v in value_indices(expr)})
-    value = lane_values(value, out_axes, iota_load, scalars)
-    output = UOp.ins(SFPUOps.STORE,(_op_src(value),dst.buffer(st.src[0].buf_uop,faces)),dtypes.void)
+    # Byte pairs combine both column parities of a footprint group: then each step evaluates a group, not a footprint.
+    out_buf = st.src[0].buf_uop
+    paired = [byte_pairs(dst.dtypes[b], b.dtype) for b in (out_buf, *(v.buf_uop for v in value_indices(expr)))]
+    def evaluate(parity:int) -> UOp:
+      def load(v:UOp) -> UOp:
+        pair = byte_pairs(dst.dtypes[v.buf_uop], v.dtype)
+        return dst_load(dst.buffer(v.buf_uop,faces,0 if pair else 2*parity),v.dtype,parity)
+      iota = UOp.ins(SFPUOps.LOAD,(dst.buffer(IOTA,faces,2*parity),),dtypes.int32) if IOTA in dst.slots else None
+      return lane_values(expr.substitute({v:load(v) for v in value_indices(expr)}), out_axes, iota, scalars)
+    if any(paired):
+      even, odd = evaluate(0), evaluate(1)
+      target = dst.buffer(out_buf,faces)
+      output = UOp.sink(dst_store(even,target,odd)) if paired[0] else UOp.sink(dst_store(even,target),dst_store(odd,dst.buffer(out_buf,faces,2)))
+      programs[st] = (*build_sfpu_program(compile_sfpu_dag(output,spill_base_row=spill,spill_rows=2),ceildiv(n,64),4), ceildiv(n,64))
+      continue
+    output = dst_store(evaluate(0),dst.buffer(out_buf,faces))
     programs[st] = (*build_sfpu_program(compile_sfpu_dag(output.sink(),spill_base_row=spill,spill_rows=2),2*ceildiv(n,64)), 2*ceildiv(n,64))
   periods = {op.node:op.period for ops in schedule.programs.values() for op in ops if op.op=="publish"}
+  # outputs of one format share a pack configuration, set once; otherwise each pack sets its own
+  pack_formats = {(st.src[0].buf_uop.dtype, dst.dtypes[st.src[1].buf_uop]) for st in stores["trisc2"]}
   def setup(role,p):
     if role in ("brisc","ncrisc"): p(_kapi(hw.KAPI_NOC_INIT,(_cc(int(role=="ncrisc")),)))
     if role=="trisc0": p(_word(config(cfg.THREAD.srca_override_addr(0)),p.dep))
+    if role=="trisc2" and len(pack_formats) == 1: p(_seq(_pack_config(*next(iter(pack_formats))),p.dep))
     if role=="trisc1":
       p(_word(config(cfg.MATH.fp32_dst_acc(1),cfg.MATH.sfpu_fp32_acc(1),cfg.MATH.dst_fmt(cfg.DataFormat.FLOAT32)),p.dep))
       if IOTA in dst.slots: p(_seq(iota_words(dst.row(IOTA),2*ceildiv(numel[IOTA],64)),p.dep))
-    if role=="trisc2":
-      pack, = stores[role]
-      p(_seq(_pack_config(out.dtype,dst.dtypes[pack.src[1].buf_uop]),p.dep))
   def step(role,p,flat,subs):
     def addr(b): return _cc(rings[b].addr)+(flat//periods[b] & (RING_DEPTH-1))*rings[b].slot_bytes
     def emit(op,version):
@@ -501,30 +539,31 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
       dest,expr = b.src
       reg = dest.buf_uop
       if role in ("brisc","ncrisc"):
-        buf = out if role=="ncrisc" else reg
+        buf = expr.buf_uop if role=="ncrisc" else reg
         local = dest if role=="brisc" else expr
         # Resident (WEAK) axes of a window are whole tiles it holds at once: move each at its place in the L1 slot.
         resident = tuple(sorted((r for r in idxs[buf].ranges if r.axis_type is AxisType.WEAK), key=lambda r:r.axis_id))
+        # An address that reads data (a gather's indices) reads it from the L1 window this RISC filled earlier in the step. RISC-bound:
+        # one load and one small DMA per lane, acceptable only for the fringe case of data-dependent addressing.
+        def l1_read(u:UOp) -> UOp:
+          b, o = u.buf_uop, u.src[1].get_idx()
+          pos = o.substitute({r:r.const_like(0) for r in axes[b]})
+          for i,r in enumerate(axes[b]): pos = pos + r*prod(int(q.vmax)+1 for q in axes[b][i+1:])
+          load = {1:RVOps.LB, 2:RVOps.LH, 4:RVOps.LW} if b.dtype in dtypes.sints else {1:RVOps.LBU, 2:RVOps.LHU, 4:RVOps.LW}
+          return UOp.ins(load[b.dtype.itemsize],(addr(b)+pos.cast(dtypes.int32)*b.dtype.itemsize,_cc(0),*_dep(p.dep)),dtypes.int32).cast(u.dtype)
+        moved = idxs[buf].substitute({u:l1_read(u) for u in idxs[buf].toposort() if u is not idxs[buf] and u.op is Ops.INDEX and
+                                      u.buf_uop.op is Ops.BUFFER and u.buf_uop.addrspace is AddrSpace.LOCAL})
         def tile(i):
           coords = lane_coords(resident,i) if resident else {}
           off = local.src[1].get_idx().substitute({**{r:r.const_like(0) for r in axes[buf]},**coords})
-          move_tile(p,idxs[buf],axes[buf],subs|coords,addr(buf)+off*buf.dtype.itemsize,grid,streams.get(buf),buf is out)
+          move_tile(p,moved,axes[buf],subs|coords,addr(buf)+off*buf.dtype.itemsize,grid,streams.get(buf),buf in outs)
         return p.loop(prod(int(r.vmax)+1 for r in resident),tile)
       if role=="trisc0":
         src = expr.buf_uop
         base,sz = addr(src),src.dtype.itemsize
-        count = n if src in broadcast else numel[reg]
-        if src in broadcast:
-          def expand(lane):
-            ls,off = lane_coords(out_axes,lane),_cc(0)
-            for r in axes[src]: off = off*(int(r.vmax)+1)+ls[r]
-            val = UOp.ins(_LW[sz],(base+off*sz,_cc(0),*_dep(p.dep)),dtypes.int32)
-            p(UOp.ins(_SW[sz],(_cc(scratch)+lane*sz,val,_cc(0),*_dep(val)),dtypes.void))
-          p.loop(n,expand)
-          p(_fence(p.dep))
-          base = _cc(scratch)
+        count = numel[reg]
         # One UNPACR moves at most UNPACK_CHUNK datums (its x counter is 11 bits). Small resident tiles go one per footprint group.
-        tile,stride = tile_stride.get(reg,(count,count)) if src not in broadcast else (count,count)
+        tile,stride = tile_stride.get(reg,(count,count))
         pieces = [(c0,c0,min(UNPACK_CHUNK,count-c0)) for c0 in range(0,count,UNPACK_CHUNK)] if tile == stride else \
                  [(t*tile,t*stride,tile) for t in range(reg.max_numel()//tile)]
         for c0,d0,m in pieces:
@@ -543,7 +582,9 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
         _seq_bound(p,pre,vals)
         p.loop(nfp,lambda _:_seq_bound(p,[*body[:-1],ins(tensix.STALLWAIT,stall=tensix.Stall.MATH,wait=tensix.Wait.SFPU),body[-1]],vals))
         p(_seq([*[ins(tensix.SFPNOP)]*nops,ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.MATH|tensix.Wait.SFPU)],p.dep))
-      else: _pack(p,dst.row(expr.buf_uop),addr(out),ceildiv(n,16))
+      else:
+        if len(pack_formats) > 1: p(_seq(_pack_config(reg.dtype,dst.dtypes[expr.buf_uop]),p.dep))
+        _pack(p,dst.row(expr.buf_uop),addr(reg),ceildiv(n,16))
       p(_consume(_lw_abs(hw.PC_BUF+4,p.dep)))
     p.issue(schedule.programs[role],flat,emit)
   return emit_roles(sink,schedule,l1,setup,step)
@@ -579,7 +620,10 @@ def move_tile(p, idx, lanes, subs, loc, grid, stream, write):
     val = UOp.ins(_LW[sz],(line,_cc(0),*_dep(p.dep)),dtypes.int32)
     p(UOp.ins(_SW[sz],(loc+i*sz,val & -allowed.cast(dtypes.int32),_cc(0)),dtypes.void))
   base = contiguous_base(off, lanes)
-  if base is None or (write and any(r in valid.ranges for r in lanes)): return p.loop(count,lane)
+  # A whole-face transfer keeps the DRAM address's low bits in L1 (64B congruence on reads, 16B on writes): one whose start isn't
+  # provably aligned (an untiled buffer, a slice) goes lane by lane through the aligned transfer line.
+  if base is None or (write and any(r in valid.ranges for r in lanes)) or ((base*sz) % (16 if write else 64)).simplify().vmax != 0:
+    return p.loop(count,lane)
   # Simplify the base before inserting program counters: their dependency chains contain side effects.
   start = base.substitute(subs)
   if write: return p.gate(valid.substitute(subs),lambda:dma(start*sz,loc,count*sz))

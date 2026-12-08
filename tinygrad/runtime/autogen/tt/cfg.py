@@ -131,6 +131,8 @@ class MathCfg:
   dst_fmt: Field
   fp32_dst_acc: Field
   sfpu_fp32_acc: Field
+  srca_unsigned: Field
+  srcb_unsigned: Field
   relu_mode: Field
   relu_threshold: Field
   state_reset: Field
@@ -141,6 +143,8 @@ MATH = MathCfg(
   dst_fmt=_c(1, 25, 4, "math.dst_fmt"),
   fp32_dst_acc=_c(1, 29, 1, "math.fp32_dst_acc"),
   sfpu_fp32_acc=_c(1, 30, 1, "math.sfpu_fp32_acc"),
+  srca_unsigned=_c(1, 15, 1, "math.srca_unsigned"),  # read by the unpacker: INT8 bytes unpack as 0..255
+  srcb_unsigned=_c(1, 16, 1, "math.srcb_unsigned"),
   relu_mode=_c(2, 2, 2, "math.relu_mode"),
   relu_threshold=_c(2, 6, 16, "math.relu_threshold"),
   state_reset=_c(4, 0, 1, "math.state_reset"),
@@ -255,6 +259,8 @@ class PackContext:
 class PackerCfg:
   lf8_e4m3: Field
   read_32b: Field
+  read_unsigned: Field
+  read_int8: Field
   y_stride: Field
   z_stride: Field
   w_stride: Field
@@ -273,6 +279,8 @@ class PackerCfg:
 PACK = PackerCfg(
   lf8_e4m3=_c(71, 23, 1, "pack.lf8_e4m3"),
   read_32b=_c(18, 0, 1, "pack.read_32b"),
+  read_unsigned=_c(18, 1, 1, "pack.read_unsigned"),  # INT8 output saturation: unsigned 255 instead of signed +-127
+  read_int8=_c(18, 2, 1, "pack.read_int8"),
   y_stride=_c(12, 16, 16, "pack.y_stride"),
   z_stride=_c(13, 0, 16, "pack.z_stride"),
   w_stride=_c(13, 16, 16, "pack.w_stride"),

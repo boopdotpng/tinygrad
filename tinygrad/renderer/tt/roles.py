@@ -24,6 +24,11 @@ FMT: dict[DType, cfg.DataFormat] = {dtypes.float32: cfg.DataFormat.FLOAT32, dtyp
                                     dtypes.uint16: cfg.DataFormat.UINT16, **{dt:cfg.DataFormat.INT8 for dt in (dtypes.bool,dtypes.int8,dtypes.uint8)}}
 
 def _lanes(u:UOp) -> tuple[UOp, ...]: return tuple(sorted((r for r in u.ranges if r.axis_type is AxisType.UPCAST), key=lambda r: r.axis_id))
+def lane_order(idx:UOp) -> tuple[UOp, ...]:
+  """The lanes of an INDEX, outermost first: in the order its elements are laid out in memory."""
+  off = idx.src[1].get_idx()
+  def stride(r): return (off.substitute({r:r.const_like(1)})-off.substitute({r:r.const_like(0)})).simplify().vmin
+  return tuple(sorted(_lanes(idx),key=stride,reverse=True))
 def _staged(x:UOp, space:AddrSpace) -> bool: return x.op is Ops.INDEX and x.src[0].op is Ops.STAGE and x.src[0].arg.addrspace is space
 @dataclass(frozen=True)
 class RegisterStage(StageOpts):
@@ -91,14 +96,22 @@ def tt_stage6_materialize(sink:UOp) -> UOp:
       offset = offset*(int(r.vmax)+1) + r
     return UOp.placeholder((size,), dtype, next(slots), space, name), offset
   subs: dict[UOp, UOp] = {}
-  for u in sink.toposort():
+  topo = sink.toposort()
+  dests = {u.src[1].src[0]:u.src[0] for u in topo if u.op is Ops.STORE and u.src[1].op is Ops.INDEX and u.src[1].src[0].op is Ops.STAGE}
+  def unpacked_as_is(stage:UOp, val:UOp) -> bool:
+    """A tile unpacked into Dst is packed straight back only if its lanes are in the output's order, and it is not bytes (bytes
+    leave Dst as the pairs TRISC1 makes). Otherwise TRISC1 copies it: a lane permutation moves in that copy."""
+    if not (val.op is Ops.INDEX and val.src[0].addrspace is AddrSpace.REG and val.dtype.itemsize > 1): return False
+    reads = [x for x in stage.src[0].toposort() if x.op is Ops.INDEX and x.src[0].op is Ops.PARAM]
+    return stage not in dests or (len(reads) == 1 and lane_order(reads[0]) == lane_order(dests[stage]))
+  for u in topo:
     if u.op is Ops.INDEX and u.src[0].op is Ops.STAGE:
       stage, axes = u.src[0], u.src[1:]
       assert axes == stage.src[1:]
       val, opts = subs[stage.src[0]], stage.arg
-      # A packed value is a Dst tile TRISC1 writes, unless it was unpacked as is. Bytes always are: they leave Dst as pairs TRISC1 makes.
-      if opts.addrspace is AddrSpace.LOCAL and not (stage.src[0].op is Ops.INDEX and stage.src[0].src[0].op is Ops.PARAM) and not (
-          val.op is Ops.INDEX and val.src[0].addrspace is AddrSpace.REG and val.dtype.itemsize > 1):
+      # A packed value is a Dst tile TRISC1 writes, unless it was unpacked as is.
+      if opts.addrspace is AddrSpace.LOCAL and not (stage.src[0].op is Ops.INDEX and stage.src[0].src[0].op is Ops.PARAM) and \
+          not unpacked_as_is(stage, val):
         dst, off = buffer(val.dtype, axes, AddrSpace.REG, "Dst")
         val = dst.after(dst.index(off).store(val).end(*axes)).index(off)
       buf, off = buffer(val.dtype, axes, opts.addrspace, getattr(opts, "register", None))
@@ -424,10 +437,7 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
   if len(stores["ncrisc"]) != 1: raise NotImplementedError("TT SFPU multiple outputs")
   write, = stores["ncrisc"]
   dest = write.src[0]
-  def lanes(idx):
-    off = idx.src[1].get_idx()
-    def stride(r): return (off.substitute({r:r.const_like(1)})-off.substitute({r:r.const_like(0)})).simplify().vmin
-    return tuple(sorted(_lanes(idx),key=stride,reverse=True))
+  lanes = lane_order
   out_axes = lanes(dest)
   n = prod(int(r.vmax)+1 for r in out_axes)
   l1 = L1Plan()
@@ -452,26 +462,21 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
   formats.update({b:dtypes.uint16 for st in stores["trisc1"] if (b:=st.src[0].buf_uop).dtype.itemsize == 1})
   # Lane coordinates used as values, and lane reductions, read a Dst iota TRISC1 writes once. Every step's values share it.
   scalars: list[UOp] = []
-  # A value that reduces, or a STORE repeated over resident (WEAK) positions, is evaluated footprint by footprint.
+  def data_lanes(idx:UOp) -> tuple[UOp, ...]:
+    if idx.buf_uop in unpacked: return unpacked[idx.buf_uop]
+    return out_axes if set(own:=lanes(idx)) == set(out_axes) else own
+  # A value that reduces, a STORE repeated over resident (WEAK) positions, or one reading an operand in other lanes than the output's
+  # (a broadcast, or a permutation the vector program regathers) is evaluated footprint by footprint.
   reducing = {st for st in stores["trisc1"] if any(u.op is Ops.REDUCE for u in st.src[1].toposort()) or
-              any(r.op is Ops.RANGE and r.axis_type is AxisType.WEAK for r in st.ranges)}
+              any(r.op is Ops.RANGE and r.axis_type is AxisType.WEAK for r in st.ranges) or
+              any(data_lanes(v) != out_axes for v in value_indices(st.src[1]))}
   lane_used = bool(reducing) or any(r in out_axes for st in stores["trisc1"] for r in value_ranges(st.src[1]))
   live = (*regs, IOTA) if lane_used else regs
   if lane_used: formats[IOTA], numel[IOTA] = dtypes.int, max([n, *(t for t,_ in tile_stride.values())])
   dst = alloc_dst([*((b,ceildiv(numel[b],128),(),False) for b in live),(sink,0,live,False)],formats=formats)
   sync = {b:(addr,addr+4) for b in regs if (addr:=l1.control(8))}
-  scratch = l1.data
-  # Operands whose lanes are not the output's, in the output's order, are regathered on TRISC0. Vector programs (lane
-  # reductions) read any order, so there only operands missing an output lane are.
-  broadcast = {b for b in idxs if b is not out and (not set(out_axes) <= set(axes[b]) if reducing else axes[b] != out_axes)}
-  if broadcast:
-    l1.data += n*4
-    if l1.data > hw.L1_SIZE-SCRATCH_BYTES: raise MemoryError("TT broadcast scratch exceeds worker L1")
   programs = {}
   spill = ceildiv(dst.peak_slots,2)*8
-  def data_lanes(idx:UOp) -> tuple[UOp, ...]:
-    if idx.buf_uop in unpacked: return unpacked[idx.buf_uop]
-    return out_axes if set(own:=lanes(idx)) == set(out_axes) else own
   for st in stores["trisc1"]:
     expr = st.src[1]
     if st in reducing:
@@ -535,18 +540,9 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
       if role=="trisc0":
         src = expr.buf_uop
         base,sz = addr(src),src.dtype.itemsize
-        count = n if src in broadcast else numel[reg]
-        if src in broadcast:
-          def expand(lane):
-            ls,off = lane_coords(out_axes,lane),_cc(0)
-            for r in axes[src]: off = off*(int(r.vmax)+1)+ls[r]
-            val = UOp.ins(_LW[sz],(base+off*sz,_cc(0),*_dep(p.dep)),dtypes.int32)
-            p(UOp.ins(_SW[sz],(_cc(scratch)+lane*sz,val,_cc(0),*_dep(val)),dtypes.void))
-          p.loop(n,expand)
-          p(_fence(p.dep))
-          base = _cc(scratch)
+        count = numel[reg]
         # One UNPACR moves at most UNPACK_CHUNK datums (its x counter is 11 bits). Small resident tiles go one per footprint group.
-        tile,stride = tile_stride.get(reg,(count,count)) if src not in broadcast else (count,count)
+        tile,stride = tile_stride.get(reg,(count,count))
         pieces = [(c0,c0,min(UNPACK_CHUNK,count-c0)) for c0 in range(0,count,UNPACK_CHUNK)] if tile == stride else \
                  [(t*tile,t*stride,tile) for t in range(reg.max_numel()//tile)]
         for c0,d0,m in pieces:

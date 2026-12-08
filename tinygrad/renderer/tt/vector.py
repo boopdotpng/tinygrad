@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from tinygrad.dtype import AddrSpace, DType, dtypes
 from tinygrad.helpers import ceildiv, prod
 from tinygrad.uop.ops import AxisType, Ops, UOp, identity_element
-from tinygrad.renderer.tt.sfpu import SFPUOps, LANE_REDUCE, byte_pairs, dst_load, dst_store
+from tinygrad.renderer.tt.sfpu import SFPUOps, LANE_REDUCE, ROWBCAST, byte_pairs, dst_load, dst_store, _op_src
 
 def footprints(n:int) -> int: return 2*ceildiv(n, 64)
 
@@ -30,9 +30,8 @@ def vector_program(st:UOp, dst, lanes_of, iota_row:int|None, tile_stride:dict[UO
   """The SFPU STOREs of one TRISC1 STORE whose value reduces over lanes, and how many footprints its output has. `lanes_of(idx)`
   gives the lanes of a Dst INDEX in the order its data is laid out, which can differ from the order its index expression uses."""
   def place(idx:UOp, lay:Layout, env:dict[UOp, int]) -> int:
-    """The Dst row of the first element `idx` addresses for this layout and these unrolled ranges."""
+    """The Dst row of the first element `idx` addresses for its data layout `lay` and these unrolled ranges."""
     off = idx.src[1].get_idx().substitute({r:r.const_like(v) for r,v in env.items()})
-    if lanes_of(idx) != lay.lanes: raise NotImplementedError(f"TT SFPU operand {idx.buf_uop.arg} is not laid out like its {lay.sizes} lanes")
     # Only the resident (non-lane) part of the index places the operand: within a tile the data follows `lay`.
     base_u = off.substitute({r:r.const_like(0) for r in lay.lanes}).simplify()
     base = int(base_u.arg) if base_u.op is Ops.CONST else None
@@ -45,6 +44,74 @@ def vector_program(st:UOp, dst, lanes_of, iota_row:int|None, tile_stride:dict[UO
   def iota(f:int) -> UOp:
     assert iota_row is not None
     return UOp.ins(SFPUOps.LOAD, (_dst(dtypes.int, iota_row+2*f),), dtypes.int32)
+  def load(idx:UOp, row:int, f:int) -> UOp:
+    dt = dst.dtypes[idx.buf_uop]
+    return dst_load(_dst(dt, row+4*(f>>1)), idx.dtype, f&1) if byte_pairs(dt, idx.dtype) else dst_load(_dst(dt, row+2*f), idx.dtype)
+
+  # Regather: an operand laid out in other lanes than the layout evaluating it (a broadcast, or a permutation) is moved lane by lane.
+  # Each output lane takes one element of one source footprint: rows move with ROWBCAST (a source row into all four rows), and
+  # within a row of 8 lanes with ROR rotations, or for a lane broadcast to its whole row with a masked OR over rotations. Lane sets
+  # are tested on the lane index the iota gives, as patterns (mask, value) of its five bits.
+  def lane_index() -> UOp: return (iota(0) >> _i(1)) & _i(31)
+  def select(lanes:set[int], yes:UOp, no:UOp) -> UOp:
+    def cubes(S:frozenset[int], mask:int, val:int, bit:int) -> list[tuple[int, int]]:
+      block = {L for L in range(32) if L & mask == val}
+      if S >= block: return [(mask, val)]
+      if not S: return []
+      return cubes(S & {L for L in block if not L >> bit & 1}, mask | 1 << bit, val, bit-1) + \
+             cubes(S & {L for L in block if L >> bit & 1}, mask | 1 << bit, val | 1 << bit, bit-1)
+    ret = no
+    for mask, val in cubes(frozenset(lanes), 0, 0, 4):
+      if mask == 0: return yes
+      t = lane_index() & _i(mask)
+      if val: t = t ^ _i(val)
+      ret = UOp.ins(SFPUOps.WHERE, (t, _op_src(ret), _op_src(yes)), yes.dtype)  # t is zero exactly in the selected lanes
+    return ret
+  def ror(v:UOp, k:int) -> UOp:
+    for _ in range(k % 8): v = UOp.ins(SFPUOps.ROR, (v,), v.dtype)
+    return v
+  gathered: dict[tuple, UOp] = {}
+  def gather(need:dict[int, tuple[int, int]], idx:UOp, row:int) -> UOp:
+    """The vector whose lane L is lane Ls of footprint F of the operand `idx` at Dst `row`, for need[L] = (F, Ls)."""
+    key = (idx, row, tuple(sorted(need.items())))
+    if key in gathered: return gathered[key]
+    pieces: list[tuple[set[int], UOp]] = []
+    for F in sorted({F for F,_ in need.values()}):
+      lanes = {L:Ls for L,(F2,Ls) in need.items() if F2 == F}
+      x = load(idx, row, F)
+      aligned = all(Ls >> 3 == L >> 3 for L,Ls in lanes.items())
+      for R in sorted({None if aligned else Ls >> 3 for Ls in lanes.values()}, key=lambda r: -1 if r is None else r):
+        part = {L:Ls for L,Ls in lanes.items() if aligned or Ls >> 3 == R}
+        b = x if R is None else UOp.ins(ROWBCAST[R], (x,), x.dtype)
+        shift = {L:((L & 7) - (Ls & 7)) & 7 for L,Ls in part.items()}
+        cols = {L >> 3:set() for L in part}
+        for L,Ls in part.items(): cols[L >> 3].add(Ls & 7)
+        if len(set(shift.values())) == 1: v = ror(b, next(iter(shift.values())))
+        elif all(len(c) == 1 for c in cols.values()):
+          # each row takes one lane: keep that lane, zero the others, and OR it across the row
+          v = select({8*r + next(iter(c)) for r,c in cols.items()}, b, _const(b.dtype, 0))
+          for k in (4, 2, 1): v = UOp.ins(SFPUOps.OR, (v, ror(v, k)), v.dtype)
+        else:
+          v = ror(b, shift[min(part)])
+          for k in sorted(set(shift.values()) - {shift[min(part)]}): v = select({L for L,sh in shift.items() if sh == k}, ror(b, k), v)
+        pieces.append((set(part), v))
+    ret = pieces[0][1]
+    for lanes_, v in pieces[1:]: ret = select(lanes_, v, ret)
+    gathered[key] = ret
+    return ret
+  def element(f:int, L:int) -> int: return 64*(f >> 1) + 16*(L >> 3) + 2*(L & 7) + (f & 1)
+  def regather(u:UOp, data:Layout, row:int, lay:Layout, env:dict[UOp, int]) -> list[UOp]:
+    if missing:=[r for r in data.lanes if r not in lay.strides and r not in env]:
+      raise NotImplementedError(f"TT SFPU operand lanes {[r.arg for r in missing]} are neither evaluated nor unrolled")
+    ret = []
+    for f in range(footprints(lay.n)):
+      need = {}
+      for L in range(32):
+        if (e:=element(f, L)) >= lay.n: continue
+        s = sum((e // lay.strides[r] % (int(r.vmax)+1) if r in lay.strides else env[r]) * st for r,st in data.strides.items())
+        need[L] = (2*(s >> 6) + (s & 1), 8*(s >> 4 & 3) + (s >> 1 & 7))
+      ret.append(gather(need, u, row) if need else _const(u.dtype, 0))
+    return ret
 
   memo: dict[tuple, list[UOp]] = {}
   carried: dict[UOp, list[UOp]] = {}  # the accumulator of an unrolled store, still in LRegs
@@ -54,10 +121,9 @@ def vector_program(st:UOp, dst, lanes_of, iota_row:int|None, tile_stride:dict[UO
     nf = footprints(lay.n)
     if u in carried: ret = carried[u]
     elif u.op is Ops.INDEX:
-      row = place(u, lay, env)
-      dt = dst.dtypes[u.buf_uop]
-      ret = [dst_load(_dst(dt, row+4*(f>>1)), u.dtype, f&1) if byte_pairs(dt, u.dtype) else dst_load(_dst(dt, row+2*f), u.dtype)
-             for f in range(nf)]
+      data = Layout(lanes_of(u))
+      row = place(u, data, env)
+      ret = [load(u, row, f) for f in range(nf)] if data == lay else regather(u, data, row, lay, env)
     elif u.op is Ops.RANGE:
       if u in env: ret = [_const(u.dtype, env[u])]*nf
       elif u in lay.strides:
@@ -134,6 +200,7 @@ def vector_program(st:UOp, dst, lanes_of, iota_row:int|None, tile_stride:dict[UO
     vals = vec(st.src[1], lay, dict(zip(resident, pos)))
     carried[dest] = vals
   row = place(dest, lay, {})
+  if Layout(lanes_of(dest)) != lay: raise NotImplementedError("TT SFPU store in other lanes than its value")
   out_dt = dst.dtypes[dest.buf_uop]
   if byte_pairs(out_dt, dest.dtype): stores = [dst_store(vals[f], _dst(out_dt, row+2*f), vals[f+1]) for f in range(0, len(vals), 2)]
   else: stores = [dst_store(v, _dst(out_dt, row+2*f)) for f,v in enumerate(vals)]

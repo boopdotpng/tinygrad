@@ -340,6 +340,8 @@ class SFPUOps(FastEnum):
   # each row (SFPSHFT2 rotate). The result is broadcast over the reduced lanes.
   ROWS4_ADD = auto(); ROWS4_IADD = auto(); ROWS4_MUL = auto(); ROWS4_MAX = auto()
   LANES8_ADD = auto(); LANES8_IADD = auto(); LANES8_MUL = auto(); LANES8_MAX = auto()
+  # Lane moves: ROR rotates each 8-lane row right by one lane (lane i takes lane i-1). ROWBCASTr puts row r in all four rows.
+  ROR = auto(); ROWBCAST0 = auto(); ROWBCAST1 = auto(); ROWBCAST2 = auto(); ROWBCAST3 = auto()
 
 _TWO_ADDR = {SFPUOps.VSHL, SFPUOps.VSAR, SFPUOps.IADD, SFPUOps.ISUB, SFPUOps.AND, SFPUOps.OR, SFPUOps.XOR, SFPUOps.FMAX}
 _FIXED_REGS = {SFPUOps.RECIP:4, SFPUOps.EXP2:8, SFPUOps.LOG2:7, SFPUOps.SQRT:8, SFPUOps.SIN:7, SFPUOps.CAST_F2I:4}
@@ -347,6 +349,8 @@ _ROWS4 = {SFPUOps.ROWS4_ADD:"add", SFPUOps.ROWS4_IADD:"iadd", SFPUOps.ROWS4_MUL:
 _LANES8 = {SFPUOps.LANES8_ADD:"add", SFPUOps.LANES8_IADD:"iadd", SFPUOps.LANES8_MUL:"mul", SFPUOps.LANES8_MAX:"max"}
 _FIXED_REGS.update({op:8 for op in _ROWS4})   # SFPTRANSP permutes L4-L7 too
 _FIXED_REGS.update({op:2 for op in _LANES8})
+ROWBCAST = (SFPUOps.ROWBCAST0, SFPUOps.ROWBCAST1, SFPUOps.ROWBCAST2, SFPUOps.ROWBCAST3)
+_FIXED_REGS.update({op:8 for op in ROWBCAST})
 LANE_REDUCE = {(kind, op.name.split("_")[1].lower()):op for kind,ops in (("rows4",_ROWS4),("lanes8",_LANES8)) for op in ops}
 
 def _combine(d:int, s:int, kind:str) -> UOp:
@@ -822,6 +826,11 @@ def compile_sfpu_dag(sink:UOp, spill_base_row:int=240, spill_rows:int=16) -> lis
       w.append(ins(tensix.SFPMUL, a=0, b=7, c=tensix.LReg.ZERO, dest=0))
     elif op is SFPUOps.SIN: _emit_sin(w, 0, 1, 2, 3, 4, 5, 6)
     elif op in _ROWS4: _emit_rows4(w, _ROWS4[op])
+    elif op in ROWBCAST:
+      # blackhole-py-archive examples/common/reduce_lanes.ttrv: with L0-L3 equal, SFPTRANSP puts row i of L0 in every row of Li.
+      w += [*(ins(tensix.SFPMOV, src=0, dest=r) for r in (1,2,3)), ins(tensix.SFPTRANSP)]
+      if (r:=ROWBCAST.index(op)): w.append(ins(tensix.SFPMOV, src=r, dest=0))
+    elif op is SFPUOps.ROR: w += [ins(tensix.SFPSHFT2, src=lno(srcs[0]), dest=lno(u), mode=3), ins(tensix.SFPNOP)]
     elif op in _LANES8: _emit_lanes8(w, _LANES8[op])
   return w
 

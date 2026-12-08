@@ -205,6 +205,16 @@ def emit_matrix(sink, schedule):
       if x is out and any(held[r] for i,r in enumerate(axes) if i not in (n-1,n)): return None
     return axes[:n], run, care
   rows_at = {x:rows_of(x) for x in idxs}
+  def tail(loop, r, block, nloops, npass):
+    """The faces of the window's last block along an axis that the output keeps (`loop*block + r < W` with W short of the window)."""
+    if loop is None or r is None or npass > 1: return block
+    for c in clauses(out):
+      if c.op is not Ops.CMPLT or c.src[1].vmin != c.src[1].vmax: continue
+      if tt.affine_strides(c.src[0],(loop,r)) != {loop:block, r:1} or c.src[0].substitute({loop:loop.const_like(0),r:r.const_like(0)}).simplify().vmax != 0:
+        continue
+      if 0 < (t:=int(c.src[1].vmin)-(nloops-1)*block) < block: return t
+    return block
+  tm, tn = tail(mloop,mr,rm,nM,PM), tail(nloop,nr,rn,nN,PN)
   if getenv("TT_MM_DEBUG"):
     for x in idxs: print("rows_at", x.arg.name if x.op is Ops.BUFFER else x, rows_at[x] if rows_at[x] is None else (len(rows_at[x][0]), rows_at[x][1]),
                           "valid", [c.render() for c in idxs[x].src[1].get_valid().split_uop(Ops.AND)], "idx", idxs[x].src[1].get_idx().render())
@@ -359,12 +369,13 @@ def emit_matrix(sink, schedule):
 
   # ---- unpack: per K face, four A faces into SrcB (64 rows) and four B faces into SrcA (64 columns) ----
   def banks(n): return [range(i,min(i+4,n)) for i in range(0,n,4)]
-  mgroups, ngroups, hrows = banks(rm) if rows==16 else [range(m,m+1) for m in range(rm)], banks(rn), ceildiv(rows,8)
+  def face_groups(nm, nn): return (banks(nm) if rows==16 else [range(m,m+1) for m in range(nm)]), banks(nn)
+  (mgroups, ngroups), hrows = face_groups(rm, rn), ceildiv(rows,8)
   def seq(p, *words): p(tt._seq(list(words),p.dep))
   def unpack_config(p):
     # Unpacker 1 reads face W*z_dim+Z: W walks M across the K faces of the slab.
     seq(p,*_unpack_config(0,256*len(ngroups[0]),b.dtype),*_unpack_config(1,rows*16,a.dtype,rk),ins(tensix.SETADCXX,counters=2,x_end=rows*16-1))
-  def unpack_block(p, q, mb, nb):
+  def unpack_block(p, q, mb, nb, mgroups=mgroups, ngroups=ngroups):
     base_a = _cc(bufs[a])+q*slot_a+mb*(rm*rk*face_a)
     base_b = _cc(bufs[b])+q*slot_b+nb*(rn*face_b)
     def k_step(k):
@@ -382,6 +393,15 @@ def emit_matrix(sink, schedule):
                                           ins(tensix.INCADCZW,counters=2,ch0_w=1))],ins(tensix.SETADCZW,counters=2,mask=4))
         seq(p,ins(tensix.SETADCZW,counters=2,mask=15))
     p.loop(rk,k_step)
+  def shaped(p, bw, fn):
+    """fn(mgroups, ngroups, full) for block bw: the last block along M or N computes only the faces the output keeps."""
+    lm, ln = (bw//nNp).eq(nMp-1), (bw%nNp).eq(nNp-1)
+    for im in ((False,True) if tm < rm else (False,)):
+      for jn in ((False,True) if tn < rn else (False,)):
+        true = lm.const_like(True)
+        cond = (lm if im else lm.logical_not() if tm < rm else true) & (ln if jn else ln.logical_not() if tn < rn else true)
+        mg, ng = face_groups(tm if im else rm, tn if jn else rn)
+        p.gate(cond,lambda mg=mg,ng=ng,full=not (im or jn):fn(mg,ng,full))
   def walk(p, block, begin=None, end=None):
     """Every pass, slab and block of the window in order: block(t, bw, half, first, last), t the slab counted over all passes. A pass's
     slab 0 is first and slab nS-1 last; a block's Dst half alternates with its global index t*nB+bw."""
@@ -436,7 +456,7 @@ def emit_matrix(sink, schedule):
         for qq in range(nslot): p.gate(q.eq(qq) if nslot > 1 else _cc(1),lambda qq=qq,x=x:p.wait_count(flag[x][qq],s+1))
     def block(s, bw, half, first, last):
       if last and part_bytes: preload(p,bw,s*nB+bw,half)
-      unpack_block(p,s % nslot,bw//nNp,bw%nNp)
+      shaped(p,bw,lambda mg,ng,full:unpack_block(p,s % nslot,bw//nNp,bw%nNp,mg,ng))
     def end(s, first, last):
       seq(p,ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.UNPACK0|tensix.Wait.UNPACK1))
       p(tt._consume(tt._lw_abs(hw.PC_BUF+4,p.dep)))
@@ -466,7 +486,7 @@ def emit_matrix(sink, schedule):
       p(tt._consume(tt._lw_abs(hw.PC_BUF+8,p.dep)))   # the MOP expander is idle
       for i,w in enumerate(cfg_words): p(tt._sw_abs(_cc(w),MOP_CFG+4*i,p.dep))
       p(tt._fence(p.dep))
-    def mvmuls(k):
+    def mvmuls(k, mgroups=mgroups, ngroups=ngroups):
       for ns in ngroups:
         for ms in mgroups:
           # Fidelity phases are outermost, so successive MVMULs accumulate into different Dst blocks.
@@ -480,8 +500,10 @@ def emit_matrix(sink, schedule):
       if last and part_bytes: p.wait_count(loaded,s*nB+bw+1)
       elif first or not resident: p(tt._push(_imm_word(tensix.ZEROACC,half,mode=2,fp32=1),p.dep))
       seq(p,ins(tensix.SETRWC,mask=15))
-      if mop: seq(p,ins(tensix.MOP,template=1))
-      else: p.loop(rk,mvmuls)
+      def multiply(mg, ng, full):
+        if mop and full: seq(p,ins(tensix.MOP,template=1))
+        else: p.loop(rk,lambda k:mvmuls(k,mg,ng))
+      shaped(p,bw,multiply)
       if not resident or last:
         seq(p,ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.MATH))
         if last and body_sfpu:

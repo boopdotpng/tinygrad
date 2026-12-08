@@ -535,10 +535,19 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
         local = dest if role=="brisc" else expr
         # Resident (WEAK) axes of a window are whole tiles it holds at once: move each at its place in the L1 slot.
         resident = tuple(sorted((r for r in idxs[buf].ranges if r.axis_type is AxisType.WEAK), key=lambda r:r.axis_id))
+        # An address that reads data (a gather's indices) reads it from the L1 window this RISC filled earlier in the step.
+        def l1_read(u:UOp) -> UOp:
+          b, o = u.buf_uop, u.src[1].get_idx()
+          pos = o.substitute({r:r.const_like(0) for r in axes[b]})
+          for i,r in enumerate(axes[b]): pos = pos + r*prod(int(q.vmax)+1 for q in axes[b][i+1:])
+          load = {1:RVOps.LB, 2:RVOps.LH, 4:RVOps.LW} if b.dtype in dtypes.sints else {1:RVOps.LBU, 2:RVOps.LHU, 4:RVOps.LW}
+          return UOp.ins(load[b.dtype.itemsize],(addr(b)+pos.cast(dtypes.int32)*b.dtype.itemsize,_cc(0),*_dep(p.dep)),dtypes.int32).cast(u.dtype)
+        moved = idxs[buf].substitute({u:l1_read(u) for u in idxs[buf].toposort() if u is not idxs[buf] and u.op is Ops.INDEX and
+                                      u.buf_uop.op is Ops.BUFFER and u.buf_uop.addrspace is AddrSpace.LOCAL})
         def tile(i):
           coords = lane_coords(resident,i) if resident else {}
           off = local.src[1].get_idx().substitute({**{r:r.const_like(0) for r in axes[buf]},**coords})
-          move_tile(p,idxs[buf],axes[buf],subs|coords,addr(buf)+off*buf.dtype.itemsize,grid,streams.get(buf),buf in outs)
+          move_tile(p,moved,axes[buf],subs|coords,addr(buf)+off*buf.dtype.itemsize,grid,streams.get(buf),buf in outs)
         return p.loop(prod(int(r.vmax)+1 for r in resident),tile)
       if role=="trisc0":
         src = expr.buf_uop

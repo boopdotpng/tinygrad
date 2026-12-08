@@ -434,20 +434,18 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
   schedule = role_schedule(sink)
   if any(u.op is Ops.BUFFER and u.arg.name in ("SrcA","SrcB") for u in sink.toposort()): return emit_matrix(sink,schedule)
   stores = {role:[op.node for op in ops if op.op=="store"] for role,ops in schedule.programs.items()}
-  if len(stores["ncrisc"]) != 1: raise NotImplementedError("TT SFPU multiple outputs")
-  write, = stores["ncrisc"]
-  dest = write.src[0]
   lanes = lane_order
-  out_axes = lanes(dest)
+  # Every output (e.g. the words of a decomposed wide integer) is written in the same lanes: the SFPU programs evaluate them alike.
+  outs = {st.src[1].buf_uop:st.src[0] for st in stores["ncrisc"]}
+  out_axes = lanes(stores["ncrisc"][0].src[0])
+  if any(lanes(dest) != out_axes for dest in outs.values()): raise NotImplementedError("TT SFPU outputs in different lanes")
   n = prod(int(r.vmax)+1 for r in out_axes)
   l1 = L1Plan()
-  idxs = {st.src[0].buf_uop:st.src[1] for st in stores["brisc"]}
-  out = write.src[1].buf_uop
-  idxs[out] = dest
+  idxs = {st.src[0].buf_uop:st.src[1] for st in stores["brisc"]} | outs
   axes = {b:lanes(idx) for b,idx in idxs.items()}
-  rings = {b:l1.ring(max(64 if b is out else 1,b.max_numel())*b.dtype.itemsize) for b in idxs}
+  rings = {b:l1.ring(max(64 if b in outs else 1,b.max_numel())*b.dtype.itemsize) for b in idxs}
   grid = grid_axes(sink)
-  streams = {b:l1.control(64) for b in idxs if b is not out and any(r not in idxs[b].ranges for r in grid)}
+  streams = {b:l1.control(64) for b in idxs if b not in outs and any(r not in idxs[b].ranges for r in grid)}
   # An unpacked operand can span multiple output windows. Keep it disjoint from Dst values owned by math and pack.
   regs = tuple(dict.fromkeys(st.src[0].buf_uop for role in ("trisc0","trisc1") for st in stores[role]))
   faces = ceildiv(n,128)
@@ -509,15 +507,15 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
     if getenv("TT_SFPU_STATS") >= 2:
       for w in [*programs[st][0], *programs[st][1]][:getenv("TT_SFPU_STATS")]: print(w.body.arg.code)
   periods = {op.node:op.period for ops in schedule.programs.values() for op in ops if op.op=="publish"}
+  # outputs of one format share a pack configuration, set once; otherwise each pack sets its own
+  pack_formats = {(st.src[0].buf_uop.dtype, dst.dtypes[st.src[1].buf_uop]) for st in stores["trisc2"]}
   def setup(role,p):
     if role in ("brisc","ncrisc"): p(_kapi(hw.KAPI_NOC_INIT,(_cc(int(role=="ncrisc")),)))
     if role=="trisc0": p(_word(config(cfg.THREAD.srca_override_addr(0)),p.dep))
+    if role=="trisc2" and len(pack_formats) == 1: p(_seq(_pack_config(*next(iter(pack_formats))),p.dep))
     if role=="trisc1":
       p(_word(config(cfg.MATH.fp32_dst_acc(1),cfg.MATH.sfpu_fp32_acc(1),cfg.MATH.dst_fmt(cfg.DataFormat.FLOAT32)),p.dep))
       if IOTA in dst.slots: p(_seq(iota_words(dst.row(IOTA),2*ceildiv(numel[IOTA],64)),p.dep))
-    if role=="trisc2":
-      pack, = stores[role]
-      p(_seq(_pack_config(out.dtype,dst.dtypes[pack.src[1].buf_uop]),p.dep))
   def step(role,p,flat,subs):
     def addr(b): return _cc(rings[b].addr)+(flat//periods[b] & (RING_DEPTH-1))*rings[b].slot_bytes
     def emit(op,version):
@@ -533,14 +531,14 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
       dest,expr = b.src
       reg = dest.buf_uop
       if role in ("brisc","ncrisc"):
-        buf = out if role=="ncrisc" else reg
+        buf = expr.buf_uop if role=="ncrisc" else reg
         local = dest if role=="brisc" else expr
         # Resident (WEAK) axes of a window are whole tiles it holds at once: move each at its place in the L1 slot.
         resident = tuple(sorted((r for r in idxs[buf].ranges if r.axis_type is AxisType.WEAK), key=lambda r:r.axis_id))
         def tile(i):
           coords = lane_coords(resident,i) if resident else {}
           off = local.src[1].get_idx().substitute({**{r:r.const_like(0) for r in axes[buf]},**coords})
-          move_tile(p,idxs[buf],axes[buf],subs|coords,addr(buf)+off*buf.dtype.itemsize,grid,streams.get(buf),buf is out)
+          move_tile(p,idxs[buf],axes[buf],subs|coords,addr(buf)+off*buf.dtype.itemsize,grid,streams.get(buf),buf in outs)
         return p.loop(prod(int(r.vmax)+1 for r in resident),tile)
       if role=="trisc0":
         src = expr.buf_uop
@@ -566,7 +564,9 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
         _seq_bound(p,pre,vals)
         p.loop(nfp,lambda _:_seq_bound(p,[*body[:-1],ins(tensix.STALLWAIT,stall=tensix.Stall.MATH,wait=tensix.Wait.SFPU),body[-1]],vals))
         p(_seq([*[ins(tensix.SFPNOP)]*nops,ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.MATH|tensix.Wait.SFPU)],p.dep))
-      else: _pack(p,dst.row(expr.buf_uop),addr(out),ceildiv(n,16))
+      else:
+        if len(pack_formats) > 1: p(_seq(_pack_config(reg.dtype,dst.dtypes[expr.buf_uop]),p.dep))
+        _pack(p,dst.row(expr.buf_uop),addr(reg),ceildiv(n,16))
       p(_consume(_lw_abs(hw.PC_BUF+4,p.dep)))
     p.issue(schedule.programs[role],flat,emit)
   return emit_roles(sink,schedule,l1,setup,step)

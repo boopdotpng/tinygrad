@@ -141,8 +141,9 @@ def choose_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...], writes
   ks = sizes[nout:]
   def widths(n:int): return sorted({n, *(1<<j for j in range(n.bit_length()))}, reverse=True)
   # A reduction axis is either resident whole (its operands are read once) or streamed in slabs of at most SLAB_TILES.
-  slabs = list(itertools.product(*({n, next(d for d in widths(n) if d <= SLAB_TILES and (i not in no_pad or n%d == 0))}
-                                   for i,n in enumerate(ks,nout))))
+  # A reduction axis is resident whole only up to SLAB_TILES: its tiles are live in Dst at once.
+  slabs = list(itertools.product(*({n if n <= SLAB_TILES else d, d} if (d:=next(d for d in widths(n) if d <= SLAB_TILES and
+                                    (i not in no_pad or n%d == 0))) else {n} for i,n in enumerate(ks,nout))))
   @functools.cache
   def windows(output:tuple[int, ...]):
     candidates = []

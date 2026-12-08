@@ -336,9 +336,37 @@ class SFPUOps(FastEnum):
   TOTAL_LT = auto(); ABS = auto(); WHERE = auto()
   CAST_I2F = auto(); CAST_F2I = auto(); ROUND_F16 = auto(); ROUND_BF16 = auto()
   RECIP = auto(); EXP2 = auto(); LOG2 = auto(); SQRT = auto(); SIN = auto()
+  # Cross-lane reductions of LReg0 (op in the name): ROWS4 combines the four 8-lane rows (SFPTRANSP), LANES8 the eight lanes of
+  # each row (SFPSHFT2 rotate). The result is broadcast over the reduced lanes.
+  ROWS4_ADD = auto(); ROWS4_IADD = auto(); ROWS4_MUL = auto(); ROWS4_MAX = auto()
+  LANES8_ADD = auto(); LANES8_IADD = auto(); LANES8_MUL = auto(); LANES8_MAX = auto()
 
 _TWO_ADDR = {SFPUOps.VSHL, SFPUOps.VSAR, SFPUOps.IADD, SFPUOps.ISUB, SFPUOps.AND, SFPUOps.OR, SFPUOps.XOR, SFPUOps.FMAX}
 _FIXED_REGS = {SFPUOps.RECIP:4, SFPUOps.EXP2:8, SFPUOps.LOG2:7, SFPUOps.SQRT:8, SFPUOps.SIN:7, SFPUOps.CAST_F2I:4}
+_ROWS4 = {SFPUOps.ROWS4_ADD:"add", SFPUOps.ROWS4_IADD:"iadd", SFPUOps.ROWS4_MUL:"mul", SFPUOps.ROWS4_MAX:"max"}
+_LANES8 = {SFPUOps.LANES8_ADD:"add", SFPUOps.LANES8_IADD:"iadd", SFPUOps.LANES8_MUL:"mul", SFPUOps.LANES8_MAX:"max"}
+_FIXED_REGS.update({op:8 for op in _ROWS4})   # SFPTRANSP permutes L4-L7 too
+_FIXED_REGS.update({op:2 for op in _LANES8})
+LANE_REDUCE = {(kind, op.name.split("_")[1].lower()):op for kind,ops in (("rows4",_ROWS4),("lanes8",_LANES8)) for op in ops}
+
+def _combine(d:int, s:int, kind:str) -> UOp:
+  """LReg d = d (kind) s. A max leaves the minimum in s."""
+  if kind == "add": return ins(tensix.SFPADD, a=tensix.LReg.ONE, b=d, c=s, dest=d)
+  if kind == "mul": return ins(tensix.SFPMUL, a=d, b=s, c=tensix.LReg.ZERO, dest=d)
+  if kind == "iadd": return ins(tensix.SFPIADD, src=s, dest=d, mode=4)
+  return ins(tensix.SFPSWAP, src=s, dest=d, mode=9)
+
+def _emit_rows4(w:list[UOp], kind:str):
+  # blackhole-py-archive examples/common/reduce_lanes.ttrv: with L0-L3 equal, SFPTRANSP puts row i of L0 in every row of Li.
+  w += [ins(tensix.SFPMOV, src=0, dest=r) for r in (1,2,3)]
+  w += [ins(tensix.SFPTRANSP), *(_combine(0, r, kind) for r in (1,2,3))]
+
+def _emit_lanes8(w:list[UOp], kind:str):
+  # blackhole-py-archive examples/common/attention.ttrv row_sum_l0: rotate right by 4, 2 and 1 lanes within each 8-lane row.
+  for k in (4, 2, 1):
+    w.append(ins(tensix.SFPMOV, src=0, dest=1))
+    for _ in range(k): w += [ins(tensix.SFPSHFT2, src=1, dest=1, mode=3), ins(tensix.SFPNOP)]
+    w.append(_combine(0, 1, kind))
 
 class SFPULinearContext(LinearContext):
   def __init__(self, ren:ISARenderer, uops:list[UOp], spill_base_row:int=240, spill_rows:int=16):
@@ -761,6 +789,8 @@ def compile_sfpu_dag(sink:UOp, spill_base_row:int=240, spill_rows:int=16) -> lis
       _emit_rsqrt(w, 0, 6, 1, 2, 3, 4, 5)
       w.append(ins(tensix.SFPMUL, a=0, b=7, c=tensix.LReg.ZERO, dest=0))
     elif op is SFPUOps.SIN: _emit_sin(w, 0, 1, 2, 3, 4, 5, 6)
+    elif op in _ROWS4: _emit_rows4(w, _ROWS4[op])
+    elif op in _LANES8: _emit_lanes8(w, _LANES8[op])
   return w
 
 # ---- Constant hoisting + generalized SFPLOADMACRO folding + MOP/REPLAY ----

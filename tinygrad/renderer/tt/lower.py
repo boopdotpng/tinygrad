@@ -8,7 +8,7 @@ from tinygrad.codegen.decomp.dtype import pm_dtype_decomps
 from tinygrad.codegen.opt import Opt, OptOps
 from tinygrad.codegen.opt.postrange import Scheduler, split_targets
 from tinygrad.codegen.simplify import pm_flatten_range, pm_reduce_unparented, mark_range_mod
-from tinygrad.codegen.tile import apply_tile_layout, has_unsafe_val_op, view_coords
+from tinygrad.codegen.tile import apply_tile_layout, has_unsafe_val_op, row_tile, view_coords
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import DISABLE_FAST_IDIV, ceildiv, prod, round_up
 from tinygrad.renderer.tt import TTRenderer
@@ -18,8 +18,12 @@ from tinygrad.uop.ops import AxisType, BottomUpGate, KernelInfo, GroupOp, Ops, P
 from tinygrad.uop.symbolic import sym, symbolic_simple
 from tinygrad.uop.weak import pm_cast_const, pm_commit_weak, pm_lower_weak
 
-def merge_reduces(x:UOp, inner:UOp, outer:UOp, g:UOp|None=None, alt:UOp|None=None) -> UOp|None:
+def merge_reduces(x:UOp, inner:UOp, outer:UOp, g:UOp|None=None, alt:UOp|None=None, y:UOp|None=None) -> UOp|None:
   if inner.arg != outer.arg or inner.arg[1] or inner.dtype != outer.dtype: return None
+  # a sum scaled by a factor that does not vary along it: sum_o(y * sum_i x) = sum_{o,i}(x * y)
+  if y is not None:
+    if inner.arg[0] is not Ops.ADD or any(r in y.ranges for r in inner.src[1:]): return None
+    x = x * y
   if g is not None and alt is not None:
     if alt.val != identity_element(inner.arg[0], x.dtype) or any(r in g.ranges for r in inner.src[1:]): return None
     x = g.where(x, alt)
@@ -29,6 +33,8 @@ _inner = UPat.var("x").reduce(allow_any_len=True, name="inner")
 pm_tt_logical = PatternMatcher([
   (_inner.reduce(allow_any_len=True, name="outer"), merge_reduces),
   (UPat.var("g").where(_inner, UPat.cvar("alt")).reduce(allow_any_len=True, name="outer"), merge_reduces),
+  ((_inner*UPat.var("y")).reduce(allow_any_len=True, name="outer"), merge_reduces),
+  (UPat.var("g").where(_inner*UPat.var("y"), UPat.cvar("alt")).reduce(allow_any_len=True, name="outer"), merge_reduces),
 ])
 
 def tt_stage1(sink:UOp) -> UOp:
@@ -77,13 +83,125 @@ def lower_values(sink:UOp, ren:TTRenderer) -> UOp:
     sink = graph_rewrite(sink, symbolic_simple + late, bpm=pm_value_leaves, ctx=ren, name="tt word value decompositions")
   return graph_rewrite(sink, pm_cast_const, bpm=pm_value_leaves, name="tt value constants")
 
+def pad_range(sched:Scheduler, rng:UOp, mult:int) -> UOp:
+  """OptOps.PADTO without its work limit (a matrix lane pads a short axis to the whole face): the padded iterations read zeros,
+  store nothing, and add the identity to their reductions."""
+  if (n:=int(rng.vmax)+1) % mult == 0: return rng
+  new = rng.replace(src=(rng.src[0].const_like(round_up(n, mult)),))
+  valid = new < n
+  def gate(b:UOp) -> UOp: return b.replace(src=(b.src[0], b.src[1].get_idx().valid(valid&b.src[1].get_valid())))
+  subs = {rng:new, **{b:gate(b) for b in sched.bufs if rng in b.src[1].ranges}}
+  for u in sched.ast.backward_slice:
+    if u.op is Ops.STORE and rng in u.ranges and u.src[0].op is Ops.INDEX: subs[u] = u.replace(src=(gate(u.src[0]),)+u.src[1:])
+  for r in sched.reduceops:
+    if rng in r.src[1:]: subs[r] = r.replace(src=(valid.where(r.src[0], UOp.const(identity_element(r.arg[0], r.dtype), r.dtype)),)+r.src[1:])
+  sched.ast = sched.ast.substitute(subs, name=f"tt pad {rng.axis_id} {mult}")
+  return new
+
+def contraction_operands(r:UOp) -> tuple[UOp, UOp]:
+  body = r.src[0]
+  while body.op in (Ops.CAST, Ops.WHERE): body = body.src[1] if body.op is Ops.WHERE else body.src[0]
+  return body.src[0], body.src[1]
+
+def is_zero(x:UOp) -> bool:
+  while x.op is Ops.CAST: x = x.src[0]
+  return x.op is Ops.CONST and float(x.arg) == 0
+
+def strip_operand(x:UOp) -> tuple[UOp, list[UOp]]:
+  """A matrix operand without float conversions (the unpacker's) and zero gates (which become the INDEX's own valid)."""
+  gates = []
+  while (x.op is Ops.CAST and dtypes.is_float(x.dtype) and dtypes.is_float(x.src[0].dtype)) or (x.op is Ops.WHERE and is_zero(x.src[2])):
+    if x.op is Ops.WHERE: gates.append(x.src[0])
+    x = x.src[1] if x.op is Ops.WHERE else x.src[0]
+  return x, gates
+
+def operand_index(x:UOp) -> UOp|None:
+  """The one INDEX (of a buffer, or of its L1 stage) a matrix operand reads."""
+  x = strip_operand(x)[0]
+  return x if x.op is Ops.INDEX and x.src[0].op in (Ops.PARAM, Ops.STAGE) else None
+
+def index_stride(idx:UOp, r:UOp) -> int|None:
+  off = idx.src[1].get_idx()
+  d = (off.substitute({r:r.const_like(1)}) - off.substitute({r:r.const_like(0)})).simplify()
+  return int(d.arg) if d.op is Ops.CONST else None
+
+def matrix_contraction(r:UOp) -> bool:
+  """A contraction the FPU multiplies: both operands are reads (MVMUL takes SrcA and SrcB straight from the unpacker)."""
+  return contraction(r) and all(operand_index(x) is not None for x in contraction_operands(r))
+
+def matrix_lanes(ast:UOp) -> tuple[UOp|None, UOp|None, UOp]|None:
+  """The (M, N, K) ranges of the face of a kernel's one contraction `out[M,N] = sum_K A[M,K] * B[K,N]`, or None if it has none.
+  N is the output's most contiguous range read by only one operand (B, unpacked to SrcA), M the most contiguous one read only by
+  the other, K the reduction range both read that is most contiguous in A. An output with no such range has no M or N lane."""
+  topo = ast.toposort()
+  reds, stores = [u for u in topo if u.op is Ops.REDUCE and matrix_contraction(u)], [u for u in topo if u.op is Ops.STORE]
+  if len(reds) != 1 or len(stores) != 1: return None
+  idxs = [operand_index(x) for x in contraction_operands(reds[0])]
+  out = stores[0].src[0]
+  def stride(idx:UOp, r:UOp) -> int: return s if (s:=index_stride(idx, r)) is not None and s > 0 else 1 << 62
+  def only(i:int) -> list[UOp]: return [r for r in out.ranges if r.op is Ops.RANGE and r in idxs[i].ranges and r not in idxs[1-i].ranges]
+  n = min(only(0)+only(1), key=lambda r:stride(out, r), default=None)
+  bi = 1 if n is None or n in idxs[1].ranges else 0
+  m = min(only(1-bi), key=lambda r:stride(out, r), default=None)
+  ks = [r for r in reds[0].src[1:] if r in idxs[0].ranges and r in idxs[1].ranges]
+  if not ks: return None
+  return m, n, min(ks, key=lambda r:(stride(idxs[1-bi], r), -r.vmax))
+
+def plan_matrix_lanes(sched:Scheduler) -> bool:
+  """Make the lanes of a contraction exactly its matrix face: M rows (a power of two up to 16), 16 N columns and 16 K lanes,
+  padding short axes. Every other range stays a resident or looped axis, whatever its storage tiling. A missing N is a
+  broadcast lane only lane 0 of which is stored."""
+  if (lanes:=matrix_lanes(sched.ast)) is None: return False
+  m, n, k = lanes
+  for rng, step in ((m, row_tile(int(m.vmax)+1, 16) if m is not None else 1), (n, 16), (k, 16)):
+    if rng is None or step == 1: continue
+    sched.shift_to(pad_range(sched, rng, step), step, AxisType.UPCAST)
+  if n is None:
+    n = UOp.range(16, next(sched.opt_range), AxisType.UPCAST)
+    st = next(u for u in sched.ast.toposort() if u.op is Ops.STORE)
+    idx = st.src[0].replace(src=(st.src[0].src[0], st.src[0].src[1].get_idx().valid(st.src[0].src[1].get_valid() & (n < 1))))
+    new = st.replace(src=(idx, *st.src[1:]))
+    if (end:=next((u for u in sched.ast.toposort() if u.op is Ops.END and u.src[0] is st), None)) is not None:
+      sched.ast = sched.ast.substitute({end:end.replace(src=(new, *end.src[1:], n))})
+    else: sched.ast = sched.ast.substitute({st:new.end(n)})
+  return True
+
+def loop_lanes(ast:UOp, steps:dict[UOp, int]) -> set[UOp]:
+  """Output tile ranges that stay loops in a reduction: those its operand, read along a reduced tile range, does not depend on (the
+  reduced value is the same at every position along them), and those the operand reads outside its own tile (its two most contiguous
+  ranges). Either as lanes would gather the operand across output and reduced lanes, or hold many of its tiles in Dst at once."""
+  topo = ast.toposort()
+  out = {r for st in topo if st.op is Ops.STORE for r in st.src[0].ranges if r in steps}
+  ret: set[UOp] = set()
+  for red in (u for u in topo if u.op is Ops.REDUCE):
+    lanes = {r for r in red.src[1:] if r in steps}
+    for idx in (u for u in red.src[0].toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM):
+      if not lanes & set(idx.ranges): continue
+      own = sorted((r for r in idx.ranges if r in steps), key=lambda r:s if (s:=index_stride(idx, r)) is not None and s >= 0 else 1 << 62)
+      ret |= (out - set(idx.ranges)) | (out & set(own[2:]))
+  # A STORE whose tile ranges from several buffers would span more than four tiles keeps only its own two.
+  for st in (u for u in topo if u.op is Ops.STORE and u.src[0].op is Ops.INDEX):
+    rs = sorted((r for r in st.src[0].ranges if r in steps and r not in ret),
+                key=lambda r:s if (s:=index_stride(st.src[0], r)) is not None else 1<<62)
+    if prod(steps[r] for r in rs) > 4*256: ret |= set(rs[2:])
+  return ret
+
+def reduced_rows(ast:UOp, steps:dict[UOp, int]) -> set[UOp]:
+  """The column ranges of a reduction's operands: SFPU lane reductions take whole 16-lane rows, so these pad to 16 lanes even where
+  another buffer tiles them shorter."""
+  return {r for red in ast.toposort() if red.op is Ops.REDUCE for idx in red.src[0].toposort()
+          if idx.op is Ops.INDEX and idx.src[0].op is Ops.PARAM for r in idx.ranges if r in steps and index_stride(idx, r) == 1}
+
 def tt_stage2(sink:UOp, ren:TTRenderer) -> UOp:
   sink = split_view_ranges(sink)
   tile_steps: dict[UOp, int] = {}
   sched = Scheduler(apply_tile_layout(sink, pad=True, tile_steps=tile_steps), ren)
-  for rng, step in tile_steps.items():
-    if step > 1 and rng.src[0].op is Ops.CONST and rng.src[0].arg % step == 0:
-      sched.shift_to(rng, step, AxisType.UPCAST)
+  if not plan_matrix_lanes(sched):
+    bcast, rows = loop_lanes(sched.ast, tile_steps), reduced_rows(sched.ast, tile_steps)
+    for rng, step in tile_steps.items():
+      if rng in rows and rng not in bcast: sched.shift_to(pad_range(sched, rng, 16), 16, AxisType.UPCAST)
+      elif step > 1 and rng.src[0].op is Ops.CONST and rng.src[0].arg % step == 0 and rng not in bcast:
+        sched.shift_to(rng, step, AxisType.UPCAST)
   # sym folds a one-tile outer RANGE to zero. Drop that constant from END and REDUCE range lists.
   return lower_values(graph_rewrite(sched.ast, sym + pm_flatten_range, name="tt stage2 sym"), ren)
 
@@ -144,8 +262,13 @@ def choose_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...], writes
   def widths(n:int): return sorted({n, *(1<<j for j in range(n.bit_length()))}, reverse=True)
   # A reduction axis is either resident whole (its operands are read once) or streamed in slabs of at most SLAB_TILES.
   # A reduction axis is resident whole only up to SLAB_TILES: its tiles are live in Dst at once.
-  slabs = list(itertools.product(*({n if n <= SLAB_TILES else d, d} if (d:=next(d for d in widths(n) if d <= SLAB_TILES and
+  # Several reduction axes are resident together only while an operand's window along them stays within SLAB_TILES fp32 tiles (SFPU
+  # programs hold it in Dst).
+  slabs = list(itertools.product(*({n if n <= SLAB_TILES else d, d, 1} if (d:=next(d for d in widths(n) if d <= SLAB_TILES and
                                     (i not in no_pad or n%d == 0))) else {n} for i,n in enumerate(ks,nout))))
+  def resident(ld:Access, window:tuple[int, ...]) -> bool:
+    n = prod(window[i] for i in ld.axes if i >= nout)
+    return n == 1 or (n <= SLAB_TILES and ld.per_tile * n <= SLAB_TILES*256*4)
   @functools.cache
   def windows(output:tuple[int, ...]):
     candidates = []
@@ -156,7 +279,7 @@ def choose_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...], writes
       for slab in slabs:
         window = block+slab
         free = L1_BUDGET - sum(ring_bytes(ld.size(window)) for ld in reads+writes)
-        if free < 0: continue
+        if free < 0 or not all(resident(ld, window) for ld in reads): continue
         trips = tuple(n//d for n,d in zip(output,block)) + tuple(ceildiv(n,d) for n,d in zip(ks,slab))
         extent = tuple(d*t for d,t in zip(window,trips))
         local = tuple(ld.read_bytes(window, trips) for ld in reads)
@@ -269,10 +392,12 @@ def tt_stage3_grid(sink:UOp, ren:TTRenderer) -> UOp:
   reads = dict.fromkeys(s for u in topo for s in u.src[int(u.op in (Ops.STORE, Ops.CALL)):] if global_index(s))
   loads = tuple(access(set(s.ranges), s.dtype.itemsize) for s in reads)
   writes = tuple(access(set(u.src[0].ranges), u.src[0].dtype.itemsize) for u in stores)
-  macs = {r for r in sched.reduceops if contraction(r)}
+  macs = {r for r in sched.reduceops if matrix_contraction(r)}
   # MVMUL runs 512 MACs per cycle at four fidelity phases. Other work is costed as one lane per eighth of a cycle.
   work = tuple(access(set(r.ranges)|set(r.src[1:]), 2 if r in macs else 8) for r in sched.reduceops) + tuple(access(set(u.ranges), 8) for u in stores)
-  blockable = frozenset(i for i,r in enumerate(out) if r.axis_type is AxisType.WEAK and any(r in m.ranges for m in macs))
+  # A contraction's output block spans M and N, the axes only one operand reads (a batch axis is a pass, not part of a block).
+  blockable = frozenset(i for i,r in enumerate(out) if r.axis_type is AxisType.WEAK and
+                        any((r in x.ranges) != (r in y.ranges) for m in macs for x,y in [contraction_operands(m)]))
   unsafe = has_unsafe_val_op(sink)
   no_pad = frozenset(i for i,r in enumerate(ranges) if unsafe or any(u.op is Ops.CALL and r in u.ranges for u in topo))
   sizes = tuple(r.src[0].arg for r in ranges)

@@ -37,7 +37,7 @@ class RegisterStage(StageOpts):
 def _restage(x:UOp, opts:StageOpts, axes:tuple[UOp, ...]) -> UOp: return x.stage(*axes, arg=opts).index(*axes)
 
 def tt_stage5_dst(sink:UOp) -> UOp:
-  from tinygrad.renderer.tt.lower import contraction, stage_axes
+  from tinygrad.renderer.tt.lower import index_stride, matrix_contraction, stage_axes, strip_operand
   def place(st:UOp) -> UOp:
     idx, val = st.src[:2]
     if _staged(val, AddrSpace.LOCAL) and not (val.src[0].src[0].op is Ops.INDEX and val.src[0].src[0].src[0].op is Ops.PARAM): return st
@@ -55,18 +55,20 @@ def tt_stage5_dst(sink:UOp) -> UOp:
       return x.substitute(subs, walk=True)
     subs = {}
     for red in val.toposort():
-      if red.op is not Ops.REDUCE or not contraction(red): continue
+      if red.op is not Ops.REDUCE or not matrix_contraction(red): continue
       body, guards = red.src[0], []
       while body.op in (Ops.CAST, Ops.WHERE):
         if body.op is Ops.WHERE: guards.append(body.src[0])
         body = body.src[int(body.op is Ops.WHERE)]
-      # The operand containing the contiguous output lane (N) is the right matrix, read through SrcA.
-      off = idx.src[1].get_idx()
-      n = next((r for r in _lanes(idx) if r in off.split_uop(Ops.ADD)), None)
+      # The operand with the most contiguous output lane only it reads (N) is the right matrix, read through SrcA (as lower.matrix_lanes).
+      excl = [r for r in _lanes(idx) if (r in body.src[0].ranges) != (r in body.src[1].ranges)]
+      n = min(excl, key=lambda r:s if (s:=index_stride(idx, r)) is not None and s > 0 else 1 << 62, default=None)
       operands = []
       for i,x in enumerate(body.src):
         reg = "SrcA" if (n in x.ranges if n is not None else i == 1) else "SrcB"
-        operands.append(unpack(x, RegisterStage(None, AddrSpace.REG, register=reg), guards))
+        # The unpacker converts between float formats, and a zero gate on one operand is its INDEX's own valid.
+        x, own = strip_operand(x)
+        operands.append(unpack(x, RegisterStage(None, AddrSpace.REG, register=reg), guards+own))
       term = operands[0]*operands[1]
       subs[red] = red.replace(src=(term.cast(red.src[0].dtype), *red.src[1:]))
     val = val.substitute(subs, walk=True)
@@ -104,6 +106,11 @@ def tt_stage6_materialize(sink:UOp) -> UOp:
     if not (val.op is Ops.INDEX and val.src[0].addrspace is AddrSpace.REG and val.dtype.itemsize > 1): return False
     reads = [x for x in stage.src[0].toposort() if x.op is Ops.INDEX and x.src[0].op is Ops.PARAM]
     return stage not in dests or (len(reads) == 1 and lane_order(reads[0]) == lane_order(dests[stage]))
+  # A reduction restarts at every iteration of the loops around the STOREs using it, also those its value does not depend on.
+  outer: dict[UOp, set[UOp]] = {}
+  for st in (u for u in topo if u.op is Ops.STORE):
+    for red in (u for u in st.src[1].toposort() if u.op is Ops.REDUCE):
+      outer.setdefault(red, set()).update(r for r in st.ranges if r.op is Ops.RANGE and r.axis_type is AxisType.LOOP)
   for u in topo:
     if u.op is Ops.INDEX and u.src[0].op is Ops.STAGE:
       stage, axes = u.src[0], u.src[1:]
@@ -119,7 +126,8 @@ def tt_stage6_materialize(sink:UOp) -> UOp:
     elif u.op is Ops.REDUCE:
       axes = stage_axes(u)
       acc, off = buffer(u.dtype, axes, AddrSpace.REG, "Dst")
-      init = acc.after(*(r for r in u.ranges if r not in axes)).index(off).store(UOp.const(identity_element(u.arg[0], u.dtype), u.dtype))
+      init = acc.after(*(r for r in dict.fromkeys([*u.ranges, *sorted(outer.get(u, ()), key=lambda r:r.axis_id)]) if r not in axes)) \
+                .index(off).store(UOp.const(identity_element(u.arg[0], u.dtype), u.dtype))
       dst = acc.after(init.end(*axes)).index(off)
       lanes = tuple(r for r in u.src[1:] if r.axis_type is AxisType.UPCAST)
       term = subs[u.src[0]]

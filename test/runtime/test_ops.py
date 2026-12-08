@@ -1230,10 +1230,10 @@ class TestOps(TensorTestCase):
                lambda a, b: Tensor.einsum('...id, ...jd', [a, b]), atol=.0052 if Device.DEFAULT=="TT" else 1e-6)
     # multiple ellipsis in different operands with different shapes are allowed
     helper_test_op([(2, 3, 4, 5), (5, 2, 4)], lambda a, b: torch.einsum('i...j,ji...->...', [a, b]),
-               lambda a, b: Tensor.einsum('i...j,ji...->...', [a, b]))
+               lambda a, b: Tensor.einsum('i...j,ji...->...', [a, b]), atol=.0052 if Device.DEFAULT=="TT" else 1e-6)
     # match torch ellipsis handling
     helper_test_op([(8, 7, 16, 16, 16), (8, 7, 16, 16, 16)], lambda a, b: torch.einsum('ij...,ij...->ij', [a, b]),
-               lambda a, b: Tensor.einsum('ij...,ij...->ij', [a, b]))
+               lambda a, b: Tensor.einsum('ij...,ij...->ij', [a, b]), atol=.15 if Device.DEFAULT=="TT" else 1e-6)
     # multiple ellipsis in one operand are not allowed
     self.helper_test_exception([(2, 3, 4), (2, 3, 4)], lambda a, b: torch.einsum('...ik..., ...jk ->', [a, b]),
                 lambda a, b: Tensor.einsum('...ik..., ...jk ->', [a, b]), expected=(RuntimeError, ValueError))
@@ -1261,11 +1261,12 @@ class TestOps(TensorTestCase):
 
   @unittest.skipIf(IMAGE>0, "no 1d dot for images")
   def test_dot_1d(self):
-    helper_test_op([(65), (65)], lambda x,y: x.matmul(y), Tensor.dot)
-    helper_test_op([(65), (65,45)], lambda x,y: x.matmul(y), Tensor.dot)
-    helper_test_op([(45,65), (65)], lambda x,y: x.matmul(y), Tensor.dot)
-    helper_test_op([(8,45,65), (65)], lambda x,y: x.matmul(y), Tensor.dot)
-    helper_test_op([(65), (8,65,45)], lambda x,y: x.matmul(y), Tensor.dot)
+    atol = .03 if Device.DEFAULT=="TT" else 1e-6
+    helper_test_op([(65), (65)], lambda x,y: x.matmul(y), Tensor.dot, atol=atol)
+    helper_test_op([(65), (65,45)], lambda x,y: x.matmul(y), Tensor.dot, atol=atol)
+    helper_test_op([(45,65), (65)], lambda x,y: x.matmul(y), Tensor.dot, atol=atol)
+    helper_test_op([(8,45,65), (65)], lambda x,y: x.matmul(y), Tensor.dot, atol=atol)
+    helper_test_op([(65), (8,65,45)], lambda x,y: x.matmul(y), Tensor.dot, atol=atol)
     self.helper_test_exception([(4), (1,2)], lambda x, y: x.matmul(y), Tensor.dot, expected=RuntimeError)
     self.helper_test_exception([(2,1), (4)], lambda x, y: x.matmul(y), Tensor.dot, expected=RuntimeError)
     self.helper_test_exception([(1), (4)], lambda x, y: x.matmul(y), Tensor.dot, expected=RuntimeError)
@@ -1300,17 +1301,17 @@ class TestOps(TensorTestCase):
     )
 
   def test_matmul_simple(self):
-    helper_test_op([(4), (4,4)], lambda x,y: x.matmul(y), Tensor.dot)
+    helper_test_op([(4), (4,4)], lambda x,y: x.matmul(y), Tensor.dot, atol=.0015 if Device.DEFAULT=="TT" else 1e-6)
   def test_matmul(self):
-    helper_test_op([(64), (64,99)], lambda x,y: x.matmul(y), Tensor.dot)
+    helper_test_op([(64), (64,99)], lambda x,y: x.matmul(y), Tensor.dot, atol=.02 if Device.DEFAULT=="TT" else 1e-6)
 
   @unittest.skipIf(IMAGE>0, "no batched matmul on images")
   def test_matmul_batched(self):
-    helper_test_op([(3), (1,3,3,5)], lambda x,y: x.matmul(y), Tensor.dot)
+    helper_test_op([(3), (1,3,3,5)], lambda x,y: x.matmul(y), Tensor.dot, atol=.0012 if Device.DEFAULT=="TT" else 1e-6)
 
   @unittest.skipIf(IMAGE>0, "no batched matmul on images")
   def test_matmul_batched_vector(self):
-    helper_test_op([(4,3), (1,3,3,5)], lambda x,y: x.matmul(y), Tensor.dot)
+    helper_test_op([(4,3), (1,3,3,5)], lambda x,y: x.matmul(y), Tensor.dot, atol=.005 if Device.DEFAULT=="TT" else 1e-6)
   def test_small_gemm(self):
     helper_test_op([(8,8), (8,8)], lambda x,y: x.matmul(y), lambda x,y: x@y, atol=.0023 if Device.DEFAULT=="TT" else 1e-6)
   def test_9_gemm(self):
@@ -2005,55 +2006,56 @@ class TestOps(TensorTestCase):
   def test_simple_conv2d(self):
     helper_test_op([(1,4,9,9), (4,4,3,3)],
       lambda x,w: torch.nn.functional.conv2d(x,w),
-      lambda x,w: Tensor.conv2d(x,w), grad_rtol=1e-5)
+      lambda x,w: Tensor.conv2d(x,w), atol=.02 if Device.DEFAULT=="TT" else 1e-6, grad_rtol=1e-5)
 
   def test_simple_conv2d_bias(self):
     helper_test_op([(1,4,9,9), (4,4,3,3), (4,)],
       lambda x,w,b: torch.nn.functional.conv2d(x,w,b),
-      lambda x,w,b: Tensor.conv2d(x,w,b), grad_rtol=1e-5)
+      lambda x,w,b: Tensor.conv2d(x,w,b), atol=.02 if Device.DEFAULT=="TT" else 1e-6, grad_rtol=1e-5)
 
   @slow_test
   @unittest.skipIf(IMAGE>0, "no conv3d on images")
   def test_simple_conv3d(self):
     helper_test_op([(1,4,9,9,9), (4,4,3,3,3)],
       lambda x,w: torch.nn.functional.conv3d(x,w),
-      lambda x,w: Tensor.conv2d(x,w), grad_rtol=1e-5)
+      lambda x,w: Tensor.conv2d(x,w), atol=.04 if Device.DEFAULT=="TT" else 1e-6, grad_rtol=1e-5)
 
   def test_simple_conv2d_1x1(self):
     helper_test_op([(1,4,9,9), (4,4,1,1)],
       lambda x,w: torch.nn.functional.conv2d(x,w),
-      lambda x,w: Tensor.conv2d(x,w), grad_rtol=1e-5)
+      lambda x,w: Tensor.conv2d(x,w), atol=.006 if Device.DEFAULT=="TT" else 1e-6, grad_rtol=1e-5)
 
   def test_simple_conv2d_batched(self):
     helper_test_op([(2,4,9,9), (4,4,3,3)],
       lambda x,w: torch.nn.functional.conv2d(x,w),
-      lambda x,w: Tensor.conv2d(x,w), grad_rtol=1e-5)
+      lambda x,w: Tensor.conv2d(x,w), atol=.02 if Device.DEFAULT=="TT" else 1e-6, grad_rtol=1e-5)
 
   # conv transpose
 
   def test_simple_conv_transpose2d(self):
     helper_test_op([(2,4,9,9), (4,4,3,3)],
       lambda x,w: torch.nn.functional.conv_transpose2d(x,w),
-      lambda x,w: Tensor.conv_transpose2d(x,w), grad_rtol=1e-5)
+      lambda x,w: Tensor.conv_transpose2d(x,w), atol=.025 if Device.DEFAULT=="TT" else 1e-6, grad_rtol=1e-5)
 
   def test_grouped_conv_transpose2d(self):
     helper_test_op([(2,4,9,9), (4,4,3,3)],
       lambda x,w: torch.nn.functional.conv_transpose2d(x,w,groups=2,padding=(2,1),dilation=(2,1)),
-      lambda x,w: Tensor.conv_transpose2d(x,w,groups=2,padding=(2,1),dilation=(2,1)), grad_rtol=1e-5)
+      lambda x,w: Tensor.conv_transpose2d(x,w,groups=2,padding=(2,1),dilation=(2,1)), atol=.02 if Device.DEFAULT=="TT" else 1e-6, grad_rtol=1e-5)
 
   @slow_test
   def test_output_padded_conv_transpose2d(self):
     for output_padding, stride in [((1,1), (2,3)), ((2,1), (3,2))]:
       helper_test_op([(2,4,6,5), (4,4,3,3),(4,)],
         lambda x,w,b: torch.nn.functional.conv_transpose2d(x,w,b,output_padding=output_padding,stride=stride),
-        lambda x,w,b: Tensor.conv_transpose2d(x,w,b,output_padding=output_padding,stride=stride), grad_rtol=1e-5)
+        lambda x,w,b: Tensor.conv_transpose2d(x,w,b,output_padding=output_padding,stride=stride),
+        atol=.012 if Device.DEFAULT=="TT" else 1e-6, grad_rtol=1e-5)
 
   @slow_test
   @unittest.skipIf(IMAGE>0, "no conv3d on images")
   def test_simple_conv_transpose3d(self):
     helper_test_op([(2,4,9,9,9), (4,4,3,3,3)],
       lambda x,w: torch.nn.functional.conv_transpose3d(x,w),
-      lambda x,w: Tensor.conv_transpose2d(x,w), grad_rtol=1e-5)
+      lambda x,w: Tensor.conv_transpose2d(x,w), atol=.04 if Device.DEFAULT=="TT" else 1e-6, grad_rtol=1e-5)
 
   @unittest.skipIf(IMAGE>0, "no conv1d on images")
   def test_simple_padding_conv1d(self):
@@ -2064,14 +2066,14 @@ class TestOps(TensorTestCase):
     p = (1,1)
     helper_test_op([(bs,cin,11), (6,cin//groups,H)],
       lambda x,w: torch.nn.functional.conv1d(torch.nn.functional.pad(x, p),w),
-      lambda x,w: Tensor.conv2d(x,w,padding=p))
+      lambda x,w: Tensor.conv2d(x,w,padding=p), atol=.008 if Device.DEFAULT=="TT" else 1e-6)
 
   @unittest.skipIf(IMAGE>0, "no conv1d on images")
   def test_strided_conv1d_simple(self):
     bs, H = 2, 3
     helper_test_op([(bs,1,5), (1,1,H)],
       lambda x,w: torch.nn.functional.conv1d(x,w,stride=2),
-      lambda x,w: Tensor.conv2d(x,w,stride=2))
+      lambda x,w: Tensor.conv2d(x,w,stride=2), atol=1e-3 if Device.DEFAULT=="TT" else 1e-6)
 
   @unittest.skipIf(IMAGE>0, "no conv1d on images")
   def test_asymmetric_padding_conv1d(self):
@@ -2081,7 +2083,7 @@ class TestOps(TensorTestCase):
           for k in [2]:
             helper_test_op([(1,1,n), (1,1,k)],
               lambda x,w: torch.nn.functional.conv1d(torch.nn.functional.pad(x, p),w),
-              lambda x,w: Tensor.conv2d(x,w,padding=p))
+              lambda x,w: Tensor.conv2d(x,w,padding=p), atol=3e-4 if Device.DEFAULT=="TT" else 1e-6)
 
   def test_simple_grouped_conv2d(self):
     bs = 1
@@ -2090,7 +2092,7 @@ class TestOps(TensorTestCase):
     cin = 2
     helper_test_op([(bs,groups*cin,1,1), (groups*rcout,cin,1,1)],
       lambda x,w: torch.nn.functional.conv2d(x,w,groups=groups),
-      lambda x,w: Tensor.conv2d(x,w,groups=groups), grad_rtol=1e-5)
+      lambda x,w: Tensor.conv2d(x,w,groups=groups), atol=5e-4 if Device.DEFAULT=="TT" else 1e-6, grad_rtol=1e-5)
 
   def test_medium_grouped_conv2d(self):
     bs = 1
@@ -2099,7 +2101,7 @@ class TestOps(TensorTestCase):
     cin = 2
     helper_test_op([(bs,groups*cin,1,1), (groups*rcout,cin,1,1)],
       lambda x,w: torch.nn.functional.conv2d(x,w,groups=groups),
-      lambda x,w: Tensor.conv2d(x,w,groups=groups), grad_rtol=1e-5)
+      lambda x,w: Tensor.conv2d(x,w,groups=groups), atol=5e-4 if Device.DEFAULT=="TT" else 1e-6, grad_rtol=1e-5)
 
   def test_depthwise_conv2d(self):
     bs = 1
@@ -2115,16 +2117,16 @@ class TestOps(TensorTestCase):
     bs,H,W = 2,3,1
     helper_test_op([(bs,1,5,1), (1,1,H,W)],
       lambda x,w: torch.nn.functional.conv2d(x,w,stride=2),
-      lambda x,w: Tensor.conv2d(x,w,stride=2))
+      lambda x,w: Tensor.conv2d(x,w,stride=2), atol=1e-3 if Device.DEFAULT=="TT" else 1e-6)
 
   def test_negative_padding_conv2d(self):
     n,k = 10, 3
     helper_test_op([(1,1,n,n), (1,1,k,k)],
       lambda x,w: torch.nn.functional.conv2d(x[:, :, 1:-1, 1:-1],w),
-      lambda x,w: Tensor.conv2d(x,w,padding=-1))
+      lambda x,w: Tensor.conv2d(x,w,padding=-1), atol=.005 if Device.DEFAULT=="TT" else 1e-6)
     helper_test_op([(1,1,n,n), (1,1,k,k)],
       lambda x,w: torch.nn.functional.conv2d(x[:, :, 1:, 1:],w),
-      lambda x,w: Tensor.conv2d(x,w,padding=(-1,0,-1,0)))
+      lambda x,w: Tensor.conv2d(x,w,padding=(-1,0,-1,0)), atol=.005 if Device.DEFAULT=="TT" else 1e-6)
 
   def test_simple_padding_conv2d(self):
     p = (0,1,1,0)
@@ -2140,7 +2142,7 @@ class TestOps(TensorTestCase):
       with self.subTest(dilation := d):
         helper_test_op([(bs,cin,11,28), (4,cin,H,W)],
           lambda x,w: torch.nn.functional.conv2d(x,w,dilation=dilation),
-          lambda x,w: Tensor.conv2d(x,w,dilation=dilation))
+          lambda x,w: Tensor.conv2d(x,w,dilation=dilation), atol=.02 if Device.DEFAULT=="TT" else 1e-6)
 
   @slow_test
   def test_max_pool2d_asymmetric_padding(self):

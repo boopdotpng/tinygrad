@@ -91,20 +91,28 @@ def emit_matrix(sink, schedule):
   term = red.src[0].src[0] if red.src[0].op is Ops.CAST else red.src[0]
   if term.op is not Ops.MUL or any(v.op is not Ops.INDEX for v in term.src) or {v.buf_uop.arg.name for v in term.src} != {"SrcA","SrcB"}:
     raise NotImplementedError("MVMUL requires a product of SrcA and SrcB")
-  kl = red.src[1]
-  al,bl = [set(tt._lanes(inputs[x]))-{kl} for x in (a,b)]
-  def axis(rs):
-    if len(rs)>1: raise NotImplementedError("matrix window has multiple ranges along a face dimension")
-    return next(iter(rs),None)
-  ml,nl = axis(al),axis(bl)
-  def ranges_of(idx, t): return {r for r in idx.ranges if r.axis_type is t}
-  aw,bw = ranges_of(inputs[a], AxisType.WEAK),ranges_of(inputs[b], AxisType.WEAK)
-  mr,nr,kr = map(axis,(aw-bw,bw-aw,aw&bw))
-  la,lb = ranges_of(inputs[a], AxisType.LOOP),ranges_of(inputs[b], AxisType.LOOP)
-  mloop,nloop,kloop = map(axis,(la-lb,lb-la,la&lb))
+  kl, out_idx = red.src[1], write.src[0]
+  def lane(rs):
+    if len(rs) > 1: raise NotImplementedError("matrix face has several lanes along one dimension")
+    return next(iter(rs), None)
+  # The face: M rows of A, 16 N columns of B (or a broadcast column only lane 0 of which is stored), 16 K lanes in both.
+  ml = lane(set(tt._lanes(inputs[a]))-{kl})
+  nl = lane(set(tt._lanes(out_idx))-{ml})
+  if kl not in inputs[b].ranges or nl in inputs[a].ranges or ml in inputs[b].ranges: raise NotImplementedError("matrix face lanes")
   def extent(r): return int(r.vmax)+1 if r is not None else 1
-  rm,rn,rk,rows,cols = map(extent,(mr,nr,kr,ml,nl))
-  nM,nN,nS = map(extent,(mloop,nloop,kloop))
+  def extents(rs): return prod(map(extent,rs))
+  # Every other axis by role: M (the output and A), N (the output and B), K (only the inputs), and batch (the output and both).
+  ina, inb, ino = set(inputs[a].ranges), set(inputs[b].ranges), set(out_idx.ranges)
+  def roles(t):
+    rs = sorted((r for r in ina|inb|ino if r.op is Ops.RANGE and r.axis_type is t), key=lambda r:r.axis_id)
+    if any(r in ino and r not in ina|inb for r in rs): raise NotImplementedError("matrix output axis no input reads")
+    return (tuple(r for r in rs if r in ino and r in ina and r not in inb), tuple(r for r in rs if r in ino and r in inb and r not in ina),
+            tuple(r for r in rs if r not in ino), tuple(r for r in rs if r in ino and r in ina and r in inb))
+  mr,nr,kr,br = roles(AxisType.WEAK)
+  mloop,nloop,kloop,bloop = roles(AxisType.LOOP)
+  if br: raise NotImplementedError("matrix batch axis resident in a window")
+  rm,rn,rk,rows,cols = extents(mr),extents(nr),extents(kr),extent(ml),extent(nl)
+  nM,nN,nS,nBt = extents(mloop),extents(nloop),extents(kloop),extents(bloop)
   if extent(kl)!=16 or cols!=16 or rows not in (1,2,4,8,16): raise NotImplementedError(f"matrix face {rows}x{extent(kl)}x{cols}")
   sa, sb, so = a.dtype.itemsize, b.dtype.itemsize, out.dtype.itemsize
   face_a, face_b, face_o = rows*16*sa, 256*sb, rows*16*so
@@ -136,11 +144,14 @@ def emit_matrix(sink, schedule):
     part_bytes = 0 if nB == 1 or nS == 1 else nB*block_faces*1024
     free = hw.L1_SIZE - tt.SCRATCH_BYTES - l1.data - part_bytes - tt.RING_DEPTH*out_slot
     return nMp, nNp, nB, slot_a, slot_b, part_bytes, min(SLOTS, nS, free // (slot_a + slot_b))
-  fits = [(PN*nM*rm*sa + PM*nN*rn*sb, PM*PN, PM, PN) for PM in divisors(nM) for PN in divisors(nN) if plan(PM,PN)[-1] >= max(1, min(2, nS))]
+  # Only a single loop along M (N) splits into passes.
+  fits = [(PN*nM*rm*sa + PM*nN*rn*sb, PM*PN, PM, PN) for PM in (divisors(nM) if len(mloop) == 1 else [1])
+          for PN in (divisors(nN) if len(nloop) == 1 else [1]) if plan(PM,PN)[-1] >= max(1, min(2, nS))]
   if not fits: raise MemoryError("TT matmul has no pass fitting worker L1")
   _, _, PM, PN = min(fits)
   nMp, nNp, nB, slot_a, slot_b, part_bytes, nslot = plan(PM, PN)
-  P, Mw, Nw = PM*PN, nMp*rm, nNp*rn
+  # Batch axes run the window once per position, as further passes outside PM x PN.
+  P, Mw, Nw = nBt*PM*PN, nMp*rm, nNp*rn
   # With one block per window the accumulator stays in Dst across slabs; otherwise each slab adds an FP32 partial to L1.
   resident = nB == 1
   nT = P*nS   # slabs over all passes
@@ -155,7 +166,7 @@ def emit_matrix(sink, schedule):
   def words(n): return [l1.control(16) for _ in range(n)]
   flag, cred, need = {x:words(nslot) for x in (a,b)}, {x:words(nslot) for x in (a,b)}, {x:words(nslot) for x in (a,b)}
   consumed, packed, loaded, out_wr, out_rd, staged = words(6)
-  if DEBUG >= 4: print(f"TT matmul: window {nM}x{nN} blocks of {rm}x{rn} faces, {nS} K slabs of {rk}, {PM}x{PN} passes, {nslot} slots")
+  if DEBUG >= 4: print(f"TT matmul: window {nM}x{nN} blocks of {rm}x{rn} faces, {nS} K slabs of {rk}, {nBt}x{PM}x{PN} passes, {nslot} slots")
 
   # ---- windows: the axes of a slab of each operand (rows outer) and of an output block, in L1 order ----
   grid = grid_axes(sink)
@@ -165,23 +176,30 @@ def emit_matrix(sink, schedule):
           {**inputs,out:write.src[0]}.items()}
   # A pass covers nMp x nNp of the window's blocks: an operand's window axis is the block within the pass, passm / passn the pass.
   passm, mwin, passn, nwin = None, mloop, None, nloop
+  def digits(rs, v):  # v as positions of the axes rs, the last fastest
+    out, div = {}, 1
+    for r in reversed(rs):
+      out[r] = (v//div % extent(r)).cast(r.dtype) if div*extent(r) < prod(map(extent,rs)) else (v//div).cast(r.dtype)
+      div *= extent(r)
+    return out
   def clauses_of(i:UOp) -> list[UOp]: return [c for c in i.src[1].get_valid().split_uop(Ops.AND) if not c.vmin]
   # An input lane the output never stores may hold anything: only the input's other bounds are enforced (decided before passes rename).
   care_src = {x:[c for c in clauses_of(idxs[x]) if c not in clauses_of(idxs[out])] for x in (a,b)}
   pass_sub: dict[UOp, dict[UOp, UOp]] = {a:{}, b:{}}
   def split(x, loop, npass, nper, ids):
     # A pass one block wide has no window axis along that dimension.
+    (loop,) = loop
     pr, win = UOp.range(npass, ids[0], AxisType.LOOP), (UOp.range(nper, ids[1], AxisType.LOOP) if nper > 1 else None)
     pass_sub[x] = {loop:pr*nper+win if win is not None else pr}
     expr = graph_rewrite(idxs[x].src[1].substitute(pass_sub[x]), symbolic+pm_distribute, name="tt matmul pass")
     idxs[x] = idxs[x].replace(src=(idxs[x].src[0], expr))
-    return pr, win
+    return pr, (win,) if win is not None else ()
   if PM > 1: passm, mwin = split(a, mloop, PM, nMp, (9990, 9991))
   if PN > 1: passn, nwin = split(b, nloop, PN, nNp, (9992, 9993))
-  windows = {a:((mwin,mr,kr),(ml,kl)), b:((kr,nwin,nr),(kl,nl)), out:((mr,nr),(ml,nl))}
-  def slab_subs(t):  # the K slab and the pass of global slab t
+  windows = {a:((*mwin,*mr,*kr),(ml,kl)), b:((*kr,*nwin,*nr),(kl,nl)), out:((*mr,*nr),(ml,nl))}
+  def slab_subs(t):  # the K slab, the batch position and the pass of global slab t
     pi = t//nS
-    return (specials|({kloop:t % nS} if kloop is not None else {})|({passm:pi//PN} if passm is not None else {})|
+    return (specials|digits(kloop,t % nS)|digits(bloop,pi//(PM*PN))|({passm:pi%(PM*PN)//PN} if passm is not None else {})|
             ({passn:pi%PN} if passn is not None else {}))
   def win_axes(x): return tuple(r for group in windows[x] for r in group if r is not None)
   def clauses(x): return [c for c in idxs[x].src[1].get_valid().split_uop(Ops.AND) if not c.vmin]
@@ -196,6 +214,11 @@ def emit_matrix(sink, schedule):
     while n > (len(axes)-len(lanes)-1 if x is out else 0) and coef[axes[n-1]] == run: run, n = run*extent(axes[n-1]), n-1
     stride = coef[axes[n-1]]*x.dtype.itemsize if n else 0
     if any(r in axes[:n] for r in lanes) or stride%64 or stride>=1<<22 or (n and (extent(axes[n-1])>255 or not stride)): return None
+    # The NoC keeps a transfer's offset within 64 bytes (16 for writes): every window must start aligned in DRAM.
+    base = off.substitute({r:r.const_like(0) for r in axes}).simplify()
+    outer = tuple(r for r in base.ranges if r.op is Ops.RANGE)
+    bc, b0 = tt.affine_strides(base, outer), base.substitute({r:r.const_like(0) for r in outer}).simplify()
+    if bc is None or b0.op is not Ops.CONST or any(c*x.dtype.itemsize % (16 if x is out else 64) for c in (*bc.values(), b0.arg)): return None
     care = clauses(x) if x is out else [graph_rewrite(c.substitute(pass_sub[x]), symbolic+pm_distribute) for c in care_src[x]]
     for c in care:
       # A clause the faces must honor is a bound that rises along the window: it holds on a prefix of each axis.
@@ -207,7 +230,8 @@ def emit_matrix(sink, schedule):
   rows_at = {x:rows_of(x) for x in idxs}
   def tail(loop, r, block, nloops, npass):
     """The faces of the window's last block along an axis that the output keeps (`loop*block + r < W` with W short of the window)."""
-    if loop is None or r is None or npass > 1: return block
+    if len(loop) != 1 or len(r) != 1 or npass > 1: return block
+    (loop,), (r,) = loop, r
     for c in clauses(out):
       if c.op is not Ops.CMPLT or c.src[1].vmin != c.src[1].vmax: continue
       if tt.affine_strides(c.src[0],(loop,r)) != {loop:block, r:1} or c.src[0].substitute({loop:loop.const_like(0),r:r.const_like(0)}).simplify().vmax != 0:
@@ -218,8 +242,8 @@ def emit_matrix(sink, schedule):
   groups = {}
   for x in (a,b):
     missing = [g for g in grid if g not in idxs[x].ranges]
-    if len(missing) > 1: raise NotImplementedError("TT matmul operand shared along two grid axes")
-    groups[x] = missing[0] if missing else None
+    # An operand shared along both grid axes is read by every core itself.
+    groups[x] = missing[0] if len(missing) == 1 else None
   phases = fidelity_phases(a.dtype,b.dtype)
 
   def transfer(p, x, subs, loc, niu, write, tid):
@@ -337,9 +361,7 @@ def emit_matrix(sink, schedule):
     def write(o):  # output block o, counted over passes
       p.wait_count(out_wr,o+1)
       pp, bw = o//nB, o%nB
-      smap = dict(specials)
-      if mloop is not None: smap[mloop] = ((pp//PN)*nMp+bw//nNp).cast(mloop.dtype)
-      if nloop is not None: smap[nloop] = ((pp%PN)*nNp+bw%nNp).cast(nloop.dtype)
+      smap = specials|digits(bloop,pp//(PM*PN))|digits(mloop,(pp%(PM*PN)//PN)*nMp+bw//nNp)|digits(nloop,(pp%PN)*nNp+bw%nNp)
       transfer(p,out,smap,_cc(oring)+(o & (tt.RING_DEPTH-1))*out_slot,1,True,TID+2)()
       p.publish(out_rd,o+1)
     def drain():

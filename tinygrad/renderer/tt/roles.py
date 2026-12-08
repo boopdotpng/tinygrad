@@ -591,8 +591,7 @@ def move_tile(p, idx, lanes, subs, loc, grid, stream, write):
   # Simplify the base before inserting program counters: their dependency chains contain side effects.
   start = base.substitute(subs)
   if write: return p.gate(valid.substitute(subs),lambda:dma(start*sz,loc,count*sz))
-  # A DRAM read lands at the same offset within 64 bytes it starts at: a misaligned face is gathered lane by lane.
-  inside = (start>=0) & (start+count<=idx.src[0].storage_numel()) & ((start*sz) & 63).eq(loc & 63 if isinstance(loc, UOp) else _cc(loc & 63))
+  inside = (start>=0) & (start+count<=idx.src[0].storage_numel())
   # A flat allocation can end partway through a face; its live prefix still has to be gathered.
   p.gate(inside.logical_not(),lambda:p.loop(count,lane))
   def read_face():

@@ -344,6 +344,7 @@ def riscv_work(prog:UOp) -> int:
 # **** values of an SFPU program: Dst tiles, lane coordinates and per-step scalars ****
 
 IOTA = "iota"  # the Dst key of the lane index tile
+CAPTURE: list|None = None  # debugging: lower_roles appends (store, vector program, Dst layout, operand lanes) here
 
 def value_ranges(expr:UOp) -> set[UOp]:
   """The RANGEs a STORE uses as data (not only to address its INDEXes)."""
@@ -470,7 +471,9 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
               any(data_lanes(v) != out_axes for v in value_indices(st.src[1]))}
   lane_used = bool(reducing) or any(r in out_axes for st in stores["trisc1"] for r in value_ranges(st.src[1]))
   live = (*regs, IOTA) if lane_used else regs
-  if lane_used: formats[IOTA], numel[IOTA] = dtypes.int, max([n, *(t for t,_ in tile_stride.values())])
+  # the iota covers the largest layout a vector program evaluates in: at most all lanes its value and reductions use
+  def lane_span(st:UOp) -> int: return prod(int(r.vmax)+1 for r in {r for u in st.toposort() for r in _lanes(u)})
+  if lane_used: formats[IOTA], numel[IOTA] = dtypes.int, max([n, *(t for t,_ in tile_stride.values()), *map(lane_span, reducing)])
   dst = alloc_dst([*((b,ceildiv(numel[b],128),(),False) for b in live),(sink,0,live,False)],formats=formats)
   sync = {b:(addr,addr+4) for b in regs if (addr:=l1.control(8))}
   programs = {}
@@ -483,6 +486,7 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
                                                                     r.axis_type in (AxisType.UPCAST, AxisType.WEAK)})
       prog, nfp = vector_program(st.replace(src=(st.src[0],expr)), dst, data_lanes, dst.row(IOTA), tile_stride)
       programs[st] = (*build_sfpu_program(compile_sfpu_dag(prog,spill_base_row=spill,spill_rows=2),1), 1)
+      if CAPTURE is not None: CAPTURE.append((st, programs[st], dst, {v.buf_uop:data_lanes(v) for v in value_indices(st.src[1])}, prog))
       if getenv("TT_SFPU_STATS"):
         from collections import Counter
         print("vector program", len(programs[st][1]), "words:", Counter(w.body.arg.code.op.name for w in programs[st][1]).most_common(12))

@@ -166,9 +166,14 @@ def emit_matrix(sink, schedule):
           {**inputs,out:write.src[0]}.items()}
   # A pass covers nMp x nNp of the window's blocks: an operand's window axis is the block within the pass, passm / passn the pass.
   passm, mwin, passn, nwin = None, mloop, None, nloop
+  def clauses_of(i:UOp) -> list[UOp]: return [c for c in i.src[1].get_valid().split_uop(Ops.AND) if not c.vmin]
+  # An input lane the output never stores may hold anything: only the input's other bounds are enforced (decided before passes rename).
+  care_src = {x:[c for c in clauses_of(idxs[x]) if c not in clauses_of(idxs[out])] for x in (a,b)}
+  pass_sub: dict[UOp, dict[UOp, UOp]] = {a:{}, b:{}}
   def split(x, loop, npass, nper, ids):
     pr, win = UOp.range(npass, ids[0], AxisType.LOOP), UOp.range(nper, ids[1], AxisType.LOOP)
-    expr = graph_rewrite(idxs[x].src[1].substitute({loop:pr*nper+win}), symbolic+pm_distribute, name="tt matmul pass")
+    pass_sub[x] = {loop:pr*nper+win}
+    expr = graph_rewrite(idxs[x].src[1].substitute(pass_sub[x]), symbolic+pm_distribute, name="tt matmul pass")
     idxs[x] = idxs[x].replace(src=(idxs[x].src[0], expr))
     return pr, win
   if PM > 1: passm, mwin = split(a, mloop, PM, nMp, (9990, 9991))
@@ -191,7 +196,7 @@ def emit_matrix(sink, schedule):
     while n > (len(axes)-len(lanes)-1 if x is out else 0) and coef[axes[n-1]] == run: run, n = run*extent(axes[n-1]), n-1
     stride = coef[axes[n-1]]*x.dtype.itemsize if n else 0
     if any(r in axes[:n] for r in lanes) or stride%64 or stride>=1<<22 or (n and (extent(axes[n-1])>255 or not stride)): return None
-    care = clauses(x) if x is out else [c for c in clauses(x) if c not in clauses(out)]
+    care = clauses(x) if x is out else [graph_rewrite(c.substitute(pass_sub[x]), symbolic+pm_distribute) for c in care_src[x]]
     for c in care:
       # A clause the faces must honor is a bound that rises along the window: it holds on a prefix of each axis.
       held = tt.affine_strides(c.src[0],axes) if c.op is Ops.CMPLT and c.src[1].vmin == c.src[1].vmax else None
@@ -322,26 +327,33 @@ def emit_matrix(sink, schedule):
       for x in (a,b): p.gate(leads(x,s),lambda x=x:land(x))
     p.loop(nT,slab)
   def ncrisc(p):
-    def write_pass(pp):
-      def block(bw):
-        o = pp*nB+bw
-        p.wait_count(out_wr,o+1)
-        smap = dict(specials)
-        if mloop is not None: smap[mloop] = ((pp//PN)*nMp+bw//nNp).cast(mloop.dtype)
-        if nloop is not None: smap[nloop] = ((pp%PN)*nNp+bw%nNp).cast(nloop.dtype)
-        transfer(p,out,smap,_cc(oring)+(o & (tt.RING_DEPTH-1))*out_slot,1,True,TID+2)()
-        p.publish(out_rd,o+1)
-      p.loop(nB,block)
+    def write(o):  # output block o, counted over passes
+      p.wait_count(out_wr,o+1)
+      pp, bw = o//nB, o%nB
+      smap = dict(specials)
+      if mloop is not None: smap[mloop] = ((pp//PN)*nMp+bw//nNp).cast(mloop.dtype)
+      if nloop is not None: smap[nloop] = ((pp%PN)*nNp+bw%nNp).cast(nloop.dtype)
+      transfer(p,out,smap,_cc(oring)+(o & (tt.RING_DEPTH-1))*out_slot,1,True,TID+2)()
+      p.publish(out_rd,o+1)
+    def drain():
+      # The output blocks packed so far leave between multicasts, so a pass's writes overlap the next pass's slabs.
+      done = tt._lw_abs(out_rd,p.dep)
+      p.loop((tt._lw_abs(out_wr,p.dep)-done).maximum(_cc(0)).minimum(_cc(tt.RING_DEPTH)),lambda i:write(done+i))
+    def write_until(target):  # blocking: every output block below target
+      done = tt._lw_abs(out_rd,p.dep)
+      p.loop((target-done).maximum(_cc(0)).minimum(_cc(P*nB)),lambda i:write(done+i))
     def slab(t):
-      if grps[b] is not None:
-        def send():
-          p.wait_count(staged,t+1)
-          multicast(p,b,t,1)
-          select(p,t % nslot,lambda qq:p.publish(flag[b][qq],t+1))
-        p.gate(leads(b,t),send)
-      # A pass's output leaves as its last slab is packed, before this core multicasts the next pass's slabs.
-      p.gate((t % nS).eq(nS-1),lambda:write_pass(t//nS))
-    p.loop(nT,slab)
+      def send():
+        # BRISC stages slab t once slab t-nslot is unpacked here. If that was a pass's last slab, it waits on the packer, which waits
+        # for room in the output ring: so first write every block of the passes that ended by then.
+        if P > 1: write_until(((t+1-nslot).maximum(_cc(0))//nS)*nB)
+        p.wait_count(staged,t+1)
+        multicast(p,b,t,1)
+        select(p,t % nslot,lambda qq:p.publish(flag[b][qq],t+1))
+      p.gate(leads(b,t),send)
+      drain()
+    if grps[b] is not None: p.loop(nT,slab)
+    write_until(_cc(P*nB))
     # Every write is acknowledged before the kernel returns: the next launch's NoC init clears the transaction counters.
     p(tt._kapi(hw.KAPI_DMA_WAIT,(_cc(TID+2),_cc(2),_cc(1)),p.dep))
 

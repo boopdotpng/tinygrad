@@ -18,8 +18,12 @@ from tinygrad.uop.ops import AxisType, BottomUpGate, KernelInfo, GroupOp, Ops, P
 from tinygrad.uop.symbolic import sym, symbolic_simple
 from tinygrad.uop.weak import pm_cast_const, pm_commit_weak, pm_lower_weak
 
-def merge_reduces(x:UOp, inner:UOp, outer:UOp, g:UOp|None=None, alt:UOp|None=None) -> UOp|None:
+def merge_reduces(x:UOp, inner:UOp, outer:UOp, g:UOp|None=None, alt:UOp|None=None, y:UOp|None=None) -> UOp|None:
   if inner.arg != outer.arg or inner.arg[1] or inner.dtype != outer.dtype: return None
+  # a sum scaled by a factor that does not vary along it: sum_o(y * sum_i x) = sum_{o,i}(x * y)
+  if y is not None:
+    if inner.arg[0] is not Ops.ADD or any(r in y.ranges for r in inner.src[1:]): return None
+    x = x * y
   if g is not None and alt is not None:
     if alt.val != identity_element(inner.arg[0], x.dtype) or any(r in g.ranges for r in inner.src[1:]): return None
     x = g.where(x, alt)
@@ -29,6 +33,8 @@ _inner = UPat.var("x").reduce(allow_any_len=True, name="inner")
 pm_tt_logical = PatternMatcher([
   (_inner.reduce(allow_any_len=True, name="outer"), merge_reduces),
   (UPat.var("g").where(_inner, UPat.cvar("alt")).reduce(allow_any_len=True, name="outer"), merge_reduces),
+  ((_inner*UPat.var("y")).reduce(allow_any_len=True, name="outer"), merge_reduces),
+  (UPat.var("g").where(_inner*UPat.var("y"), UPat.cvar("alt")).reduce(allow_any_len=True, name="outer"), merge_reduces),
 ])
 
 def tt_stage1(sink:UOp) -> UOp:
@@ -173,7 +179,8 @@ def loop_lanes(ast:UOp, steps:dict[UOp, int]) -> set[UOp]:
       ret |= (out - set(idx.ranges)) | (out & set(own[2:]))
   # A STORE whose tile ranges from several buffers would span more than four tiles keeps only its own two.
   for st in (u for u in topo if u.op is Ops.STORE and u.src[0].op is Ops.INDEX):
-    rs = sorted((r for r in st.src[0].ranges if r in steps and r not in ret), key=lambda r:s if (s:=index_stride(st.src[0], r)) is not None else 1<<62)
+    rs = sorted((r for r in st.src[0].ranges if r in steps and r not in ret),
+                key=lambda r:s if (s:=index_stride(st.src[0], r)) is not None else 1<<62)
     if prod(steps[r] for r in rs) > 4*256: ret |= set(rs[2:])
   return ret
 

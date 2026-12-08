@@ -448,6 +448,28 @@ class TestTTStages(unittest.TestCase):
       np.testing.assert_allclose(got, _run_cpu_ref(fn,*arrays)[0], rtol=1e-5, atol=1e-6)
     _elementwise_and_broadcast(check)
 
+  def test_matrix_faces(self):
+    # Contractions whose storage tiles are not matrix faces (vectors, short K, batches, convolutions) plan an M x 16 x 16 face, lower to
+    # the matrix emitter, and keep their values through every stage.
+    ren = TTRenderer(Target("TT"))
+    def stage(s): return tt_stage6_materialize(tt_stage5_dst(tt_stage4_stage(tt_stage3_grid(tt_stage2(tt_stage1(s), ren), ren), ren)))
+    rng = np.random.default_rng(9)
+    cases = [((65,), (65,), lambda x,y: x@y), ((4,), (4,4), lambda x,y: x@y), ((45,65), (65,), lambda x,y: x@y),
+             ((3,), (1,3,3,5), lambda x,y: x@y), ((10,45,65), (65,45), lambda x,y: x@y),
+             ((9,9), (9,9), lambda x,y: x.pad(((0,7),(0,7)))@y.pad(((0,7),(0,7)))),
+             ((1,4,9,9), (4,4,3,3), lambda x,w: x.conv2d(w)), ((2,4,6,5), (4,4,3,3), lambda x,w: x.conv_transpose2d(w, stride=(2,3)))]
+    for sa, sb, fn in cases:
+      with self.subTest(shapes=(sa, sb)):
+        a, b = rng.standard_normal(sa).astype(np.float32), rng.standard_normal(sb).astype(np.float32)
+        (got,) = _run_uop_sim(fn, a, b, stage=stage, physical=True, role_seed=17)
+        np.testing.assert_allclose(got, _run_cpu_ref(fn, a, b)[0], rtol=1e-5, atol=1e-5)
+        def lower(s):
+          ast = tt_stage6_materialize(tt_stage5_dst(tt_stage4_stage(tt_stage3_grid(tt_stage2(tt_stage1(s), ren), ren), ren)))
+          self.assertTrue(any(u.op is Ops.BUFFER and u.arg.name == "SrcA" for u in ast.toposort()))
+          lower_roles(ast)
+          return s
+        _run_uop_sim(fn, a, b, stage=lower, physical=False)
+
   def test_mixed_precision_padded_matmul(self):
     m,k,n = 5,19,17
     i,j,r = [UOp.range(size, axis, AxisType.WEAK) for axis,size in enumerate((m,n,k))]

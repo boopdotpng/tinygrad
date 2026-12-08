@@ -155,16 +155,23 @@ def plan_matrix_lanes(sched:Scheduler) -> bool:
     else: sched.ast = sched.ast.substitute({st:new.end(n)})
   return True
 
-def broadcast_lanes(ast:UOp, steps:dict[UOp, int]) -> set[UOp]:
-  """Output tile ranges that a reduction's operand, read along a reduced tile range, does not depend on. They stay loops: the reduced
-  value is the same at every position along them, and a lane layout would need the operand gathered across output and reduced lanes."""
+def loop_lanes(ast:UOp, steps:dict[UOp, int]) -> set[UOp]:
+  """Output tile ranges that stay loops in a reduction: those its operand, read along a reduced tile range, does not depend on (the
+  reduced value is the same at every position along them), and those the operand reads outside its own tile (its two most contiguous
+  ranges). Either as lanes would gather the operand across output and reduced lanes, or hold many of its tiles in Dst at once."""
   topo = ast.toposort()
   out = {r for st in topo if st.op is Ops.STORE for r in st.src[0].ranges if r in steps}
   ret: set[UOp] = set()
   for red in (u for u in topo if u.op is Ops.REDUCE):
     lanes = {r for r in red.src[1:] if r in steps}
     for idx in (u for u in red.src[0].toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM):
-      if lanes & set(idx.ranges): ret |= out - set(idx.ranges)
+      if not lanes & set(idx.ranges): continue
+      own = sorted((r for r in idx.ranges if r in steps), key=lambda r:s if (s:=index_stride(idx, r)) is not None and s >= 0 else 1 << 62)
+      ret |= (out - set(idx.ranges)) | (out & set(own[2:]))
+  # A STORE whose tile ranges from several buffers would span more than four tiles keeps only its own two.
+  for st in (u for u in topo if u.op is Ops.STORE and u.src[0].op is Ops.INDEX):
+    rs = sorted((r for r in st.src[0].ranges if r in steps and r not in ret), key=lambda r:s if (s:=index_stride(st.src[0], r)) is not None else 1<<62)
+    if prod(steps[r] for r in rs) > 4*256: ret |= set(rs[2:])
   return ret
 
 def reduced_rows(ast:UOp, steps:dict[UOp, int]) -> set[UOp]:
@@ -178,7 +185,7 @@ def tt_stage2(sink:UOp, ren:TTRenderer) -> UOp:
   tile_steps: dict[UOp, int] = {}
   sched = Scheduler(apply_tile_layout(sink, pad=True, tile_steps=tile_steps), ren)
   if not plan_matrix_lanes(sched):
-    bcast, rows = broadcast_lanes(sched.ast, tile_steps), reduced_rows(sched.ast, tile_steps)
+    bcast, rows = loop_lanes(sched.ast, tile_steps), reduced_rows(sched.ast, tile_steps)
     for rng, step in tile_steps.items():
       if rng in rows and rng not in bcast: sched.shift_to(pad_range(sched, rng, 16), 16, AxisType.UPCAST)
       elif step > 1 and rng.src[0].op is Ops.CONST and rng.src[0].arg % step == 0 and rng not in bcast:
@@ -248,7 +255,8 @@ def choose_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...], writes
   slabs = list(itertools.product(*({n if n <= SLAB_TILES else d, d, 1} if (d:=next(d for d in widths(n) if d <= SLAB_TILES and
                                     (i not in no_pad or n%d == 0))) else {n} for i,n in enumerate(ks,nout))))
   def resident(ld:Access, window:tuple[int, ...]) -> bool:
-    return ld.per_tile * prod(window[i] for i in ld.axes if i >= nout) <= SLAB_TILES*256*4
+    n = prod(window[i] for i in ld.axes if i >= nout)
+    return n == 1 or (n <= SLAB_TILES and ld.per_tile * n <= SLAB_TILES*256*4)
   @functools.cache
   def windows(output:tuple[int, ...]):
     candidates = []

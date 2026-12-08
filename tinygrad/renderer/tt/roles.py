@@ -200,12 +200,18 @@ class L1Plan:
   def ctrl_bytes(self) -> int: return ceildiv(self.ctrl - hw.CTRL_BASE, 64) * 64
 
 def affine_strides(expr:UOp, axes:tuple[UOp,...]) -> dict[UOp,int]|None:
-  """The stride of each axis (zero when absent) if the sum's only use of an axis is one term `axis*stride`."""
+  """The stride of each axis (zero when absent) if every term of the sum that uses an axis is exactly linear in that one axis."""
   coef = dict.fromkeys(axes, 0)
   for term in expr.split_uop(Ops.ADD):
-    r, c = (term.src[0], term.src[1]) if term.op is Ops.MUL else (term, term.const_like(1))
-    if r in axes and c.vmin == c.vmax and not coef[r]: coef[r] = int(c.vmin)
-    elif any(a in axes for a in term.ranges): return None
+    used = [a for a in axes if a in term.ranges]
+    if not used: continue
+    if len(used) > 1 or coef[r:=used[0]]: return None
+    def at(k:int) -> int|None:
+      v = term.substitute({r:r.const_like(k)}).simplify()
+      return int(v.vmin) if v.vmin == v.vmax else None
+    c = at(1)
+    if c is None or any(at(k) != k*c for k in {0, 2, int(r.vmax)}): return None
+    coef[r] = c
   return coef
 
 def contiguous_base(off:UOp, lanes:tuple[UOp,...]) -> UOp|None:

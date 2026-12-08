@@ -209,9 +209,9 @@ def choose_matmul_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...],
         ring = sum(4*round_up(w.size(block+(1,)*len(ks))*w.outer,64) for w in writes)
         # A window that doesn't fit runs in PM x PN passes along output axes 0 and 1 (matrix.py's M and N): an operand is re-read once
         # per pass along the other axis. Of the passes that fit, the ones re-reading the fewest bytes (matrix.py picks the same).
-        nm, nn = ext[0]//block[0], (ext[1]//block[1] if nout > 1 else 1)
+        nm, nn = (ext[0]//block[0] if nout > 0 else 1), (ext[1]//block[1] if nout > 1 else 1)
         def fit(PM, PN):
-          window = (ext[0]//PM,)+((ext[1]//PN,)+ext[2:] if nout > 1 else ext[1:])+slab
+          window = tuple(e//(PM if i == 0 else PN if i == 1 else 1) for i,e in enumerate(ext))+slab
           slab_bytes = sum(round_up(ld.size(window)*ld.outer,64) for ld in reads)
           part = nB//(PM*PN)*prod(block)*1024 if nB//(PM*PN) > 1 and nS > 1 else 0
           return slab_bytes if min(2,nS)*slab_bytes + part + ring <= L1_BUDGET else None

@@ -161,7 +161,9 @@ def emit_matrix(sink, schedule):
   # ---- windows: the axes of a slab of each operand (rows outer) and of an output block, in L1 order ----
   grid = grid_axes(sink)
   specials = {r:r.replace(op=Ops.SPECIAL,arg=f"gidx{i}") for i,r in enumerate(grid)}
-  idxs = {**inputs,out:write.src[0]}
+  # Distribute constant multiples, so every window axis appears as one affine term of the index and of its bounds.
+  idxs = {x:i.replace(src=(i.src[0], graph_rewrite(i.src[1], symbolic+pm_distribute, name="tt matmul index"))) for x,i in
+          {**inputs,out:write.src[0]}.items()}
   # A pass covers nMp x nNp of the window's blocks: an operand's window axis is the block within the pass, passm / passn the pass.
   passm, mwin, passn, nwin = None, mloop, None, nloop
   def split(x, loop, npass, nper, ids):

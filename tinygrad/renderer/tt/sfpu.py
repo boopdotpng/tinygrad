@@ -408,11 +408,15 @@ def _dst_format(buf:UOp) -> tensix.SfpuFormat:
   return tensix.SfpuFormat.INT32  # spills always hold raw LReg bits
 
 # Narrow integers sit in 16-bit Dst rows as their unsigned bits: the unpacker gives a byte as 0..255 (with math.srca_unsigned) and a
-# half zero-extended. The packer can't narrow a datum to a byte here (INT8 output from Dst written by TRISC1 comes out zero), so a
-# byte value TRISC1 writes is stored as a pair: elements 2m and 2m+1 are the same lane of the two column parities of a footprint
-# group, and become the low and high byte of one UINT16 datum at the group's even columns; the packer keeps only those (downsample
-# mask 0x5555), which writes the bytes in element order. An LReg holds every integer as int32, and a bool as the 1.0 (or 0) the SFPU
-# comparisons produce.
+# half zero-extended. Bytes TRISC1 writes leave Dst as pairs: elements 2m and 2m+1 are the same lane of the two column parities of a
+# footprint group, and become the low and high byte of one UINT16 datum at the group's even columns; the packer keeps only those
+# (downsample mask 0x5555), which writes the bytes in element order (UINT16 identity pack, verified for every byte value).
+# Why not the packer's INT8 output: tt-isa-documentation Packers/FormatConversion.md gives INT32 Dst -> INT8 as In_data_format=INT8,
+# Read_32b_data=1, Read_unsigned=1 (min(mag, 255)). blackhole-py-archive/cfgprobe/t1_int.py reproduces that on this card (also with
+# SFPU-written Dst) when TRISC0 issues the PACRs, but from TRISC2 in this pipeline every INT8 (and INT16-from-32-bit) output comes out
+# zero, with Round_10b_mant, INT_DESCALE_Enable and Dstacc_override cleared, Read_raw on or off, and the config set before every pack;
+# INT32 and FLOAT32 identity packs of the same Dst are correct. 16-bit Dst with INT8 in/out also packs garbage. Unexplained.
+# An LReg holds every integer as int32, and a bool as the 1.0 (or 0) the SFPU comparisons produce.
 def byte_pairs(buf_dtype, dtype) -> bool: return dtype.itemsize == 1 and buf_dtype == dtypes.uint16
 
 def dst_load(buf:UOp, dtype, parity:int=0) -> UOp:

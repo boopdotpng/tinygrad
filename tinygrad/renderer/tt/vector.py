@@ -145,8 +145,11 @@ def vector_program(st:UOp, dst, lanes_of, iota_row:int|None, tile_stride:dict[UO
     unroll = [r for r in rngs if r not in lane_r]
     lay_in = lay
     if lane_r:
-      # Evaluate the reduced value in an operand's own layout when one has all its lanes (no regather for it), else with the reduced
-      # lanes innermost when they fill at least a row of 16 (a lane reduction then keeps whole rows), else outermost.
+      # Evaluate the reduced value in an operand's own layout when one has all its lanes (no regather for it), else in a dense layout
+      # lane_reduce handles: it needs the column bits of an element (0-3) either all reduced or all kept. With power-of-two sizes,
+      # reduced lanes innermost and at least 16 elements own bits 0-3 entirely (all reduced); fewer than 16 reduced lanes go
+      # outermost, so the kept lanes own the low bits, which covers bits 0-3 whenever the kept lanes hold 16 or more elements. Only
+      # a reduction where both the kept and the reduced lanes hold fewer than 16 elements is left, and lane_reduce refuses it.
       need = set(lay.lanes) | set(lane_r)
       cands = [Layout(lanes_of(v)) for v in u.src[0].toposort() if v.op is Ops.INDEX and set(lanes_of(v)) == need]
       kept = tuple(r for r in lay.lanes if r not in lane_r)
@@ -181,24 +184,35 @@ def vector_program(st:UOp, dst, lanes_of, iota_row:int|None, tile_stride:dict[UO
     kept_cols = {b for r in kept for b in range(bits[r][0], sum(bits[r])) if b < 4}
     if kept_cols and kept_cols != col_bits | set(range(4)) & {b for b in range(4) if (1 << b) < lay.n}:
       raise NotImplementedError(f"TT SFPU reduction over part of a row: {lay.sizes}")
-    if lay.n % 64: X = [(iota(f) < _i(lay.n)).where(x, ident) for f,x in enumerate(X)]  # lanes past the layout hold stale Dst
+    # lanes past the layout hold stale Dst
+    X = [select({L for L in range(32) if element(f, L) < lay.n}, x, ident) for f,x in enumerate(X)]
     if not kept_cols:  # every column reduced: combine the parities, then the 8 lanes of each row
       X = [v for g in range(len(X)//2) for v in [lanes8(X[2*g].alu(op, X[2*g+1]))]*2]
-    def key(e:UOp) -> UOp:  # the output element an input element contributes to
+    def key(e:UOp) -> UOp:  # the output element an input element contributes to (all sizes are powers of two)
       k = _i(0)
       for r in kept:
         lo, w = bits[r]
-        k = k + (((e >> _i(lo)) & _i((1 << w)-1)) * _i(out.strides[r]) if w else _i(0))
+        if w: k = k + (((e >> _i(lo)) & _i((1 << w)-1)) << _i(out.strides[r].bit_length()-1))
       return k
     if not kept: return [lanes8(fold([rows4(fold(X[p::2])) for p in (0, 1)]))]*2 if kept_cols else [rows4(fold(X[::2]))]*2
-    # Each output row q gathers, per column, from the input rows whose kept bits are its element (a masked ROWS4).
+    # Each output row q gathers, per column, from the input rows whose kept bits are its element (a masked ROWS4): only the input
+    # footprints holding one of the row's elements take part.
+    def key_of(e:int) -> int: return sum((e >> bits[r][0] & ((1 << bits[r][1])-1)) * out.strides[r] for r in kept)
+    keys = [{key_of(element(g, L)) for L in range(32) if element(g, L) < lay.n} for g in range(len(X))]
     res = []
     for f in range(footprints(out.n)):
       e_out = iota(f) & _i(~0x30)
-      srcs = [g for g in range(len(X)) if g % 2 == (f % 2 if kept_cols else 0)]  # reduced columns left both parities equal
-      t = [rows4(fold([key(iota(g)).eq(e_out + _i(16*q)).where(X[g], ident) for g in srcs])) for q in range(4)]
-      row = (iota(f) >> _i(4)) & _i(3)
-      res.append(row.eq(_i(0)).where(t[0], row.eq(_i(1)).where(t[1], row.eq(_i(2)).where(t[2], t[3]))))
+      def srcs_of(q:int) -> list[int]:
+        want = {element(f, 8*q + c) for c in range(8)}
+        # reduced columns left both parities equal
+        return [g for g in range(len(X)) if g % 2 == (f % 2 if kept_cols else 0) and keys[g] & want] or [f % 2]
+      # the input rows of an output row: where the key equals its element (the XOR is zero), else the identity
+      def gather_row(q:int) -> UOp:
+        return rows4(fold([UOp.ins(SFPUOps.WHERE, (key(iota(g)) ^ (e_out + _i(16*q)), _op_src(ident), X[g]), dt) for g in srcs_of(q)]))
+      rows = [q for q in range(4) if element(f, 8*q) < out.n]  # output rows past the layout are don't-care
+      v = gather_row(rows[0])
+      for q in rows[1:]: v = select(set(range(8*q, 8*q+8)), gather_row(q), v)
+      res.append(v)
     return res
 
   dest = st.src[0]

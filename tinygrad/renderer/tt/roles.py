@@ -4,7 +4,7 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.helpers import ceildiv, getenv, prod, round_up
+from tinygrad.helpers import ceildiv, prod, round_up
 from tinygrad.uop.ops import AxisType, GroupOp, Ops, StageOpts, UOp, graph_rewrite, identity_element
 from tinygrad.renderer.tt.isa import ins, immediate
 from tinygrad.renderer.tt.dst import alloc_dst, config
@@ -344,7 +344,6 @@ def riscv_work(prog:UOp) -> int:
 # **** values of an SFPU program: Dst tiles, lane coordinates and per-step scalars ****
 
 IOTA = "iota"  # the Dst key of the lane index tile
-CAPTURE: list|None = None  # debugging: lower_roles appends (store, vector program, Dst layout, operand lanes) here
 
 def value_ranges(expr:UOp) -> set[UOp]:
   """The RANGEs a STORE uses as data (not only to address its INDEXes)."""
@@ -407,6 +406,12 @@ def iota_words(row:int, footprints:int) -> list[UOp]:
              ins(tensix.SFPSTORE, lreg=0, format=tensix.SfpuFormat.INT32, addr=row+2*f)]
   return [ins(tensix.SETC16,word=cfg.THREAD.dst_offset.word,value=0), ins(tensix.SETRWC,mask=15), *fix_sfpu_hazards(body),
           ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.SFPU)]
+
+def check_dst_rows(words:list[UOp]) -> None:
+  """32-bit SFPLOAD/SFPSTORE address 512 Dst rows; spills past them would wrap onto live values."""
+  wide = (tensix.SfpuFormat.FP32, tensix.SfpuFormat.INT32, tensix.SfpuFormat.DEFAULT)
+  if any((c:=w.body.arg.code).op.name in ("SFPLOAD","SFPSTORE") and c.field("format") in wide and c.field("addr") >= 512 for w in words):
+    raise MemoryError("TT SFPU program spills past the end of Dst")
 
 def emit_roles(sink, schedule, l1, setup, step):
   """Every RISC advances the same flat output-major loop. Instruction selection only supplies the role's work at one step."""
@@ -490,10 +495,7 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
                                                                     r.axis_type in (AxisType.UPCAST, AxisType.WEAK)})
       prog, nfp = vector_program(st.replace(src=(st.src[0],expr)), dst, data_lanes, dst.row(IOTA), tile_stride)
       programs[st] = (*build_sfpu_program(compile_sfpu_dag(prog,spill_base_row=spill,spill_rows=2),1), 1)
-      if CAPTURE is not None: CAPTURE.append((st, programs[st], dst, {v.buf_uop:data_lanes(v) for v in value_indices(st.src[1])}, prog))
-      if getenv("TT_SFPU_STATS"):
-        from collections import Counter
-        print("vector program", len(programs[st][1]), "words:", Counter(w.body.arg.code.op.name for w in programs[st][1]).most_common(12))
+      check_dst_rows(programs[st][1])
       continue
     # Byte pairs combine both column parities of a footprint group: then each step evaluates a group, not a footprint.
     out_buf = st.src[0].buf_uop
@@ -512,8 +514,6 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
       continue
     output = dst_store(evaluate(0),dst.buffer(out_buf,faces))
     programs[st] = (*build_sfpu_program(compile_sfpu_dag(output.sink(),spill_base_row=spill,spill_rows=2),2*ceildiv(n,64)), 2*ceildiv(n,64))
-    if getenv("TT_SFPU_STATS") >= 2:
-      for w in [*programs[st][0], *programs[st][1]][:getenv("TT_SFPU_STATS")]: print(w.body.arg.code)
   periods = {op.node:op.period for ops in schedule.programs.values() for op in ops if op.op=="publish"}
   # outputs of one format share a pack configuration, set once; otherwise each pack sets its own
   pack_formats = {(st.src[0].buf_uop.dtype, dst.dtypes[st.src[1].buf_uop]) for st in stores["trisc2"]}
@@ -543,7 +543,8 @@ def lower_roles(sink:UOp) -> tuple[dict[str, UOp], int]:
         local = dest if role=="brisc" else expr
         # Resident (WEAK) axes of a window are whole tiles it holds at once: move each at its place in the L1 slot.
         resident = tuple(sorted((r for r in idxs[buf].ranges if r.axis_type is AxisType.WEAK), key=lambda r:r.axis_id))
-        # An address that reads data (a gather's indices) reads it from the L1 window this RISC filled earlier in the step.
+        # An address that reads data (a gather's indices) reads it from the L1 window this RISC filled earlier in the step. RISC-bound:
+        # one load and one small DMA per lane, acceptable only for the fringe case of data-dependent addressing.
         def l1_read(u:UOp) -> UOp:
           b, o = u.buf_uop, u.src[1].get_idx()
           pos = o.substitute({r:r.const_like(0) for r in axes[b]})

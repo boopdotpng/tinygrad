@@ -428,11 +428,11 @@ class TestTTStages(unittest.TestCase):
           eval_uop_sink(ast, inputs, {}, role_seed=seed)
           np.testing.assert_array_equal(unpack_tiled(out,tls[2],(m,n)), expected)
         programs, _ = lower_roles(ast)
-        fills = [u for u in programs["brisc"].toposort() if u.op is Ops.CALL and u.body.arg.code is RVOps.CALL_KAPI
-                 and u.src[1].vmin == u.src[1].vmax == hw.KAPI_STREAM_FILL]
-        self.assertGreaterEqual(len(fills), 1 if m == 1 else 2)
-        # A window is filled by whole strided rows, never tile by tile: the RISC work stays far below one instruction per element.
-        self.assertLessEqual(len(fills), 4)
+        reads = [u for u in programs["brisc"].toposort() if u.op is Ops.CALL and u.body.arg.code is RVOps.CALL_KAPI
+                 and u.src[1].vmin == u.src[1].vmax == hw.KAPI_DMA]
+        self.assertGreaterEqual(len(reads), 1)
+        # A slab is read by whole strided rows, never tile by tile: the RISC work stays far below one instruction per element.
+        self.assertLessEqual(len(reads), 4)
         self.assertLess(max(map(riscv_work, programs.values())), m*k+k*n)
         with patch("tinygrad.renderer.tt.MAX_RISCV_WORK", 100), self.assertRaises(KernelBudget): lower_roles(ast)
 

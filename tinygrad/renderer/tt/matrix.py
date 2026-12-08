@@ -1,15 +1,29 @@
-"""Instruction selection for the register update Dst += reduce(SrcB * SrcA, k_lane)."""
+"""Instruction selection for out = epilogue(reduce(SrcB * SrcA, k)) on a core grid, K slabs outermost.
+
+A core owns an output window: its M and N block loops. Every K slab passes through the window once, so every input byte is read once
+per core. BRISC brings the slab's A rows (SrcB), NCRISC its B columns (SrcA). When the cores along a grid axis share an operand,
+one of them in rotation reads the slab from DRAM into its slot and multicasts it to the others, and each core returns a credit to
+the next writer of a slot once it has unpacked what the slot held. TRISC0 unpacks one face pair per K face, TRISC1 multiplies into
+one Dst half per output block while TRISC2 packs the other: the FP32 partial is added to L1 by the packer, and in the last slab
+TRISC0 first unpacks the partial back into Dst, so the block leaves through the packer in the output format."""
 from __future__ import annotations
-from tinygrad.dtype import dtypes
-from tinygrad.helpers import ceildiv, prod
+import itertools, math
+from tinygrad.dtype import AddrSpace, dtypes
+from tinygrad.helpers import ceildiv, prod, round_up
 from tinygrad.renderer.tt import roles as tt
 from tinygrad.renderer.tt.dst import config
-from tinygrad.renderer.tt.isa import ins
+from tinygrad.renderer.tt.isa import ins, immediate
 from tinygrad.renderer.tt.sfpu import SFPUOps, build_sfpu_program, compile_sfpu_dag
 from tinygrad.renderer.tt.lower import grid_axes
-from tinygrad.renderer.tt.rv32 import _cc
+from tinygrad.renderer.tt.rv32 import S0, _cc
 from tinygrad.runtime.autogen.tt import cfg, hw, tensix
 from tinygrad.uop.ops import AxisType, Ops, UOp
+
+SLOTS = 3        # slab buffers per operand, at most
+TID = 4          # NoC transaction id of a slab's reads (0..3 belong to the firmware)
+SEM = 1          # math -> pack: Dst halves holding a finished block
+MAX_BURST = 0x4000
+GRID_ROWS, WORKER_X_GAP = 10, 7   # logical worker columns 7 and up sit two NoC columns further right
 
 def fidelity_phases(a, b):
   """Phases 0..2 multiply everything but low(SrcA)*low(SrcB). For 16-bit floats that product is below the result's last bit."""
@@ -23,9 +37,41 @@ def _unpack_config(unit, n, dt, z_dim=1):
             up.context_out_fmt[0](src_fmt),up.disable_zero_compress[0](1),up.unpack_to_dst[0](0)]
   if unit == 0: fields += [up.add_dst_addr_cntr(1),up.tile_x_dim[0](n),up.dst_addr[0](64),cfg.MATH.srca_fmt(src_fmt)]
   else: fields.append(cfg.MATH.srcb_fmt(src_fmt))
-  return config(*fields, pre_stall=(tensix.Stall.SYNC,(tensix.Wait.UNPACK0,tensix.Wait.UNPACK1)[unit]))
+  words = [config(*fields, pre_stall=(tensix.Stall.SYNC,(tensix.Wait.UNPACK0,tensix.Wait.UNPACK1)[unit]))]
+  return words + [config(cfg.THREAD.srca_override_addr(1))] if unit == 0 else words
 
-def emit_matrix(sink,schedule):
+def _dst_unpack_config(row):
+  """Unpacker 0 writes FP32 faces from L1 straight into Dst row `row` (Dst32b rows), one face per UNPACR."""
+  up, fp = cfg.UNPACK[0], cfg.DataFormat.FLOAT32
+  return [config(up.in_fmt(fp),up.out_fmt(fp),up.x_dim(256),up.y_dim(1),up.z_dim(4),up.override_fmt(1),up.transpose(0),up.lf8_e4m3(0),
+                up.row_stride(64),up.face_stride(1024),up.context_in_fmt[0](fp),up.context_out_fmt[0](fp),up.disable_zero_compress[0](1),
+                up.unpack_to_dst[0](1),up.add_dst_addr_cntr(1),up.tile_x_dim[0](256),up.dst_addr[0](64+row*16),
+                pre_stall=(tensix.Stall.SYNC,tensix.Wait.UNPACK0)), config(cfg.THREAD.srca_override_addr(0))]
+
+def _imm_word(factory, value:UOp, **fields) -> UOp: return immediate(ins(factory, **fields)) | value
+
+class Group:
+  """The cores along one grid axis that share an operand: their count, this core's position, and NoC0 coordinates."""
+  def __init__(self, grid:tuple[UOp, ...], missing:UOp):
+    own = tt._lw_abs(hw.CORE_NOC)
+    self.row_base, self.col_base = own & _cc(~63), own & _cc(63)
+    if len(grid) == 2 and missing is grid[0]:   # one grid row: x varies
+      self.along_x, self.members, self.me = True, _cc(int(missing.vmax)+1), missing.replace(op=Ops.SPECIAL, arg="gidx0")
+    else:                                       # one grid column: y varies (a 1D grid runs down its columns of GRID_ROWS)
+      self.along_x = False
+      if len(grid) == 2: self.members, self.me = _cc(int(missing.vmax)+1), missing.replace(op=Ops.SPECIAL, arg="gidx1")
+      else:
+        total = int(missing.vmax)+1
+        self.members = (_cc(total)-tt._lw_abs(hw.CORE_X)*GRID_ROWS).minimum(_cc(GRID_ROWS)) if total > GRID_ROWS else _cc(total)
+        self.me = tt._lw_abs(hw.CORE_Y)
+  def coord(self, i:UOp) -> UOp:
+    if self.along_x: return self.row_base | (i + 1 + (i >= WORKER_X_GAP).cast(dtypes.int32)*2)
+    return self.col_base | ((i + 2) << _cc(6))
+  def rect(self, niu:int) -> UOp:
+    start, end = self.coord(_cc(0)), self.coord(self.members - 1)
+    return (start << _cc(12)) | end if niu == 0 else (end << _cc(12)) | start
+
+def emit_matrix(sink, schedule):
   stores = {role:[op.node for op in ops if op.op == "store"] for role,ops in schedule.programs.items()}
   inputs = {st.src[0].buf_uop:st.src[1] for st in stores["brisc"]}
   regs = {st.src[0].buf_uop.arg.name:st.src[1].buf_uop for st in stores["trisc0"]}
@@ -46,39 +92,66 @@ def emit_matrix(sink,schedule):
     if len(rs)>1: raise NotImplementedError("matrix window has multiple ranges along a face dimension")
     return next(iter(rs),None)
   ml,nl = axis(al),axis(bl)
-  def weak(idx): return {r for r in idx.ranges if r.axis_type is AxisType.WEAK}
-  aw,bw = weak(inputs[a]),weak(inputs[b])
+  def ranges_of(idx, t): return {r for r in idx.ranges if r.axis_type is t}
+  aw,bw = ranges_of(inputs[a], AxisType.WEAK),ranges_of(inputs[b], AxisType.WEAK)
   mr,nr,kr = map(axis,(aw-bw,bw-aw,aw&bw))
+  la,lb = ranges_of(inputs[a], AxisType.LOOP),ranges_of(inputs[b], AxisType.LOOP)
+  mloop,nloop,kloop = map(axis,(la-lb,lb-la,la&lb))
   def extent(r): return int(r.vmax)+1 if r is not None else 1
   rm,rn,rk,rows,cols = map(extent,(mr,nr,kr,ml,nl))
+  nM,nN,nS = map(extent,(mloop,nloop,kloop))
   if extent(kl)!=16 or cols!=16 or rows not in (1,2,4,8,16): raise NotImplementedError(f"matrix face {rows}x{extent(kl)}x{cols}")
-  l1 = tt.L1Plan()
-  idxs = {**inputs,out:write.src[0]}
-  # PACR emits at least four rows. Successive short tiles overwrite the preceding tile's padding.
-  rings = {x:l1.ring((x.max_numel() + (max(0,4-rows)*16 if x is out else 0))*x.dtype.itemsize) for x in idxs}
+  nB, Mw, Nw = nM*nN, nM*rm, nN*rn
+  # With one block per window the accumulator stays in Dst across slabs; otherwise each slab adds an FP32 partial to L1.
+  resident = nB == 1
+  sa, sb, so = a.dtype.itemsize, b.dtype.itemsize, out.dtype.itemsize
+  face_a, face_b, face_o = rows*16*sa, 256*sb, rows*16*so
+  block_faces = rm*rn
+
+  # ---- the epilogue (SFPU program on the finished block) ----
   acc = update.src[0].buf_uop
-  # A Src bank holds four faces: every product of two banks runs between one pair of handoffs.
-  def banks(n): return [range(i,min(i+4,n)) for i in range(0,n,4)]
-  mgroups, ngroups, halves = banks(rm) if rows==16 else [range(m,m+1) for m in range(rm)], banks(rn), ceildiv(rows,8)
-  dst_tile = UOp.placeholder((256,),dtypes.float,0,tt.AddrSpace.REG,name="dst")
+  dst_tile = UOp.placeholder((256,),dtypes.float,0,AddrSpace.REG,name="dst")
   values = {acc:UOp.ins(SFPUOps.LOAD,(dst_tile,),dtypes.float)}
   for st in epi:
     expr = st.src[1]
     values[st.src[0].buf_uop] = expr.substitute({v:values[v.buf_uop] for v in tt.value_indices(expr)})
-  # A final narrowing is performed by the packer itself.
   val = values[pack.src[1].buf_uop]
-  if val.op is Ops.CAST and val.dtype is out.dtype: val = val.src[0]
-  footprints = rm*rn*8
+  if val.op is Ops.CAST and val.dtype is out.dtype: val = val.src[0]   # the packer narrows
   pre,body,nops = ([],[],0) if val is values[acc] else build_sfpu_program(
-    compile_sfpu_dag(UOp.ins(SFPUOps.STORE,(val,dst_tile),dtypes.void).sink(),spill_base_row=256),footprints)
-  math_done, dst_free = l1.control(4), l1.control(4)
+    compile_sfpu_dag(UOp.ins(SFPUOps.STORE,(val,dst_tile),dtypes.void).sink(),spill_base_row=256),block_faces*8)
+  # The epilogue spills into Dst rows 256 and up, the second half.
+  halves = 1 if body else 2
+
+  # ---- L1: slab slots, the partials, the output ring; control words ----
+  l1 = tt.L1Plan()
+  slot_a, slot_b = round_up(Mw*rk*face_a, 64), round_up(rk*Nw*face_b, 64)
+  part_bytes = 0 if resident or nS == 1 else nB*block_faces*1024
+  # PACR emits at least four rows. Successive short tiles overwrite the preceding tile's padding.
+  out_slot = round_up(block_faces*face_o + max(0,4-rows)*16*so, 64)
+  free = hw.L1_SIZE - tt.SCRATCH_BYTES - l1.data - part_bytes - tt.RING_DEPTH*out_slot
+  nslot = min(SLOTS, nS, free // (slot_a + slot_b)) if nS > 1 else 1
+  if nslot < min(2, nS): raise MemoryError(f"TT matmul window needs {part_bytes + 2*(slot_a+slot_b)} bytes of worker L1")
+  def alloc(n):
+    addr, l1.data = l1.data, l1.data + n
+    return addr
+  bufs = {a:alloc(nslot*slot_a), b:alloc(nslot*slot_b)}
+  slot_bytes = {a:slot_a, b:slot_b}
+  part, oring = alloc(part_bytes), alloc(tt.RING_DEPTH*out_slot)
+  def words(n): return [l1.control(16) for _ in range(n)]
+  flag, cred, need = {x:words(nslot) for x in (a,b)}, {x:words(nslot) for x in (a,b)}, {x:words(nslot) for x in (a,b)}
+  consumed, packed, loaded, out_wr, out_rd = words(5)
+
+  # ---- windows: the axes of a slab of each operand (rows outer) and of an output block, in L1 order ----
   grid = grid_axes(sink)
-  windows = {x:((mr,kr),(ml,kl)) if x is a else ((kr,nr),(kl,nl)) if x is b else ((mr,nr),(ml,nl)) for x in idxs}
+  specials = {r:r.replace(op=Ops.SPECIAL,arg=f"gidx{i}") for i,r in enumerate(grid)}
+  idxs = {**inputs,out:write.src[0]}
+  windows = {a:((mloop,mr,kr),(ml,kl)), b:((kr,nloop,nr),(kl,nl)), out:((mr,nr),(ml,nl))}
+  def win_axes(x): return tuple(r for group in windows[x] for r in group if r is not None)
   def clauses(x): return [c for c in idxs[x].src[1].get_valid().split_uop(Ops.AND) if not c.vmin]
   def rows_of(x):
     """A window whose faces are evenly strided in DRAM: (outer axes, contiguous elements, the clauses to enforce).
     The last outer axis is the row. An input lane the output never stores may hold anything, so only other clauses need zeros."""
-    off, axes = idxs[x].src[1].get_idx(), tuple(r for group in windows[x] for r in group if r is not None)
+    off, axes = idxs[x].src[1].get_idx(), win_axes(x)
     lanes = tuple(r for r in windows[x][1] if r is not None)
     coef = tt.affine_strides(off,axes)
     if coef is None or off.vmin < 0: return None
@@ -95,144 +168,272 @@ def emit_matrix(sink,schedule):
       if x is out and any(held[r] for i,r in enumerate(axes) if i not in (n-1,n)): return None
     return axes[:n], run, care
   rows_at = {x:rows_of(x) for x in idxs}
-  streams = {x:l1.control(64) for x,idx in inputs.items() if any(r not in idx.ranges for r in grid)}
-  periods = {op.node:op.period for ops in schedule.programs.values() for op in ops if op.op=="publish"}
-  acc_span = next(op.period for op in schedule.programs["trisc1"] if op.op=="store" and op.node is init)
-  def setup(role,p):
-    def seq(*words): p(tt._seq(list(words),p.dep))
-    if role in ("brisc","ncrisc"): p(tt._kapi(hw.KAPI_NOC_INIT,(_cc(int(role=="ncrisc")),),p.dep))
-    if role=="trisc0":
-      # Unpacker 1 reads face W*z_dim+Z: W walks M across the K tiles of the window.
-      seq(_unpack_config(0,256*len(ngroups[0]),b.dtype),_unpack_config(1,rows*16,a.dtype,rk),
-          config(cfg.THREAD.srca_override_addr(1)),ins(tensix.SETADCXX,counters=2,x_end=rows*16-1))
-    if role=="trisc1":
-      mod=cfg.ADDR_MOD
-      seq(config(cfg.MATH.fp32_dst_acc(1),cfg.MATH.sfpu_fp32_acc(1),cfg.MATH.dst_fmt(cfg.DataFormat.FLOAT32)),config(cfg.THREAD.dst_offset(0)),
-          config(mod[2].srcb_incr(8),mod[3].srca_incr(16),mod[3].srcb_clear(1),
-                 mod[4].srca_clear(1),mod[4].srcb_clear(1),mod[4].fidelity_incr(1),
-                 mod[5].srca_clear(1),mod[5].srcb_clear(1),mod[5].fidelity_clear(1)))
-    if role=="trisc2": seq(*tt._pack_config(out.dtype))
-  def step(role,p,flat,subs):
-    loop, gate = p.loop, p.gate
-    def seq(*words): p(tt._seq(list(words),p.dep))
-    def addr(x):
-      ring = rings[x]
-      return _cc(ring.addr)+(flat//periods[x] & (tt.RING_DEPTH-1))*ring.slot_bytes
-    def transfer(x):
-      idx = idxs[x]
-      weak_axes,lanes = windows[x]
-      na,nb = map(extent,weak_axes)
-      h,w = map(extent,lanes)
-      sz = x.dtype.itemsize
-      if rows_at[x] is not None:
-        outer,run,care = rows_at[x]
-        axes = tuple(r for group in windows[x] for r in group if r is not None)
-        off, coef = idx.src[1].get_idx(), tt.affine_strides(idx.src[1].get_idx(),axes)
-        base = off.substitute({r:r.const_like(0) for r in axes}).simplify().substitute(subs)
-        nrows, stride, end = extent(outer[-1]) if outer else 1, coef[outer[-1]]*sz if outer else 0, idx.src[0].storage_numel()*sz
-        def held(r):  # how many leading positions of axis r the output owns
-          origin = subs|{q:q.const_like(0) for q in axes}
-          return sum(prod(care).substitute(origin|{r:r.const_like(t)}).cast(dtypes.int32) for t in range(extent(r)))
-        def rows(t):
-          start = (base+sum((t//prod(map(extent,outer[i+1:-1]))%extent(r)).cast(r.dtype)*coef[r] for i,r in enumerate(outer[:-1])))*sz
-          loc = addr(x)+t*(nrows*run*sz)
-          def move(start,loc,rows,size): tt.move_rows(p,idx,start,loc,rows,size,stride,grid,streams.get(x),x is out)
-          if x is out:
-            if not care: return move(start,loc,nrows,run*sz)
-            # Only the rows the output owns, and only their tiles, are written.
-            head = axes[len(outer)]
-            size = held(head)*(run//extent(head)*sz)
-            return gate(size>0,lambda:move(start,loc,held(outer[-1]) if outer else 1,size))
-          if off.vmax < idx.src[0].storage_numel(): return move(start,loc,nrows,run*sz)
-          # Rows that begin inside the allocation are read. The last of them may end at its boundary.
-          inside = ((_cc(end)-start+(stride-1))//stride).maximum(_cc(0)).minimum(_cc(nrows)) if stride else (start<end).cast(dtypes.int32)
-          last = start+(inside-1)*stride
-          gate(inside>1,lambda:move(start,loc,inside-1,run*sz))
-          gate(inside>0,lambda:move(last,loc+(inside-1)*(run*sz),1,(_cc(end)-last).minimum(_cc(run*sz))))
-        loop(prod(map(extent,outer[:-1])),rows)
-        if x is out or not care: return
-        lanes_ = tuple(r for r in lanes if r is not None)
-        def mask_tile(t):
-          smap = dict(subs)
-          for r,v in zip(weak_axes,(t//nb,t%nb)):
-            if r is not None: smap[r]=v.cast(r.dtype)
-          def ok(coords): return prod(care).substitute(smap|coords)
-          corners = prod(ok(tt.lane_coords(lanes_,_cc(i))) for i in {0,w-1,(h-1)*w,h*w-1})
-          def zero(i): p(UOp.ins(tt._SW[sz],(addr(x)+(t*(h*w)+i)*sz,_cc(0),_cc(0),*tt._dep(p.dep)),dtypes.void))
-          def mask(i): gate(ok(tt.lane_coords(lanes_,i)).logical_not(),lambda:zero(i))
-          gate(corners.logical_not(),lambda:loop(h*w,mask))
-        return loop(na*nb,mask_tile)
+  groups = {}
+  for x in (a,b):
+    missing = [g for g in grid if g not in idxs[x].ranges]
+    if len(missing) > 1: raise NotImplementedError("TT matmul operand shared along two grid axes")
+    groups[x] = missing[0] if missing else None
+  phases = fidelity_phases(a.dtype,b.dtype)
+
+  def transfer(p, x, subs, loc, niu, write):
+    """Move the window of x (its free axes, the others fixed by subs) between L1 `loc` and DRAM. Reads complete at KAPI_DMA_WAIT."""
+    idx, sz = idxs[x], x.dtype.itemsize
+    axes = win_axes(x)
+    ext = S0+_cc(8*idx.src[0].arg.slot)
+    def dma(byte_off, l1, size):
+      p(tt._kapi(hw.KAPI_DMA,(byte_off,ext,l1,size,_cc(TID),_cc(int(write)),_cc(niu)),p.dep))
+    if rows_at[x] is None:
+      # Face by face through the generic mover, synchronously.
+      lanes = tuple(r for r in windows[x][1] if r is not None)
+      outer = tuple(r for r in windows[x][0] if r is not None)
+      face = prod(map(extent,lanes))*sz
       def tile(t):
-        smap = dict(subs)
-        for r,v in zip(weak_axes,(t//nb,t%nb)):
-          if r is not None: smap[r]=v.cast(r.dtype)
-        loc = addr(x)+t*(h*w*sz)
-        tt.move_tile(p,idx,tuple(r for r in lanes if r is not None),smap,loc,grid,streams.get(x),x is out)
-      loop(na*nb,tile)
-    if role in ("brisc","ncrisc"):
-      def emit(op,version):
-        x = op.node
-        if op.op=="store": transfer(out if role=="ncrisc" else x.src[0].buf_uop)
-        elif op.op=="reserve": p.wait_space(rings[x].rd,version)
-        elif op.op=="wait": p.wait_count(rings[x].wr,version+1)
-        else: p.publish(rings[x].rd if op.op=="release" else rings[x].wr,version+1)
-      p.issue(schedule.programs[role],flat,emit)
-    if role in ("trisc0","trisc1"):
-      if role=="trisc0":
-        for x in (a,b): p.wait_count(rings[x].wr,flat//periods[x]+1)
+        smap, div = dict(subs), 1
+        for r in reversed(outer):
+          smap[r] = (t//div % extent(r)).cast(r.dtype)
+          div *= extent(r)
+        tt.move_tile(p,idx,lanes,smap,loc+t*face,(),None,write)
+      return p.loop(prod(map(extent,outer)),tile)
+    outer,run,care = rows_at[x]
+    off, coef = idx.src[1].get_idx(), tt.affine_strides(idx.src[1].get_idx(),axes)
+    base = off.substitute({r:r.const_like(0) for r in axes}).simplify().substitute(subs)
+    nrows, stride, end = extent(outer[-1]) if outer else 1, coef[outer[-1]]*sz if outer else 0, idx.src[0].storage_numel()*sz
+    def held(r):  # how many leading positions of axis r the output owns
+      origin = subs|{q:q.const_like(0) for q in axes}
+      return sum(prod(care).substitute(origin|{r:r.const_like(t)}).cast(dtypes.int32) for t in range(extent(r)))
+    def move_rows(start, l1, n, size):
+      p.loop(n,lambda r:dma(start+r*stride,l1+r*size,size))
+    def rows(t):
+      start = (base+sum((t//prod(map(extent,outer[i+1:-1]))%extent(r)).cast(r.dtype)*coef[r] for i,r in enumerate(outer[:-1])))*sz
+      l1 = loc+t*(nrows*run*sz)
+      if write:
+        if not care: return move_rows(start,l1,nrows,_cc(run*sz))
+        # Only the rows the output owns, and only their tiles, are written.
+        head = axes[len(outer)]
+        size = held(head)*(run//extent(head)*sz)
+        return p.gate(size>0,lambda:move_rows(start,l1,held(outer[-1]) if outer else 1,size))
+      if off.vmax < idx.src[0].storage_numel(): return move_rows(start,l1,nrows,_cc(run*sz))
+      # Rows that begin inside the allocation are read. The last of them may end at its boundary.
+      inside = ((_cc(end)-start+(stride-1))//stride).maximum(_cc(0)).minimum(_cc(nrows)) if stride else (start<end).cast(dtypes.int32)
+      last = start+(inside-1)*stride
+      p.gate(inside>1,lambda:move_rows(start,l1,inside-1,_cc(run*sz)))
+      p.gate(inside>0,lambda:dma(last,l1+(inside-1)*(run*sz),(_cc(end)-last).minimum(_cc(run*sz))))
+    p.loop(prod(map(extent,outer[:-1])),rows)
+    p(tt._kapi(hw.KAPI_DMA_WAIT,(_cc(TID),_cc(int(write)),_cc(niu)),p.dep))
+    if write or not care: return
+    # Zero the lanes the contraction must not see (K padding).
+    lanes = tuple(r for r in windows[x][1] if r is not None)
+    faces = tuple(r for r in windows[x][0] if r is not None)
+    h,w = (extent(r) for r in windows[x][1])
+    def mask_face(t):
+      smap, div = dict(subs), 1
+      for r in reversed(faces):
+        smap[r] = (t//div % extent(r)).cast(r.dtype)
+        div *= extent(r)
+      def ok(coords): return prod(care).substitute(smap|coords)
+      corners = prod(ok(tt.lane_coords(lanes,_cc(i))) for i in {0,w-1,(h-1)*w,h*w-1})
+      def zero(i): p(UOp.ins(tt._SW[sz],(loc+(t*(h*w)+i)*sz,_cc(0),_cc(0),*tt._dep(p.dep)),dtypes.void))
+      def mask(i): p.gate(ok(tt.lane_coords(lanes,i)).logical_not(),lambda:zero(i))
+      p.gate(corners.logical_not(),lambda:p.loop(h*w,mask))
+    p.loop(prod(map(extent,faces)),mask_face)
+
+  # ---- the data movers: BRISC feeds A over NoC0, NCRISC feeds B over NoC1, then writes the output ----
+  def feed(p, x, niu):
+    g = groups[x]
+    grp = Group(grid, g) if g is not None else None
+    def slab(s):
+      q = s % nslot
+      loc = _cc(bufs[x]) + q*slot_bytes[x]
+      later = s >= nslot
+      # The slot is free here once this core unpacked the slab it held before.
+      p.gate(later,lambda:p.wait_count(consumed,s-nslot+1))
+      def fill():
+        transfer(p,x,specials|{kloop:s} if kloop is not None else specials,loc,niu,False)
+        if grp is not None:
+          rect = grp.rect(niu)
+          size = slot_bytes[x]
+          chunks = ceildiv(size,MAX_BURST)
+          for c in range(chunks):
+            n, final = min(MAX_BURST,size-c*MAX_BURST), c == chunks-1
+            # The flag rides the same route after the payload, so it lands last.
+            p(tt._kapi(hw.KAPI_MCAST,(rect,loc+c*MAX_BURST,loc+c*MAX_BURST,_cc(n),s+1 if final else _cc(0),
+                                      _cc(flag[x][0])+q*16 if final else _cc(0),_cc(0),_cc(niu)),p.dep))
+        for qq in range(nslot):
+          p.gate(q.eq(qq) if nslot > 1 else _cc(1),lambda qq=qq:p.publish(flag[x][qq],s+1))
+      if grp is None: return fill()
+      lead = (s % grp.members).eq(grp.me)
+      leader = grp.coord(s % grp.members)
+      def credit():
+        for qq in range(nslot):
+          p.gate(q.eq(qq) if nslot > 1 else _cc(1),
+                 lambda qq=qq:p(tt._kapi(hw.KAPI_ATOMIC,(_cc(cred[x][qq]),leader,_cc(1),_cc(niu)),p.dep)))
+      p.gate(lead.logical_not() & later,credit)
+      def own():
+        def wait_credits(qq):
+          total = tt._lw_abs(need[x][qq],p.dep) + grp.members - 1
+          p(tt._sw_abs(total,need[x][qq],p.dep))
+          p.wait_count(cred[x][qq],total)
+        for qq in range(nslot): p.gate(later & (q.eq(qq) if nslot > 1 else _cc(1)),lambda qq=qq:wait_credits(qq))
+        fill()
+      p.gate(lead,own)
+    p.loop(nS,slab)
+
+  def write_out(p):
+    def block(bw):
+      p.wait_count(out_wr,bw+1)
+      smap = dict(specials)
+      if mloop is not None: smap[mloop] = (bw//nN).cast(mloop.dtype)
+      if nloop is not None: smap[nloop] = (bw%nN).cast(nloop.dtype)
+      transfer(p,out,smap,_cc(oring)+(bw & (tt.RING_DEPTH-1))*out_slot,1,True)
+      p.publish(out_rd,bw+1)
+    p.loop(nB,block)
+
+  # ---- unpack: per K face, four A faces into SrcB (64 rows) and four B faces into SrcA (64 columns) ----
+  def banks(n): return [range(i,min(i+4,n)) for i in range(0,n,4)]
+  mgroups, ngroups, hrows = banks(rm) if rows==16 else [range(m,m+1) for m in range(rm)], banks(rn), ceildiv(rows,8)
+  def seq(p, *words): p(tt._seq(list(words),p.dep))
+  def unpack_config(p):
+    # Unpacker 1 reads face W*z_dim+Z: W walks M across the K faces of the slab.
+    seq(p,*_unpack_config(0,256*len(ngroups[0]),b.dtype),*_unpack_config(1,rows*16,a.dtype,rk),ins(tensix.SETADCXX,counters=2,x_end=rows*16-1))
+  def unpack_block(p, q, mb, nb):
+    base_a = _cc(bufs[a])+q*slot_a+mb*(rm*rk*face_a)
+    base_b = _cc(bufs[b])+q*slot_b+nb*(rn*face_b)
+    def k_step(k):
+      # Both unpackers start at this K face. Their address counters then walk its faces without the RISC.
+      p(tt._dma_reg(base_b+k*(Nw*face_b),4,p.dep))
+      p(tt._dma_reg(base_a+k*face_a,5,p.dep))
+      seq(p,ins(tensix.STALLWAIT,stall=tensix.Stall.CFG,wait=tensix.Wait.THCON|tensix.Wait.UNPACK0|tensix.Wait.UNPACK1),
+          ins(tensix.WRCFG,gpr=4,word=cfg.UNPACK[0].base_addr[0].word),ins(tensix.WRCFG,gpr=5,word=cfg.UNPACK[1].base_addr[0].word),
+          ins(tensix.NOP),ins(tensix.NOP),ins(tensix.SETADCZW,counters=3,mask=15),
+          ins(tensix.STALLWAIT,stall=tensix.Stall.UNPACK,wait=tensix.Wait.TRISC_CFG))
+      for ns in ngroups:
+        seq(p,ins(tensix.SETADCXX,counters=1,x_end=256*len(ns)-1),ins(tensix.UNPACR,unpacker=0,steps=1,per_ctx=1,set_dvalid=1,last=1))
+        for ms in mgroups:
+          seq(p,*[w for m in ms for w in (ins(tensix.UNPACR,unpacker=1,steps=0x10*(m!=ms[-1]),per_ctx=1,set_dvalid=int(m==ms[-1]),last=1),
+                                          ins(tensix.INCADCZW,counters=2,ch0_w=1))],ins(tensix.SETADCZW,counters=2,mask=4))
+        seq(p,ins(tensix.SETADCZW,counters=2,mask=15))
+    p.loop(rk,k_step)
+  def walk(p, block, begin=None, end=None):
+    """Every slab and every block of the window in order: block(s, bw, half, first, last), with the Dst half a constant.
+    Slab 0 is first and slab nS-1 last. A block's half alternates with its global index s*nB+bw."""
+    def one_slab(s, parity, first, last):
+      if begin is not None: begin(s, first, last)
+      if halves == 1: p.loop(nB,lambda bw:block(s,bw,0,first,last))
       else:
-        def zero():
-          p.wait_count(dst_free,flat//acc_span)
-          seq(ins(tensix.ZEROACC,mode=2,fp32=1))
-        gate((flat%acc_span).eq(0),zero)
-      def k_step(k):
-        if role=="trisc0":
-          # Both unpackers start at this K tile. Their address counters then walk its faces without the RISC.
-          p(tt._dma_reg(addr(b)+k*(rn*256*b.dtype.itemsize),4,p.dep))
-          p(tt._dma_reg(addr(a)+k*(rows*16*a.dtype.itemsize),5,p.dep))
-          seq(ins(tensix.STALLWAIT,stall=tensix.Stall.CFG,wait=tensix.Wait.THCON|tensix.Wait.UNPACK0|tensix.Wait.UNPACK1),
-              ins(tensix.WRCFG,gpr=4,word=cfg.UNPACK[0].base_addr[0].word),ins(tensix.WRCFG,gpr=5,word=cfg.UNPACK[1].base_addr[0].word),
-              ins(tensix.NOP),ins(tensix.NOP),ins(tensix.SETADCZW,counters=3,mask=15),
-              ins(tensix.STALLWAIT,stall=tensix.Stall.UNPACK,wait=tensix.Wait.TRISC_CFG))
-        for ns in ngroups:
-          if role=="trisc0":
-            seq(ins(tensix.SETADCXX,counters=1,x_end=256*len(ns)-1),ins(tensix.UNPACR,unpacker=0,steps=1,per_ctx=1,set_dvalid=1,last=1))
-          for ms in mgroups:
-            if role=="trisc0":
-              seq(*[w for m in ms for w in (ins(tensix.UNPACR,unpacker=1,steps=0x10*(m!=ms[-1]),per_ctx=1,set_dvalid=int(m==ms[-1]),last=1),
-                                             ins(tensix.INCADCZW,counters=2,ch0_w=1))],ins(tensix.SETADCZW,counters=2,mask=4))
-            else:
-              # Fidelity phases are outermost, so successive MVMULs accumulate into different Dst blocks.
-              phases = fidelity_phases(a.dtype,b.dtype)
-              seq(*[ins(tensix.MVMUL,dst=16*(m*rn+n)+8*h,addr_mod=2 if (m,h)!=(ms[-1],halves-1) else 3 if n!=ns[-1] else 4+(ph==phases-1))
-                    for ph in range(phases) for n in ns for m in ms for h in range(halves)],ins(tensix.CLEARDVALID,release=2))
-          seq(ins(tensix.SETADCZW,counters=2,mask=15) if role=="trisc0" else ins(tensix.CLEARDVALID,release=1))
-      loop(rk,k_step)
-      if role=="trisc0":
-        seq(ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.UNPACK0|tensix.Wait.UNPACK1))
-        p(tt._consume(tt._lw_abs(hw.PC_BUF+4,p.dep)))
-        for x in (a,b): gate((flat%periods[x]).eq(periods[x]-1),lambda:p.publish(rings[x].rd,flat//periods[x]+1))
+        def pair(j):
+          block(s,2*j,parity,first,last)
+          block(s,2*j+1,1-parity,first,last)
+        p.loop(nB//2,pair)
+        if nB % 2: block(s,_cc(nB-1),parity,first,last)
+      if end is not None: end(s, first, last)
+    def run(s0, count, first, last):
+      if count <= 0: return
+      if halves == 1 or nB % 2 == 0: return p.loop(count,lambda r:one_slab(s0+r if count > 1 else _cc(s0),0,first,last))
+      p.loop(count//2,lambda r:(one_slab(s0+2*r,s0 & 1,first,last),one_slab(s0+2*r+1,1-(s0 & 1),first,last)))
+      if count % 2: one_slab(_cc(s0+count-1),(s0+count-1) & 1,first,last)
+    if nS == 1: return run(0,1,True,True)
+    run(0,1,True,False)
+    run(1,nS-2,False,False)
+    run(nS-1,1,False,True)
+
+  def preload(p, bw, blk, half):
+    """The block's FP32 partial back into its Dst half, once every earlier block is packed (two writers into Dst at once lose bits)."""
+    p.wait_count(packed,blk)
+    src = _cc(part)+bw*(block_faces*1024)
+    # The first unpack to Dst after unpacks to SrcA has been seen to miss its rows, so tile 0 goes twice.
+    for t in (0,*range(ceildiv(block_faces,4))):
+      p(tt._dma_reg(src+t*4096,4,p.dep))
+      seq(p,*_dst_unpack_config(half*256+64*t),
+          ins(tensix.STALLWAIT,stall=tensix.Stall.CFG,wait=tensix.Wait.THCON|tensix.Wait.UNPACK0),
+          ins(tensix.WRCFG,gpr=4,word=cfg.UNPACK[0].base_addr[0].word),ins(tensix.NOP),ins(tensix.NOP),
+          ins(tensix.SETADCXX,counters=1,x_end=255),ins(tensix.SETADCZW,counters=1,mask=15),
+          ins(tensix.STALLWAIT,stall=tensix.Stall.UNPACK,wait=tensix.Wait.TRISC_CFG),
+          *[ins(tensix.UNPACR,unpacker=0,steps=0x11,per_ctx=1,last=1) for _ in range(min(4,block_faces-4*t))])
+    seq(p,ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.UNPACK0))
+    p(tt._consume(tt._lw_abs(hw.PC_BUF+4,p.dep)))
+    unpack_config(p)
+    p.publish(loaded,blk+1)
+
+  def trisc0(p):
+    unpack_config(p)
+    def begin(s, first, last):
+      q = s % nslot
+      for x in (a,b):
+        for qq in range(nslot): p.gate(q.eq(qq) if nslot > 1 else _cc(1),lambda qq=qq,x=x:p.wait_count(flag[x][qq],s+1))
+    def block(s, bw, half, first, last):
+      if last and part_bytes: preload(p,bw,s*nB+bw,half)
+      unpack_block(p,s % nslot,bw//nN,bw%nN)
+    def end(s, first, last):
+      seq(p,ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.UNPACK0|tensix.Wait.UNPACK1))
+      p(tt._consume(tt._lw_abs(hw.PC_BUF+4,p.dep)))
+      p.publish(consumed,s+1)
+    walk(p,block,begin,end)
+
+  # ---- math: one Dst half per block, the packer frees it ----
+  def trisc1(p):
+    mod = cfg.ADDR_MOD
+    seq(p,config(cfg.MATH.fp32_dst_acc(1),cfg.MATH.sfpu_fp32_acc(1),cfg.MATH.dst_fmt(cfg.DataFormat.FLOAT32)),config(cfg.THREAD.dst_offset(0)),
+        config(mod[2].srcb_incr(8),mod[3].srca_incr(16),mod[3].srcb_clear(1),mod[4].srca_clear(1),mod[4].srcb_clear(1),mod[4].fidelity_incr(1),
+               mod[5].srca_clear(1),mod[5].srcb_clear(1),mod[5].fidelity_clear(1)),
+        ins(tensix.SEMINIT,max=halves,init=0,sems=1<<SEM))
+    def mvmuls(k):
+      for ns in ngroups:
+        for ms in mgroups:
+          # Fidelity phases are outermost, so successive MVMULs accumulate into different Dst blocks.
+          seq(p,*[ins(tensix.MVMUL,dst=16*(m*rn+n)+8*h,addr_mod=2 if (m,h)!=(ms[-1],hrows-1) else 3 if n!=ns[-1] else 4+(ph==phases-1))
+                  for ph in range(phases) for n in ns for m in ms for h in range(hrows)],ins(tensix.CLEARDVALID,release=2))
+        seq(p,ins(tensix.CLEARDVALID,release=1))
+    def block(s, bw, half, first, last):
+      if not resident or first:
+        seq(p,ins(tensix.SEMWAIT,stall=tensix.Stall.MATH|tensix.Stall.SYNC,sems=1<<SEM,cond=tensix.SemWait.STALL_ON_MAX),
+            config(cfg.THREAD.dst_offset(half*256)))
+      if last and part_bytes: p.wait_count(loaded,s*nB+bw+1)
+      elif first or not resident: seq(p,ins(tensix.ZEROACC,mode=2,fp32=1,where=half))
+      seq(p,ins(tensix.SETRWC,mask=15))
+      p.loop(rk,mvmuls)
+      if not resident or last:
+        seq(p,ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.MATH))
+        if last and body:
+          seq(p,ins(tensix.SETRWC,mask=15),*pre)
+          p.loop(block_faces*8,lambda _:seq(p,*body[:-1],ins(tensix.STALLWAIT,stall=tensix.Stall.MATH,wait=tensix.Wait.SFPU),body[-1]))
+          seq(p,*[ins(tensix.SFPNOP)]*nops,ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.SFPU))
+        seq(p,ins(tensix.SEMPOST,sems=1<<SEM))
+    walk(p,block)
+
+  # ---- pack: partials (FP32, added to L1 after the first slab), then the output ----
+  def trisc2(p):
+    def begin(s, first, last):
+      if first or last: seq(p,*tt._pack_config(out.dtype if last else dtypes.float))
+    def block(s, bw, half, first, last):
+      if resident and not last: return
+      blk = s*nB+bw
+      seq(p,ins(tensix.SEMWAIT,stall=tensix.Stall.PACK|tensix.Stall.SYNC,sems=1<<SEM,cond=tensix.SemWait.STALL_ON_ZERO))
+      if last:
+        p.wait_space(out_rd,bw)
+        dst = _cc(oring)+(bw & (tt.RING_DEPTH-1))*out_slot
+        for f in range(block_faces): tt._pack(p,half*256+16*f,dst+f*face_o,rows)
       else:
-        def done():
-          seq(ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.MATH))
-          p(tt._consume(tt._lw_abs(hw.PC_BUF+4,p.dep)))
-          if body:
-            seq(ins(tensix.SETRWC,mask=15),*pre)
-            loop(footprints,lambda _:seq(*body[:-1],ins(tensix.STALLWAIT,stall=tensix.Stall.MATH,wait=tensix.Wait.SFPU),body[-1]))
-            seq(*[ins(tensix.SFPNOP)]*nops,ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.SFPU))
-            p(tt._consume(tt._lw_abs(hw.PC_BUF+4,p.dep)))
-          p.publish(math_done,flat//acc_span+1)
-        gate((flat%acc_span).eq(acc_span-1),done)
-    if role=="trisc2":
-      def pack_block():
-        ver = flat//acc_span
-        p.wait_count(math_done,ver+1)
-        p.wait_space(rings[out].rd,ver)
-        for tile in range(rm*rn):
-          dst = addr(out)+tile*(rows*16*out.dtype.itemsize)
-          tt._pack(p,tile*16,dst,rows)
-        p(tt._consume(tt._lw_abs(hw.PC_BUF+4,p.dep)))
-        p.publish(rings[out].wr,ver+1)
-        p.publish(dst_free,ver+1)
-      gate((flat%acc_span).eq(acc_span-1),pack_block)
-  return tt.emit_roles(sink,schedule,l1,setup,step)
+        seq(p,config(cfg.PACK.ctx[0].l1_acc(int(not first)),pre_stall=(tensix.Stall.CFG,tensix.Wait.PACK0)))
+        dst = _cc(part)+bw*(block_faces*1024)
+        for f in range(block_faces): tt._pack(p,half*256+16*f,dst+f*1024,16)
+      seq(p,ins(tensix.STALLWAIT,stall=tensix.Stall.SYNC,wait=tensix.Wait.PACK0))
+      p(tt._consume(tt._lw_abs(hw.PC_BUF+4,p.dep)))
+      seq(p,ins(tensix.SEMGET,sems=1<<SEM))
+      if last: p.publish(out_wr,bw+1)
+      p.publish(packed,blk+1)
+    walk(p,block,begin)
+
+  # ---- assemble the five programs ----
+  from tinygrad.renderer.tt import KernelBudget, MAX_RISCV_WORK
+  uid, progs = itertools.count(9000), {}
+  for role in tt.ROLES:
+    p = tt.Program(uid)
+    if role == "brisc": p(tt._kapi(hw.KAPI_NOC_INIT,(_cc(0),),p.dep)); feed(p,a,0)
+    elif role == "ncrisc": p(tt._kapi(hw.KAPI_NOC_INIT,(_cc(1),),p.dep)); feed(p,b,1); write_out(p)
+    elif role == "trisc0": trisc0(p)
+    elif role == "trisc1": trisc1(p)
+    else: trisc2(p)
+    progs[role] = tt.lower_scalar(p.dep.sink())
+  work = {role:tt.riscv_work(prog) for role,prog in progs.items()}
+  if max(work.values()) > MAX_RISCV_WORK: raise KernelBudget(f"TT kernel would run {work} RISC-V instructions per core, over {MAX_RISCV_WORK}")
+  return progs, l1.ctrl_bytes

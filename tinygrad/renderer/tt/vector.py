@@ -145,9 +145,13 @@ def vector_program(st:UOp, dst, lanes_of, iota_row:int|None, tile_stride:dict[UO
     unroll = [r for r in rngs if r not in lane_r]
     lay_in = lay
     if lane_r:
-      cands = [Layout(lanes_of(v)) for v in u.src[0].toposort() if v.op is Ops.INDEX and set(lane_r) <= set(lanes_of(v))]
-      if not cands or set(cands[0].lanes) != set(lay.lanes) | set(lane_r): raise NotImplementedError("TT SFPU reduction layout")
-      lay_in = cands[0]
+      # Evaluate the reduced value in an operand's own layout when one has all its lanes (no regather for it), else with the reduced
+      # lanes innermost when they fill at least a row of 16 (a lane reduction then keeps whole rows), else outermost.
+      need = set(lay.lanes) | set(lane_r)
+      cands = [Layout(lanes_of(v)) for v in u.src[0].toposort() if v.op is Ops.INDEX and set(lanes_of(v)) == need]
+      kept = tuple(r for r in lay.lanes if r not in lane_r)
+      inner = prod(int(r.vmax)+1 for r in lane_r) >= 16
+      lay_in = cands[0] if cands else Layout(kept + tuple(lane_r) if inner else tuple(lane_r) + kept)
     acc: list[UOp]|None = None
     for vals in itertools.product(*(range(int(r.vmax)+1) for r in unroll)):
       x = vec(u.src[0], lay_in, env | dict(zip(unroll, vals)))

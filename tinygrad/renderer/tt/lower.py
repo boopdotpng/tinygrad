@@ -222,17 +222,17 @@ def choose_matmul_grid(sizes:tuple[int, ...], nout:int, reads:tuple[Access,...],
         slab_bytes = fit(PM, PN)
         part = nB//P*prod(block)*1024 if nB//P > 1 and nS > 1 else 0
         # A K face of a block: MVMULs (two 8-row groups per face pair, per fidelity phase), the unpack of its two operand banks at
-        # 128 B/cycle each, and about 30 cycles of RISC issue. A block-slab ends in a Dst handoff, a block's last slab in a preload.
+        # 128 B/cycle each, and about 60 cycles of RISC issue. A block-slab ends in a Dst handoff, a block's last slab in a preload.
         # Every pass refills the slab pipeline.
-        kstep = max(2*prod(block)*phases, 30)
-        compute = nB*nS*(prod(slab)*kstep + 150) + P*nS*400 + (nB*700 if part else 0) + P*(slab_bytes/32 + 3000)
+        kstep = max(2*prod(block)*phases, 60)
+        compute = nB*nS*(prod(slab)*kstep + 150) + P*nS*1500 + (nB*700 if part else 0) + P*(slab_bytes/32 + 3000)
         kext = tuple(d*ceildiv(n,d) for n,d in zip(ks,slab))
         read = sum(ld.size(ext+kext)*ld.outer*g*(PN if 0 in ld.axes else PM) for ld,g in zip(reads,groups))
         dram = read/dram_b_per_cyc(min(cores, max(1,read//DRAM_PAGE)), banks)
         # Each slab is one read round trip on its feeding RISC (a leader reads 1/members of them, but every core waits on it).
         feed = P*nS*(1500 + slab_bytes/32)
-        # Every byte of a core's windows arrives through its group's leaders (a DRAM read, then a multicast): measured ~10 B/cycle.
-        recv = sum(ld.size(ext+kext)*ld.outer*(PN if 0 in ld.axes else PM) for ld in reads)/10
+        # Every byte of a core's windows arrives through its group's leaders (a DRAM read, then a multicast): measured ~7.5 B/cycle.
+        recv = sum(ld.size(ext+kext)*ld.outer*(PN if 0 in ld.axes else PM) for ld in reads)/7.5
         time = 1550 + 4*cores + slab_bytes/32 + max(compute, dram, feed, recv)
         cost = (time, cores, -prod(block))
         if (force:=getenv("TT_MM_FORCE", "")) and str(block+slab) != force: continue

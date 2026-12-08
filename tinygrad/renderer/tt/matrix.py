@@ -20,7 +20,7 @@ from tinygrad.runtime.autogen.tt import cfg, hw, tensix
 from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, UOp, UPat, graph_rewrite
 from tinygrad.uop.symbolic import symbolic
 
-SLOTS = 3        # slab buffers per operand, at most
+SLOTS = getenv("TT_MM_SLOTS", 3)   # slab buffers per operand, at most
 TID = 4          # NoC transaction ids: TID A's reads, TID+1 B's, TID+2 the output's writes (0..3 belong to the firmware)
 SEM = 1          # math -> pack: Dst halves holding a finished block
 MAX_BURST = 0x4000

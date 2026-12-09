@@ -104,6 +104,9 @@ def schedule_tiles(sink, ren):
 @dataclass(frozen=True)
 class TileStage(StageOpts):
   engine: str = ""
+  # SrcA/SrcB are consumed by the FPU op that reads them (its dvalid clears), so a source register stage belongs to exactly
+  # one consumer: the key of the op it feeds keeps hash-consing from merging two unpacks of the same tile into one
+  consumer: bytes = b""
 
 def lanes(u:UOp):
   return tuple(sorted((r for r in u.ranges if r.axis_type is AxisType.UPCAST), key=lambda r:r.axis_id))
@@ -116,9 +119,9 @@ def storage_lanes(idx):
     return int(delta.vmin)
   return tuple(sorted(lanes(idx), key=stride, reverse=True))
 
-def stage(v, engine, axes):
+def stage(v, engine, axes, consumer=b""):
   space = AddrSpace.LOCAL if engine in ("read", "pack") else AddrSpace.REG
-  return v.stage(*axes, arg=TileStage(None,space,engine=engine)).index(*axes)
+  return v.stage(*axes, arg=TileStage(None,space,engine=engine,consumer=consumer)).index(*axes)
 
 def operands(x):
   if x.op is Ops.INDEX: return (x,)
@@ -126,13 +129,13 @@ def operands(x):
 
 def is_stage(x): return x.op is Ops.INDEX and x.src[0].op is Ops.STAGE
 
-def source(x, port, axes):
+def source(x, port, axes, consumer=b""):
   if x.op is Ops.INDEX and x.src[0].op is Ops.PARAM:
     mem = stage(x, "read", axes)
   elif is_stage(x):
     mem = stage(x, "pack", axes)
   else: return None
-  return stage(mem, port, axes)
+  return stage(mem, port, axes, consumer)
 
 def place_fpu(x,a,b):
   if x.dtype not in (dtypes.float, dtypes.half, dtypes.bfloat16): return None
@@ -140,7 +143,7 @@ def place_fpu(x,a,b):
   def layout(v): return v.src[1:] if is_stage(v) else storage_lanes(v)
   if layout(a) != layout(b): return None
   axes = layout(a)
-  return stage(x.replace(src=(source(a,"srca",axes),source(b,"srcb",axes))), "elw", axes)
+  return stage(x.replace(src=(source(a,"srca",axes,x.key),source(b,"srcb",axes,x.key))), "elw", axes)
 
 pm_sub = PatternMatcher([(UPat.var("a")+(UPat.var("b")*UPat.cvar("c")), lambda a,b,c: a.alu(Ops.SUB,b) if c.val == -1 else None)])
 

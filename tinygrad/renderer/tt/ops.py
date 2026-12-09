@@ -17,6 +17,7 @@ class TileInstruction:
   shape: tuple[int, ...]
   mode: str = ""
   role: str = ""
+  consumer: bytes = b""   # a SrcA/SrcB UNPACK feeds exactly one FPU op (`TileStage.consumer`)
 
 issuers = {TTOps.READ:"ncrisc", TTOps.MCAST:"ncrisc", TTOps.WRITE:"brisc", TTOps.UNPACK:"trisc0",
            TTOps.FPU:"trisc1", TTOps.SFPU:"trisc1", TTOps.PACK:"trisc2"}
@@ -50,7 +51,7 @@ def select_stage(idx, st):
   elif mode == "sfpu": op, args = TTOps.SFPU, (value,)
   elif mode == "pack": op, args = TTOps.PACK, (value,)
   else: raise KernelOptError(f"TT unknown stage engine {mode}")
-  return UOp.ins(TileInstruction(op, shape, mode), args, idx.dtype)
+  return UOp.ins(TileInstruction(op, shape, mode, consumer=st.arg.consumer), args, idx.dtype)
 
 def select_write(idx, value):
   from tinygrad.renderer.tt.lower import storage_lanes
@@ -160,6 +161,12 @@ def verify_channels(sink, iterations:int, depth:int, seed:int=0):
   """Run one coroutine per issuer, using independent full/free credits on every channel."""
   import random
   if iterations < 1 or depth < 1: raise KernelOptError("TT invalid channel simulation bounds")
+  # SrcA/SrcB hand over by hardware dvalid, which the FPU op reading them clears: one unpack per FPU read
+  readers = Counter(p for x in sink.toposort() if (i:=tile_ins(x)) is not None and i.op is TTOps.FPU
+                    for arg in x.src_without_body for p in tile_operands(arg))
+  for x in sink.toposort():
+    if (i:=tile_ins(x)) is not None and i.op is TTOps.UNPACK and i.mode in ("srca","srcb") and readers[x] != 1:
+      raise KernelOptError(f"TT {i.mode} unpack read by {readers[x]} FPU ops, the FPU consumes it once")
   initial = {}
   for node in sink.toposort():
     if isinstance(ins:=code(node), ChannelInstruction):

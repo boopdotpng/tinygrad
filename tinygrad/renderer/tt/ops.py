@@ -6,7 +6,7 @@ from tinygrad.codegen.opt import KernelOptError
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import dedup
 from tinygrad.uop import FastEnum, GroupOp, Ops, auto
-from tinygrad.uop.ops import PatternMatcher, UOp, UPat, graph_rewrite
+from tinygrad.uop.ops import AxisType, PatternMatcher, UOp, UPat, graph_rewrite
 
 class TTOps(FastEnum):
   READ = auto(); MCAST = auto(); WRITE = auto(); UNPACK = auto(); FPU = auto(); SFPU = auto(); PACK = auto(); WAIT = auto(); SIGNAL = auto()
@@ -19,6 +19,7 @@ class TileInstruction:
   role: str = ""
   consumer: bytes = b""   # a SrcA/SrcB UNPACK feeds exactly one FPU op (`TileStage.consumer`)
   bcast: str = ""         # a SrcB UNPACK's broadcast: "", "row", "col" (a row vector transposed into column 0), "scalar"
+  transpose: bool = False # a SrcA UNPACK transposes the tile
 
 issuers = {TTOps.READ:"ncrisc", TTOps.MCAST:"ncrisc", TTOps.WRITE:"brisc", TTOps.UNPACK:"trisc0",
            TTOps.FPU:"trisc1", TTOps.SFPU:"trisc1", TTOps.PACK:"trisc2"}
@@ -39,20 +40,32 @@ def tile_address(idx, axes):
     raise KernelOptError("TT transfer needs contiguous tile lanes")
   return idx.src[0], (base*idx.dtype.itemsize).simplify(), gate
 
+def const_arg(u:UOp):
+  """The value of a constant (a concrete-dtype constant is a CAST of a weak CONST), else None."""
+  if u.op is Ops.CAST and u.src[0].op is Ops.CONST: u = u.src[0]
+  return u.arg if u.op is Ops.CONST else None
+
 def select_stage(idx, st):
   value, *axes = st.src
   if tuple(axes) != idx.src[1:]: raise KernelOptError("TT non-identity stage index")
   shape = tuple(int(r.vmax)+1 for r in axes)
-  mode = st.arg.engine
-  if mode == "read": op, args = TTOps.READ, tile_address(value, axes)
+  mode, end = st.arg.engine, ()
+  if mode == "read" and const_arg(value) is not None: op, args = TTOps.READ, (value,)   # a constant tile: the reader fills its slot
+  elif mode == "read": op, args = TTOps.READ, tile_address(value, axes)
   elif mode in ("srca","srcb","dst"): op, args = TTOps.UNPACK, (value,)
   elif mode == "elw":
     op, args = TTOps.FPU, value.src
     mode = {Ops.ADD:"ELWADD", Ops.SUB:"ELWSUB", Ops.MUL:"ELWMUL"}[value.op]
+  elif mode == "pool":
+    # accumulates in Dst over the reduce loops, which it ends: its consumers run once per output tile
+    end = value.src[1:]
+    op, args = TTOps.FPU, (*value.src[0].src, *(r for r in end if r.axis_type is not AxisType.UPCAST))
+    mode = {Ops.ADD:"GAPOOL", Ops.MAX:"GMPOOL"}[value.arg[0]]
   elif mode == "sfpu": op, args = TTOps.SFPU, (value,)
   elif mode == "pack": op, args = TTOps.PACK, (value,)
   else: raise KernelOptError(f"TT unknown stage engine {mode}")
-  return UOp.ins(TileInstruction(op, shape, mode, consumer=st.arg.consumer, bcast=st.arg.bcast), args, idx.dtype)
+  ret = UOp.ins(TileInstruction(op, shape, mode, consumer=st.arg.consumer, bcast=st.arg.bcast, transpose=st.arg.transpose), args, idx.dtype)
+  return ret.end(*end) if end else ret
 
 def select_write(idx, value):
   from tinygrad.renderer.tt.lower import storage_lanes
@@ -72,8 +85,22 @@ def assign_role(x):
 
 pm_roles = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.NATIVE),), allow_any_len=True, name="x"), assign_role)])
 
+def unpack_in_consumer_loops(x):
+  """A SrcA/SrcB unpack runs once per FPU op that consumes it, so it runs in that op's loops (a constant ones row, or an
+  operand that doesn't depend on a reduce loop, is still unpacked every iteration)."""
+  if (i:=tile_ins(x)) is None or i.op is not TTOps.FPU: return None
+  loops = [r for r in x.ranges if r.axis_type is not AxisType.UPCAST]
+  def widen(u):
+    if (ui:=tile_ins(u)) is None or ui.op is not TTOps.UNPACK or not (missing:=[r for r in loops if r not in u.ranges]): return u
+    return UOp.ins(ui, (*u.src_without_body, *missing), u.dtype)
+  srcs = tuple(widen(u) for u in x.src_without_body)
+  return None if srcs == x.src_without_body else UOp.ins(i, srcs, x.dtype)
+
+pm_unpack_loops = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.NATIVE),), allow_any_len=True, name="x"), unpack_in_consumer_loops)])
+
 def lower_tile_ops(sink):
-  return graph_rewrite(graph_rewrite(sink, pm_tile_ops, name="TT tile ops"), pm_roles, name="TT issuing roles")
+  sink = graph_rewrite(sink, pm_tile_ops, name="TT tile ops")
+  return graph_rewrite(graph_rewrite(sink, pm_unpack_loops, name="TT unpack loops"), pm_roles, name="TT issuing roles")
 
 @dataclass(frozen=True)
 class Channel:
@@ -97,7 +124,7 @@ def code(x):
 def tile_gate(x) -> UOp:
   """The tile-level valid of the step a tile op belongs to: READ/WRITE carry it, the rest inherit it from their operands."""
   ins = tile_ins(x)
-  if ins.op is TTOps.READ: return x.src_without_body[2]
+  if ins.op is TTOps.READ: return x.src_without_body[2] if len(x.src_without_body) > 2 else UOp.const(True, dtypes.bool)  # a fill has no gate
   if ins.op is TTOps.WRITE: return x.src_without_body[2]
   gates = dedup(tile_gate(p) for arg in x.src_without_body for p in tile_operands(arg))
   return functools.reduce(operator.and_, gates) if gates else UOp.const(True, dtypes.bool)
@@ -105,15 +132,35 @@ def tile_gate(x) -> UOp:
 def tile_operands(arg):
   """The tile ops whose values `arg` (an operand of a tile op) reads: directly, or through an SFPU ALU DAG."""
   if tile_ins(arg) is not None: return [arg]
-  if arg.op is Ops.AFTER: return tile_operands(arg.src[0])
+  if arg.op in (Ops.AFTER, Ops.END): return tile_operands(arg.src[0])
   if arg.op in GroupOp.ALU or arg.op in (Ops.CAST, Ops.BITCAST): return dedup(p for s in arg.src for p in tile_operands(s))
   return []
 
 def role_programs(sink) -> dict[str, list[UOp]]:
-  """A role's program: the tile and channel ops it issues, in the graph's topological order. Simulation and isel share it."""
+  """A role's program: the tile and channel ops it issues, in a priority topological order of the graph (as tinygrad's
+  linearizer orders a kernel): of the ops ready to issue, the one in the fewest loops first, so a loop-invariant tile (a
+  constant, an operand a reduce loop doesn't index) is produced before the loops that consume it. An event takes the loops of
+  the op it synchronizes. Simulation and isel share it."""
+  import heapq
+  topo = sink.toposort()
+  owner = event_owner(sink)
+  def loops(x): return tuple(sorted(r.arg for r in owner.get(x, x).ranges if r.op is Ops.RANGE and r.axis_type is AxisType.LOOP))
+  order = {x:i for i,x in enumerate(topo)}
+  users: dict[UOp, list[UOp]] = defaultdict(list)
+  for x in topo:
+    for s in x.src: users[s].append(x)
+  deps = {x:len({s for s in x.src if s in order}) for x in topo}  # a CALL's body is not a node of the graph
+  ready = [(loops(x), order[x], x) for x in topo if deps[x] == 0]
+  heapq.heapify(ready)
   programs: dict[str, list[UOp]] = defaultdict(list)
-  for x in sink.toposort():
+  while ready:
+    *_, x = heapq.heappop(ready)
     if isinstance(ins:=code(x), (TileInstruction, ChannelInstruction)): programs[ins.role].append(x)
+    for u in dict.fromkeys(users[x]):
+      deps[u] -= 1
+      if deps[u] == 0: heapq.heappush(ready, (loops(u), order[u], u))
+  if sum(map(len, programs.values())) != sum(isinstance(code(x), (TileInstruction, ChannelInstruction)) for x in topo):
+    raise RuntimeError("TT role programs lost an op")
   return programs
 
 def event_owner(sink) -> dict[UOp, UOp]:

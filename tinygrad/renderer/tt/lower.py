@@ -7,8 +7,9 @@ from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.codegen.simplify import merge_ranges, pm_flatten_range
 from tinygrad.codegen.tile import lower_tiled_params
+from tinygrad.renderer.tt.ops import const_arg
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, StageOpts, UOp, UPat, graph_rewrite
+from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, StageOpts, UOp, UPat, graph_rewrite, identity_element
 from tinygrad.uop.symbolic import sym
 
 def drop_lane_gates(ctx:tuple[set[int], set[UOp]], idx:UOp):
@@ -109,6 +110,7 @@ class TileStage(StageOpts):
   consumer: bytes = b""
   # how a SrcB operand with fewer lanes than its FPU op is read (ELW SrcB broadcast, see `read_mode`)
   bcast: str = ""
+  transpose: bool = False   # a SrcA unpack transposes the tile (unpacker 0 only)
 
 def lanes(u:UOp):
   return tuple(sorted((r for r in u.ranges if r.axis_type is AxisType.UPCAST), key=lambda r:r.axis_id))
@@ -121,13 +123,9 @@ def storage_lanes(idx):
     return int(delta.vmin)
   return tuple(sorted(lanes(idx), key=stride, reverse=True))
 
-def stage(v, engine, axes, consumer=b"", bcast=""):
+def stage(v, engine, axes, consumer=b"", bcast="", transpose=False):
   space = AddrSpace.LOCAL if engine in ("read", "pack") else AddrSpace.REG
-  return v.stage(*axes, arg=TileStage(None,space,engine=engine,consumer=consumer,bcast=bcast)).index(*axes)
-
-def operands(x):
-  if x.op is Ops.INDEX: return (x,)
-  return tuple(dict.fromkeys(s for v in x.toposort(gate=lambda n:n.op is not Ops.INDEX) for s in v.src if s.op is Ops.INDEX))
+  return v.stage(*axes, arg=TileStage(None,space,engine=engine,consumer=consumer,bcast=bcast,transpose=transpose)).index(*axes)
 
 def is_stage(x): return x.op is Ops.INDEX and x.src[0].op is Ops.STAGE
 
@@ -159,11 +157,15 @@ def read_mode(v, axes) -> str|None:
     if len(axes) == 2 and lanes[0] == axes[0]: return "col"
   return None
 
-def place_fpu(x,a,b):
-  if x.dtype not in (dtypes.float, dtypes.half, dtypes.bfloat16): return None
-  if not all(is_stage(v) or (v.op is Ops.INDEX and v.src[0].op is Ops.PARAM) for v in (a,b)): return None
-  # the operand with every lane goes to SrcA; the other is read by SrcB, broadcast if it has fewer lanes (SrcB is the only
-  # port that broadcasts: a - b with a broadcast is -(b - a), the negation an SFPU epilogue on the Dst result)
+def is_read(v): return v.op is Ops.INDEX and v.src[0].op is Ops.PARAM
+
+def place_elw(x:UOp) -> UOp|None:
+  """An FPU ELW op: ADD/SUB/MUL of two float tiles read from memory. The operand with every lane goes to SrcA; the other
+  is read by SrcB, broadcast if it has fewer lanes (SrcB is the only port that broadcasts: a - b with a broadcast is
+  -(b - a), the negation an SFPU epilogue on the Dst result)."""
+  if x.op not in (Ops.ADD, Ops.SUB, Ops.MUL) or x.dtype not in (dtypes.float, dtypes.half, dtypes.bfloat16): return None
+  a, b = x.src
+  if not (is_read(a) and is_read(b)): return None
   if (swap:=len(layout(a)) < len(layout(b))): a, b = b, a
   axes = layout(a)
   if (mode:=read_mode(b, axes)) is None: return None
@@ -172,26 +174,85 @@ def place_fpu(x,a,b):
 
 pm_sub = PatternMatcher([(UPat.var("a")+(UPat.var("b")*UPat.cvar("c")), lambda a,b,c: a.alu(Ops.SUB,b) if c.val == -1 else None)])
 
-pm_engine = PatternMatcher([(UPat((Ops.ADD,Ops.SUB,Ops.MUL), src=(UPat.var("a"),UPat.var("b")), name="x"), place_fpu)])
-
 def replace_leaves(v:UOp, subs:dict[UOp, UOp]) -> UOp:
-  """Substitute the tile reads an ALU DAG reads directly, never the ones inside an already staged operand."""
+  """Substitute the leaves of an ALU DAG, never descending into a tile read or a reduction."""
   @functools.cache
   def go(u:UOp) -> UOp:
     if u in subs: return subs[u]
-    if u.op is Ops.INDEX: return u
+    if u.op in (Ops.INDEX, Ops.REDUCE): return u
     return u.replace(src=tuple(go(s) for s in u.src))
   return go(v)
+
+def leaves(v:UOp) -> list[UOp]:
+  """The tile reads and reductions an ALU DAG reads directly."""
+  if v.op in (Ops.INDEX, Ops.REDUCE): return [v]
+  return list(dict.fromkeys(s for u in v.toposort(gate=lambda n:n.op not in (Ops.INDEX, Ops.REDUCE)) for s in u.src if s.op in (Ops.INDEX, Ops.REDUCE)))
+
+def value_lanes(v:UOp) -> tuple[UOp, ...]:
+  """The lanes of a computed value, in the row-major order of the widest tile it reads."""
+  reads = [x for x in leaves(v) if x.op is Ops.INDEX]
+  return max((layout(x) for x in reads), key=len, default=())
+
+def place(v:UOp, axes:tuple[UOp, ...]) -> UOp:
+  """Place a value that ends in Dst with lanes `axes`. A binary op on two memory tiles feeding a store or a reduction is an FPU
+  ELW op; everything else is one fused SFPU program over fp32 Dst values (its leaves: tiles unpacked to Dst and FPU reductions).
+  So an add or mul that feeds an SFPU op (a decomposed transcendental's polynomial, an epilogue) stays in that SFPU program,
+  never rounded to TF32 on the FPU."""
+  if (elw:=place_elw(v)) is not None: return elw if is_stage(elw) else stage(elw, "sfpu", axes)
+  if v.op is Ops.REDUCE: return place_reduce(v)
+  subs = {}
+  for x in leaves(v):
+    if x.op is Ops.REDUCE: subs[x] = place_reduce(x)
+    elif layout(x) == axes: subs[x] = source(x, "dst", axes)
+    else: raise KernelOptError("TT SFPU operand needs a tile broadcast or transpose")
+    if subs[x].src[1:] != axes: raise KernelOptError("TT SFPU operand needs a tile broadcast or transpose")
+  return stage(replace_leaves(v, subs), "sfpu", axes)
+
+def is_contraction(v:UOp, rngs:tuple[UOp, ...]) -> bool:
+  """A reduction of a product of two tiles that each have a lane the other lacks: a matmul / matvec / conv."""
+  for m in (v, *v.toposort(gate=lambda n:n.op not in (Ops.INDEX, Ops.REDUCE))):
+    if m.op is Ops.MUL and all(any(x.op is Ops.INDEX for x in leaves(s)) for s in m.src):
+      la, lb = (set(value_lanes(s)) for s in m.src)
+      if la - lb and lb - la: return True
+  return False
+
+def place_reduce(red:UOp) -> UOp:
+  """A row or column reduction of a tile on the FPU: GAPOOL (sum) / GMPOOL (max) of SrcA by a ones row in SrcB, accumulated in
+  Dst across the reduce loops. Reducing the tile's columns (its stride-1 lane) reads it transposed, so both leave a row in Dst.
+  Padded lanes are the reduction's identity, filled by the unpacker (a masked unpack)."""
+  op, v, rngs = red.arg[0], red.src[0], red.src[1:]
+  if is_contraction(v, rngs): raise NotImplementedError("TT matmul: dedicated session")
+  if op not in (Ops.ADD, Ops.MAX) or red.dtype not in (dtypes.float, dtypes.half, dtypes.bfloat16):
+    raise KernelOptError(f"TT {op.name} reduction of {red.dtype}")
+  ident = identity_element(op, red.dtype)
+  mask = None
+  if v.op is Ops.WHERE and const_arg(v.src[2]) == ident: mask, v = v.src[0], v.src[1]
+  if (lane:=[r for r in rngs if r.axis_type is AxisType.UPCAST]) and len(lane) != 1: raise KernelOptError("TT reduction over two tile lanes")
+  if is_read(v):
+    axes = layout(v)
+    mem = stage(read_whole_tiles(v), "read", axes)
+  else:
+    axes = value_lanes(v)
+    mem = stage(place(v, axes), "pack", axes)
+  if not lane or lane[0] not in axes: raise KernelOptError("TT reduction over a lane its operand doesn't have")
+  rl = lane[0]
+  out = tuple(a for a in axes if a is not rl)
+  a = stage(mem if mask is None else mask.where(mem, mem.const_like(ident)), "srca", axes, red.key, transpose=rl is axes[-1])
+  ones = stage(stage(red.const_like(1.0), "read", (rl,)), "srcb", (rl,), red.key)
+  return stage(red.replace(src=(a*ones, *rngs)), "pool", out)
+
+def read_whole_tiles(idx:UOp) -> UOp:
+  """A reduction's read with its in-tile gate dropped: the unpacker masks the padded lanes, the transfer moves whole tiles."""
+  if (off:=idx.src[1]).op is not Ops.WHERE: return idx
+  keep = [c for c in off.get_valid().split_uop(Ops.AND) if not any(r.axis_type is AxisType.UPCAST for r in c.ranges)]
+  return idx.replace(src=(idx.src[0], off.get_idx().valid(functools.reduce(operator.and_, keep)) if keep else off.get_idx(), *idx.src[2:]))
 
 def pack_store(idx,v):
   axes = storage_lanes(idx)
   if v.dtype in dtypes.weaks: v = v.ccast(idx.dtype)
   # data movement: a tile read in the output's lane order is written back from its L1 slot, no compute
-  if v.op is Ops.INDEX and v.src[0].op is Ops.PARAM and storage_lanes(v) == axes: return idx.store(stage(v, "read", axes))
-  if not is_stage(v):
-    reads = [x for x in operands(v) if not is_stage(x)]
-    if any(storage_lanes(x) != axes for x in reads): raise KernelOptError("TT SFPU operand needs a tile broadcast or transpose")
-    v = stage(replace_leaves(v, {x:source(x,"dst",axes) for x in reads}), "sfpu", axes)
+  if is_read(v) and storage_lanes(v) == axes: return idx.store(stage(v, "read", axes))
+  v = place(v, axes)
   if v.src[1:] != axes: raise KernelOptError("TT pack needs tile transpose")
   return idx.store(stage(v,"pack",axes))
 
@@ -199,5 +260,4 @@ pm_output = PatternMatcher([(UPat(Ops.INDEX, name="idx").store(UPat.var("v")), p
 
 def stage_tiles(sink):
   sink = graph_rewrite(sink, pm_sub, name="TT subtract")
-  sink = graph_rewrite(sink, pm_engine, walk=True, name="TT place FPU ops")
-  return graph_rewrite(sink, pm_output, walk=True, name="TT place SFPU and pack")
+  return graph_rewrite(sink, pm_output, walk=True, name="TT engine placement")

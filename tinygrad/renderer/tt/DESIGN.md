@@ -186,3 +186,10 @@ simplest kernel, then widen coverage; never finish one step for every op before 
 - No device checks in core tinygrad (`codegen/`, `uop/`) beyond the hooks above (`TileLayout`, `CallInfo.tag`).
 - Known leftovers: decode GQA (heads share tile rows, different K tiles → one-row matmuls per head); pooling / col2im
   backward are correct but slow generic gathers (tag pools + explicit col2im when CNN training speed matters).
+
+## Testing
+- `TEST_TIMEOUT=20 DEV=TT python -m pytest -q test/runtime/test_ops.py -p no:cacheprovider --tb=no` runs the whole suite in
+  ~40 s. A kernel that makes no progress for `TT_TIMEOUT_MS` (2000) is a hang: `TTDevice.recover` reboots every core and
+  catches up the TT and host timelines (as AMD does), so the next test starts clean. A test stuck past `TEST_TIMEOUT`
+  dumps its stack and exits: that's a bug in hang detection, fix it rather than raising the timeout.
+- A card that won't boot after a killed process: `python /home/boop/tenstorrent/blackhole-py/smi.py -r` (3 s).

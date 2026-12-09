@@ -402,15 +402,26 @@ class Compiled:
   def _wait_signal(self, sig:MMIOInterface|memoryview, value:int, timeout:int|None=None):
     timeout = timeout if timeout is not None and self.can_recover else None
     st, done, err = time.perf_counter(), sig[0], self.error_state.host.view(fmt='q')
+    limit = timeout or self.wait_timeout_ms
+    # the host's timeline waits on the devices that are behind: it gives up when the quickest of them would
+    if self.device.split(":")[0] in HOST_DEVS: limit = min([limit] + [d.wait_timeout_ms for d in self._behind()])
     while done < value and not err[0]:
       if done != (done:=sig[0]): st = time.perf_counter()
-      elif (elapsed:=time.perf_counter() - st) > (timeout or self.wait_timeout_ms) / 1000: raise RuntimeError(f"{self.device} signal wait timed out")
+      elif (elapsed:=time.perf_counter() - st) > limit / 1000: raise RuntimeError(f"{self.device} signal wait timed out")
       elif self.sleep_timeout_ms is not None and elapsed > self.sleep_timeout_ms / 1000: self.on_sleep()
     if err[0]: raise RuntimeError(f"{self.device} failed with {err[0]}")
+
+  def _behind(self) -> list[Compiled]: # other open devices whose timeline hasn't reached its last submitted batch
+    return [d for d in Device._opened_devices.values() if d is not self and "timeline" in d.__dict__
+            and (tl:=d.timeline.host.view(fmt='Q'))[0] < tl[1]]
 
   def synchronize(self, timeout:int|None=None):
     try: self._wait_signal(tl:=self.timeline.host.view(fmt='Q'), tl[1], timeout)
     except RuntimeError:
+      # a timeline that waits on other devices times out when one of them hangs: let the one that's behind recover first
+      for d in self._behind():
+        try: d.on_device_hang()
+        except RuntimeError: pass
       self.on_device_hang()
       raise
     if self.prof_ents: self.collect_prof()

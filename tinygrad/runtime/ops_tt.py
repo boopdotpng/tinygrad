@@ -3,7 +3,7 @@ import os, mmap, struct, time, errno, pathlib, gc
 from dataclasses import replace
 from tinygrad.codegen.hcq2 import HWQueue, to_name, patch, pack_args, make_program, unwrap_view, get_time_ms
 from tinygrad.uop.ops import UOp, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
-from tinygrad.device import BufferStorage, BufferSpec, Buffer, Allocator, Compiled, host_of
+from tinygrad.device import BufferStorage, BufferSpec, Buffer, Allocator, Compiled, Device, host_of
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import round_up, getenv, fetch, pluralize, unwrap, PROFILE, VIZ, DEBUG, colored
 from tinygrad.renderer.tt import TTRenderer, MAX_ARGS
@@ -63,6 +63,8 @@ ARENA = 32 << 20 # of pinned host memory
 
 # hardware counters (runtime/support/tt_counters.py): with PROFILE, each launch is bracketed by the Tensix perf counters and read back
 # after it. The host reads them, so a profiled call runs in a batch of its own and the device synchronizes after it.
+# no TT kernel runs for long: a launch that makes no progress for this long is a hang (TT_TIMEOUT_MS)
+TT_TIMEOUT_MS = getenv("TT_TIMEOUT_MS", 2000)
 TT_PMC = getenv("TT_PMC", int(abs(VIZ.value) >= 2 or PROFILE.value >= 2))
 PMC_LAUNCHES:dict[bytes, tuple[int, int]] = {} # program key -> (workers, rows per column) of its launch, when it is encoded
 
@@ -83,7 +85,7 @@ def tt_submit(cmdbuf:UOp, addr:UOp, ring:UOp, ptrs:UOp, put:UOp) -> UOp: # ptrs 
   # wait for a free ring entry
   loop = UOp.range(UOp(Ops.NOOP).after(start:=get_time_ms(seq)), next(UOp.unique_num), dtype=dtypes.void)
   rptr = ptrs.after(seq, loop).index(1).load()
-  free = rptr.backedge(loop, (seq.cast(dtypes.uint32) - rptr > RING_DEPTH) & (get_time_ms(rptr) - start < int(Compiled.wait_timeout_ms)))
+  free = rptr.backedge(loop, (seq.cast(dtypes.uint32) - rptr > RING_DEPTH) & (get_time_ms(rptr) - start < TT_TIMEOUT_MS))
   at = (seq % RING_DEPTH).cast(dtypes.int) * RING_ENTRY
   entry = [ring.after(cmdbuf, free).index(at + i).store(w) for i, w in enumerate((addr.cast(dtypes.uint32), (addr >> 32).cast(dtypes.uint32),
                                                                                   UOp.const(cmdbuf.max_numel(), dtypes.uint32)))]
@@ -317,6 +319,7 @@ class TTDevice(Compiled):
   ifaces = [KMDIface]
   tile_shape = (16, 16)
   lower_call = staticmethod(tt_lower_call) # tagged conv CALLs -> im2col/col2im + matmul (renderer/tt/conv.py)
+  wait_timeout_ms = float(TT_TIMEOUT_MS)
   prof_sync_calls = bool(TT_PMC and PROFILE) # the counters are read on the host, after each call (codegen/hcq2.py sched_batches)
 
   def __init__(self, device:str=""):
@@ -379,7 +382,17 @@ class TTDevice(Compiled):
     print(st:=self.iface.dump_state(workers))
     return st
 
+  def recover(self):
+    # reboot every core so the next launch starts clean: boot zeroes the queues' state (WPTR/RPTR), so the host's write
+    # pointers restart at 0 and the timeline counts the lost batches as done
+    self.iface.boot()
+    for queue in ("COMPUTE:0", "COPY:0"): Compiled.link_bufs[to_name(self.device, "put", queue)].host.view(fmt='Q')[0] = 0
+    for tl in (x.timeline.host.view(fmt='Q') for x in (self, Device[self.host])): tl[0] = tl[1] # the host waits on this device too
+
   def on_device_hang(self):
     try: st = self.iface.dump_state()
     except Exception as e: st = f"(reading the state failed: {e})"
-    raise RuntimeError(f"{self.device} hang detected: the queues did not finish in {self.wait_timeout_ms:.0f} ms\n{st}")
+    msg = f"{self.device} hang detected: the queues did not finish in {self.wait_timeout_ms:.0f} ms\n{st}"
+    try: self.recover()
+    except Exception as e: msg += f"\nrecovery failed: {e!r}"
+    raise RuntimeError(msg)

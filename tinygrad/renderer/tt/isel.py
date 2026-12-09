@@ -19,7 +19,7 @@ from tinygrad.renderer.tt.rv32 import RVOps, S0, _cc
 from tinygrad.renderer.tt.tiles import FMT, _pack_config, _unpack_sets
 from tinygrad.runtime.autogen.tt import cfg, hw, tensix
 from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, UOp, UPat, graph_rewrite
-from tinygrad.uop.weak import commit_weak_consts, pm_commit_weak
+from tinygrad.uop.weak import commit_weak_consts, pm_commit_weak, pm_lower_weak
 
 ROLES = ("brisc", "ncrisc", "trisc0", "trisc1", "trisc2")
 CB_DEPTH = 2            # every CB is double-buffered: the producer fills slot i+1 while the consumer drains slot i
@@ -216,7 +216,10 @@ def select_sfpu(s:Step, x:UOp):
   leaves = {u for u in value.toposort(gate=lambda u: u.op is not Ops.AFTER and tile_ins(u) is None)
             for u in (u, *u.src) if u.op is Ops.AFTER or tile_ins(u) is not None}
   loads = {u:dst_load(dst(s.res.dst[tile_operands(u)[0]]), u.dtype) for u in leaves}
-  value = graph_rewrite(graph_rewrite(value.substitute(loads, walk=True), pm_commit_weak, name="TT SFPU dtypes"), pm_sfpu_consts)
+  value = value.substitute(loads, walk=True)
+  if value.dtype in dtypes.weaks: value = value.ccast(x.dtype)
+  value = graph_rewrite(graph_rewrite(value, pm_commit_weak, name="TT SFPU dtypes"), pm_lower_weak, name="TT SFPU weak dtypes")
+  value = graph_rewrite(value, pm_sfpu_consts, name="TT SFPU consts")
   dag = dst_store(value, dst(s.res.dst[x])).sink()
   nfp = 2*ceildiv(n, 64)
   pre, body, nops = build_sfpu_program(compile_sfpu_dag(dag, spill_base_row=s.res.dst_rows, spill_rows=2), nfp)

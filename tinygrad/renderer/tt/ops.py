@@ -131,7 +131,7 @@ def discover_edges(ctx, x):
     for p in tile_operands(arg):
       prod = tile_ins(p)
       if prod.role == consumer.role or (prod.op is TTOps.UNPACK and prod.mode in ("srca","srcb")): continue
-      kind = {(TTOps.READ,TTOps.UNPACK):"CB", (TTOps.PACK,TTOps.WRITE):"CB", (TTOps.READ,TTOps.WRITE):"CB",
+      kind = {(TTOps.READ,TTOps.UNPACK):"CB", (TTOps.PACK,TTOps.WRITE):"CB", (TTOps.READ,TTOps.WRITE):"CB", (TTOps.PACK,TTOps.UNPACK):"CB",
               (TTOps.UNPACK,TTOps.SFPU):"UNPACK_TO_DEST", (TTOps.FPU,TTOps.PACK):"MATH_PACK",
               (TTOps.SFPU,TTOps.PACK):"MATH_PACK"}.get((prod.op,consumer.op))
       if kind is None: raise KernelOptError(f"TT unsupported channel {prod.op} to {consumer.op}")

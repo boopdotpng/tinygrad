@@ -1,15 +1,34 @@
 """Choose face axes from storage, then place tile values in L1, SrcA/SrcB and Dst."""
 from __future__ import annotations
+import functools, operator
 from dataclasses import dataclass
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.codegen.opt.postrange import Scheduler
-from tinygrad.codegen.simplify import pm_flatten_range
+from tinygrad.codegen.simplify import merge_ranges, pm_flatten_range
 from tinygrad.codegen.tile import lower_tiled_params
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, StageOpts, UOp, UPat, graph_rewrite
 from tinygrad.uop.symbolic import sym
 
-def schedule_tiles(sink, ren):
+def drop_lane_gates(ctx:tuple[set[int], set[UOp]], idx:UOp):
+  # A padded lane of tiled storage is padding of the output too, unless a reduction reads it: there the gate stays (and
+  # PADTO's identity select on the REDUCE with it). Every other in-tile gate never guards memory, which holds whole tiles,
+  # so only tile-level clauses are left, and those gate the whole step.
+  tiled, reduced = ctx
+  if idx.src[0].op is not Ops.PARAM or idx.src[0].arg.slot not in tiled or (off:=idx.src[1]).op is not Ops.WHERE: return None
+  def needed(c:UOp) -> bool: return not any(r.axis_type is AxisType.UPCAST for r in c.ranges) or any(r in reduced for r in c.ranges)
+  keep = [c for c in off.get_valid().split_uop(Ops.AND) if needed(c)]
+  valid = functools.reduce(operator.and_, keep) if keep else None
+  return idx.replace(src=(idx.src[0], off.get_idx() if valid is None else off.get_idx().valid(valid), *idx.src[2:]))
+
+pm_tile_storage = pm_flatten_range+PatternMatcher([(UPat(Ops.INDEX, name="idx"), drop_lane_gates),
+  (UPat(Ops.RANGE, src=(UPat(Ops.CONST, arg=1),), name="r"), lambda r: r.const_like(0))])
+pm_merge_tiles = PatternMatcher([(UPat(Ops.SINK, name="u"), lambda u: merge_ranges(u, (AxisType.WEAK,)))])
+
+def tile_lanes(sink, ren) -> Scheduler:
+  """Deterministic preprocessing, not a search choice: the storage fixes the tile lanes (PADTO + SPLIT -> UPCAST), whole-tile
+  storage drops the in-tile gates no reduction needs, and the parallel tile axes merge into one tile index t wherever
+  their addresses allow. Search and replay (`opts_to_apply`) start from these ranges."""
   # Recover the physical coordinates while the ranges still have their logical bounds. Thus r*w+c
   # unravels to (r,c) even when PADTO will extend the range of c past the logical row.
   choices = {}
@@ -20,23 +39,31 @@ def schedule_tiles(sink, ren):
     for coord, width in zip(tl.logical_to_view_coords(idx.src[1].get_idx())[-2:], tl.tile):
       r = coord.simplify()
       if r.op is Ops.RANGE and width > 1 and (idx in stores or r in reductions): choices.setdefault(r, width)
+  tiled = {u.arg.slot for u in sink.toposort() if u.op is Ops.PARAM and u.arg.tile is not None}
   sched = Scheduler(graph_rewrite(lower_tiled_params(sink), sym, name="TT physical storage"), ren)
+  for rng, width in choices.items():
+    if rng not in sched.rngs: continue
+    if rng.vmax+1 <= width//4: width = 1 << int(rng.vmax).bit_length()
+    if (rng.vmax+1) % width: rng = sched.apply_opt(Opt(OptOps.PADTO, sched.rngs.index(rng), width), append_opt=False)
+    sched.apply_opt(Opt(OptOps.SPLIT, sched.rngs.index(rng), (width, AxisType.UPCAST)), append_opt=False)
+  ast = graph_rewrite(sched.ast, pm_tile_storage, ctx=(tiled, sched.reduce_ranges), name="TT whole tiles")
+  return Scheduler(graph_rewrite(ast, pm_merge_tiles, name="TT tile index"), ren)
+
+def schedule_tiles(sink, ren):
+  sched = tile_lanes(sink, ren)
   if sched.ast.arg.opts_to_apply is not None:
     for opt in sched.ast.arg.opts_to_apply: sched.apply_opt(opt)
   else:
-    for rng, width in choices.items():
-      if rng not in sched.rngs: continue
-      if rng.vmax+1 <= width//4: width = 1 << int(rng.vmax).bit_length()
-      if (rng.vmax+1) % width: rng = sched.apply_opt(Opt(OptOps.PADTO, sched.rngs.index(rng), width))
-      sched.apply_opt(Opt(OptOps.SPLIT, sched.rngs.index(rng), (width, AxisType.UPCAST)))
+    # Deal the T tiles of each parallel axis round-robin over P = min(T, cores left) cores: t = core + P*i. PADTO makes T a
+    # multiple of P, and the padded iterations are a tile-level gate every role skips. The axes split until the grid is
+    # full; the core index is their row-major combination (`grid_axes`).
     workers = ren.target.get("workers", 1)
-    for rng in [sched.rngs[i] for i in reversed(sched.axes_of(AxisType.WEAK, reduce=False))]:
-      axis = sched.rngs.index(rng)
-      extent = int(rng.vmax)+1
-      factor = next(n for n in range(min(extent, workers), 0, -1) if extent % n == 0)
-      if factor > 1:
-        sched.apply_opt(Opt(OptOps.SPLIT, axis, (factor, AxisType.GLOBAL, True)))
-        workers //= factor
+    for rng in sorted((sched.rngs[i] for i in sched.axes_of(AxisType.WEAK, reduce=False)), key=lambda r:-int(r.vmax)):
+      T, P = int(rng.vmax)+1, min(int(rng.vmax)+1, workers)
+      if P < 2: break
+      if T % P: rng = sched.apply_opt(Opt(OptOps.PADTO, sched.rngs.index(rng), P))
+      sched.apply_opt(Opt(OptOps.SPLIT, sched.rngs.index(rng), (P, AxisType.GLOBAL)))
+      workers //= P
     for rng in [r for r in sched.rngs if r.axis_type is AxisType.WEAK]:
       sched.apply_opt(Opt(OptOps.SPLIT, sched.rngs.index(rng), (0, AxisType.LOOP)))
   return graph_rewrite(sched.get_optimized_ast(), sym+pm_flatten_range, name="TT scheduled faces")
@@ -88,6 +115,8 @@ pm_engine = PatternMatcher([(UPat((Ops.ADD,Ops.SUB,Ops.MUL), src=(UPat.var("a"),
 
 def pack_store(idx,v):
   axes = storage_lanes(idx)
+  # data movement: a tile read in the output's lane order is written back from its L1 slot, no compute
+  if v.op is Ops.INDEX and v.src[0].op is Ops.PARAM and storage_lanes(v) == axes: return idx.store(stage(v, "read", axes))
   if not is_stage(v):
     reads = [x for x in operands(v) if not is_stage(x)]
     if any(storage_lanes(x) != axes for x in reads): raise KernelOptError("TT SFPU operand needs a tile broadcast or transpose")

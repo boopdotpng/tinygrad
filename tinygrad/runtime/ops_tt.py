@@ -321,7 +321,8 @@ class TTDevice(Compiled):
 
   def __init__(self, device:str=""):
     self.iface = self._select_iface(device)
-    super().__init__(device, TTAllocator(self), None, arch=self.iface.card, props={"cols": self.iface.cols, "banks": self.iface.banks})
+    props = {"cols": self.iface.cols, "banks": self.iface.banks, "workers": len(self.iface.workers)}
+    super().__init__(device, TTAllocator(self), None, arch=self.iface.card, props=props)
     self.timestamp_divider = float(self.iface.telemetry(TAG_AICLK)) # the wall clock ticks at aiclk, in MHz
 
     # a queue is a ring and its pointers in the L1 of the core that runs it, with the host's copy of the write pointer

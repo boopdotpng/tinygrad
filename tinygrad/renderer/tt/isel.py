@@ -71,7 +71,8 @@ def allocate(sink:UOp) -> Resources:
       res.l1[x], res.slot[x] = l1, tile_bytes(x, cb_dtype(x))
       l1 += CB_DEPTH*res.slot[x]
     elif i.op in (TTOps.FPU, TTOps.SFPU) or (i.op is TTOps.UNPACK and i.mode == "dst"):
-      res.dst[x], res.dst_rows = res.dst_rows, res.dst_rows+tile_rows(x)
+      # whole 16-row faces: ZEROACC clears Dst a face at a time
+      res.dst[x], res.dst_rows = res.dst_rows, res.dst_rows+round_up(tile_rows(x), 16)
   if l1 > L1_END: raise KernelOptError(f"TT circular buffers need {l1-L1_DATA} bytes of L1, {L1_END-L1_DATA} available")
   if res.dst_rows > DST_HALF_ROWS: raise KernelOptError(f"TT Dst values need {res.dst_rows} rows per half, {DST_HALF_ROWS} available")
   channels = dict.fromkeys(c.channel for x in sink.toposort() if isinstance(c:=code(x), ChannelInstruction))
@@ -337,6 +338,9 @@ def select_fpu(s:Step, x:UOp):
     # there (SETRWC/INCRWC fields are 4 bits wide: two steps of 8)
     p.words(ins(tensix.TRNSPSRCB), ins(tensix.SETRWC, srcb=8, mask=2), ins(tensix.INCRWC, srcb=8, cr=2))
   blocks, phases = tile_rows(x)//8, PHASES[i.mode]
+  # ELWMUL adds every fidelity phase into Dst: its faces start cleared (an undefined Dst row reads as zero)
+  if i.mode == "ELWMUL":
+    p.words(*[ins(tensix.ZEROACC, mode=1, fp32=1, addr_mod=0, where=s.res.dst[x]//16+f) for f in range(ceildiv(tile_rows(x), 16))])
   for ph in range(phases):
     for b in range(blocks):
       last = b == blocks-1

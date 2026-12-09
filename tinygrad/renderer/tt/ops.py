@@ -139,26 +139,34 @@ def tile_operands(arg):
 def role_programs(sink) -> dict[str, list[UOp]]:
   """A role's program: the tile and channel ops it issues, in a priority topological order of the graph (as tinygrad's
   linearizer orders a kernel): of the ops ready to issue, the one in the fewest loops first, so a loop-invariant tile (a
-  constant, an operand a reduce loop doesn't index) is produced before the loops that consume it. An event takes the loops of
-  the op it synchronizes. Simulation and isel share it."""
+  constant, an operand a reduce loop doesn't index) is produced before the loops that consume it. An op's WAITs issue right
+  before it and its SIGNALs right after it. Simulation and isel share it."""
   import heapq
   topo = sink.toposort()
   owner = event_owner(sink)
-  def loops(x): return tuple(sorted(r.arg for r in owner.get(x, x).ranges if r.op is Ops.RANGE and r.axis_type is AxisType.LOOP))
+  waits: dict[UOp, list[UOp]] = defaultdict(list)
+  signals: dict[UOp, list[UOp]] = defaultdict(list)
+  for e,o in owner.items(): (waits if code(e).op is TTOps.WAIT else signals)[o].append(e)
+  def loops(x): return tuple(sorted(r.arg for r in x.ranges if r.op is Ops.RANGE and r.axis_type is AxisType.LOOP))
   order = {x:i for i,x in enumerate(topo)}
   users: dict[UOp, list[UOp]] = defaultdict(list)
   for x in topo:
-    for s in x.src: users[s].append(x)
-  deps = {x:len({s for s in x.src if s in order}) for x in topo}  # a CALL's body is not a node of the graph
-  ready = [(loops(x), order[x], x) for x in topo if deps[x] == 0]
+    for s in dict.fromkeys(x.src): users[s].append(x)
+  # a CALL's body is not a node of the graph; an op's WAITs are issued with it, not before it
+  deps = {x:len({s for s in x.src if s in order and s not in owner}) for x in topo}
+  ready = [(loops(x), order[x], x) for x in topo if deps[x] == 0 and x not in owner]
   heapq.heapify(ready)
   programs: dict[str, list[UOp]] = defaultdict(list)
   while ready:
     *_, x = heapq.heappop(ready)
-    if isinstance(ins:=code(x), (TileInstruction, ChannelInstruction)): programs[ins.role].append(x)
-    for u in dict.fromkeys(users[x]):
-      deps[u] -= 1
-      if deps[u] == 0: heapq.heappush(ready, (loops(u), order[u], u))
+    issued = (*sorted(waits[x], key=order.get), x, *sorted(signals[x], key=order.get))
+    for y in issued:
+      if isinstance(ins:=code(y), (TileInstruction, ChannelInstruction)): programs[ins.role].append(y)
+    for y in (x, *signals[x]):
+      for u in users[y]:
+        if u in owner: continue
+        deps[u] -= 1
+        if deps[u] == 0: heapq.heappush(ready, (loops(u), order[u], u))
   if sum(map(len, programs.values())) != sum(isinstance(code(x), (TileInstruction, ChannelInstruction)) for x in topo):
     raise RuntimeError("TT role programs lost an op")
   return programs

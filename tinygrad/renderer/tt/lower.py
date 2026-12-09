@@ -209,11 +209,13 @@ def place(v:UOp, axes:tuple[UOp, ...]) -> UOp:
   return stage(replace_leaves(v, subs), "sfpu", axes)
 
 def is_contraction(v:UOp, rngs:tuple[UOp, ...]) -> bool:
-  """A reduction of a product of two tiles that each have a lane the other lacks: a matmul / matvec / conv."""
+  """A reduction of a product of two tiles that both read the reduced ranges, one of them broadcast along a range the other
+  reads (matmul, matvec, conv): that is MVMUL's job. A product of two tiles over the same ranges (sum(x*y)) is not one."""
+  red = set(rngs)
   for m in (v, *v.toposort(gate=lambda n:n.op not in (Ops.INDEX, Ops.REDUCE))):
     if m.op is Ops.MUL and all(any(x.op is Ops.INDEX for x in leaves(s)) for s in m.src):
-      la, lb = (set(value_lanes(s)) for s in m.src)
-      if la - lb and lb - la: return True
+      ra, rb = (set().union(*(x.ranges for x in leaves(s) if x.op is Ops.INDEX)) for s in m.src)
+      if ra & red and rb & red and (ra - red) != (rb - red): return True
   return False
 
 def place_reduce(red:UOp) -> UOp:
@@ -233,7 +235,7 @@ def place_reduce(red:UOp) -> UOp:
     mem = stage(read_whole_tiles(v), "read", axes)
   else:
     axes = value_lanes(v)
-    mem = stage(place(v, axes), "pack", axes)
+    mem = stage(place(replace_leaves(v, {x:read_whole_tiles(x) for x in leaves(v) if is_read(x)}), axes), "pack", axes)
   if not lane or lane[0] not in axes: raise KernelOptError("TT reduction over a lane its operand doesn't have")
   rl = lane[0]
   out = tuple(a for a in axes if a is not rl)

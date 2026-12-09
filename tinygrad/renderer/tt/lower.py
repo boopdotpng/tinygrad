@@ -1,6 +1,7 @@
 """Choose face axes from storage, then place tile values in L1, SrcA/SrcB and Dst."""
 from __future__ import annotations
-import functools, operator
+import functools, itertools, operator
+from math import prod
 from dataclasses import dataclass
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.codegen.opt.postrange import Scheduler
@@ -23,12 +24,44 @@ def drop_lane_gates(ctx:tuple[set[int], set[UOp]], idx:UOp):
 
 pm_tile_storage = pm_flatten_range+PatternMatcher([(UPat(Ops.INDEX, name="idx"), drop_lane_gates),
   (UPat(Ops.RANGE, src=(UPat(Ops.CONST, arg=1),), name="r"), lambda r: r.const_like(0))])
-pm_merge_tiles = PatternMatcher([(UPat(Ops.SINK, name="u"), lambda u: merge_ranges(u, (AxisType.WEAK,)))])
+pm_merge_tiles = PatternMatcher([(UPat(Ops.SINK, name="u"), lambda u: merge_ranges(u, lambda a,b: a.axis_type is AxisType.WEAK))])
+
+def view_dims(sink:UOp) -> dict[UOp, list[frozenset[int]]]:
+  """For every range, which view dims of each tiled access it addresses."""
+  dims: dict[UOp, list[frozenset[int]]] = {}
+  idxs = [u for u in sink.toposort() if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and u.src[0].arg.tile is not None]
+  rngs = [r for r in sink.toposort() if r.op is Ops.RANGE]
+  for idx in idxs:
+    coords = idx.src[0].arg.tile.logical_to_view_coords(idx.src[1].get_idx())
+    for r in rngs: dims.setdefault(r, []).append(frozenset(i for i,c in enumerate(coords) if r in c.simplify().ranges))
+  return dims
+
+def merge_view_dims(u:UOp):
+  # ranges that together make one view dim of every tiled access (a W narrower than a tile, stored as H*W) become one range
+  dims = view_dims(u)
+  return merge_ranges(u, lambda a,b: dims.get(a) == dims.get(b) and any(dims.get(a, [])))
+
+def split_flat(u:UOp):
+  # a kernel whose (contiguous) accesses all merged into one flat range walks the stored view's dims: split it back into them
+  for st in (x for x in u.toposort() if x.op is Ops.STORE and x.src[0].op is Ops.INDEX and x.src[0].src[0].op is Ops.PARAM):
+    if (tl:=st.src[0].src[0].arg.tile) is None: continue
+    coords = [c.simplify() for c in tl.logical_to_view_coords(st.src[0].src[1].get_idx())]
+    if all(c.op is Ops.RANGE or c.op is Ops.CONST for c in coords): continue
+    rngs = {r for c in coords for r in c.ranges}
+    if len(rngs) != 1 or int((r:=rngs.pop()).vmax)+1 != prod(tl.view_shape): continue
+    ids = itertools.count(max(x.arg[-1] for x in u.toposort() if x.op is Ops.RANGE)+1)
+    flat = r.const_like(0)
+    for n in tl.view_shape: flat = flat*n + (UOp.range(n, next(ids), r.axis_type, dtype=r.dtype) if n > 1 else r.const_like(0))
+    return graph_rewrite(u.substitute({r:flat}), sym+pm_flatten_range, name="TT split flat range")
+  return None
+
+pm_merge_view = PatternMatcher([(UPat(Ops.SINK, name="u"), split_flat), (UPat(Ops.SINK, name="u"), merge_view_dims)])
 
 def tile_lanes(sink, ren) -> Scheduler:
   """Deterministic preprocessing, not a search choice: the storage fixes the tile lanes (PADTO + SPLIT -> UPCAST), whole-tile
   storage drops the in-tile gates no reduction needs, and the parallel tile axes merge into one tile index t wherever
   their addresses allow. Search and replay (`opts_to_apply`) start from these ranges."""
+  sink = graph_rewrite(sink, pm_merge_view, name="TT view dims")
   # Recover the physical coordinates while the ranges still have their logical bounds. Thus r*w+c
   # unravels to (r,c) even when PADTO will extend the range of c past the logical row.
   choices = {}
@@ -43,8 +76,8 @@ def tile_lanes(sink, ren) -> Scheduler:
   sched = Scheduler(graph_rewrite(lower_tiled_params(sink), sym, name="TT physical storage"), ren)
   for rng, width in choices.items():
     if rng not in sched.rngs: continue
-    if rng.vmax+1 <= width//4: width = 1 << int(rng.vmax).bit_length()
-    if (rng.vmax+1) % width: rng = sched.apply_opt(Opt(OptOps.PADTO, sched.rngs.index(rng), width), append_opt=False)
+    # a lane spans the whole stored tile: PADTO doubles toward its width (each PADTO may at most quadruple an axis)
+    while (n:=int(rng.vmax)+1) % width: rng = sched.apply_opt(Opt(OptOps.PADTO, sched.rngs.index(rng), min(width, 1 << n.bit_length())), append_opt=False)
     sched.apply_opt(Opt(OptOps.SPLIT, sched.rngs.index(rng), (width, AxisType.UPCAST)), append_opt=False)
   ast = graph_rewrite(sched.ast, pm_tile_storage, ctx=(tiled, sched.reduce_ranges), name="TT whole tiles")
   return Scheduler(graph_rewrite(ast, pm_merge_tiles, name="TT tile index"), ren)
@@ -115,6 +148,7 @@ pm_engine = PatternMatcher([(UPat((Ops.ADD,Ops.SUB,Ops.MUL), src=(UPat.var("a"),
 
 def pack_store(idx,v):
   axes = storage_lanes(idx)
+  if v.dtype in dtypes.weaks: v = v.ccast(idx.dtype)
   # data movement: a tile read in the output's lane order is written back from its L1 slot, no compute
   if v.op is Ops.INDEX and v.src[0].op is Ops.PARAM and storage_lanes(v) == axes: return idx.store(stage(v, "read", axes))
   if not is_stage(v):

@@ -23,12 +23,12 @@ def mergeable_pairs(x:UOp) -> list[tuple[UOp, UOp]]:
   if x.op is Ops.REDUCE and all(y.op in pure_ops|{Ops.REDUCE} for y in x.backward_slice): return list(itertools.permutations(x.ended_ranges, 2))
   return list(itertools.pairwise(sorted(x.ended_ranges, key=lambda r: r.arg))) if x.op in {Ops.END, Ops.REDUCE} else []
 
-def merge_ranges(u:UOp, axis_types:tuple[AxisType, ...]|None=None) -> UOp|None:
+def merge_ranges(u:UOp, ok:Callable[[UOp, UOp], bool]|None=None) -> UOp|None:
   enders = {x:mergeable_pairs(x) for x in u.backward_slice if x.op in range_start}
   impure = [x for x in u.backward_slice if x.op not in pure_ops]
   for r0, r1 in dedup(p for pairs in enders.values() for p in pairs):
     if r0.axis_type is not r1.axis_type or r0 in r1.ranges or r1 in r0.ranges: continue
-    if axis_types is not None and r0.axis_type not in axis_types: continue
+    if ok is not None and not ok(r0, r1): continue
     # every op that ends r0 or r1 must merge them, and an op that isn't pure must run as often as before
     if any((r0, r1) not in pairs for x, pairs in enders.items() if {r0, r1} & set(x.ended_ranges)): continue
     if any((r0 in x.ranges) != (r1 in x.ranges) for x in impure): continue

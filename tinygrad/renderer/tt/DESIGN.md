@@ -145,6 +145,16 @@ The old backend was correct but slow for three reasons. Each is a hard rule, che
    balance, and per-core trip counts differ by at most one. This is ordinary `PADTO` + valid gating at the tile
    level, never a masked partial-tile transfer and never a core-count special case.
 
+## Matmul: port the old emitter's mechanics, not its structure
+The previous backend's `renderer/tt/matrix.py` (`git show 1402df50f:tinygrad/renderer/tt/matrix.py`, deleted in
+60c64cf88) was a very high-performance matmul; its tuning history is `git log 1402df50f --grep="TT matmul"` (grid search
+cost model calibrated on ~10 B/cycle slab feed, K slabs, M×N passes when the window exceeds L1, multicast slabs, last
+blocks computing only kept faces, transposed B through the SrcA unpacker, epilogue operands beside the accumulator,
+fidelity phases). Reuse those mechanics and measured numbers: the block / slab / pass choices become Opts (`OptOps.TC`
+for the lane triple, `SPLIT → GLOBAL / LOOP` for grid and slabs) picked by the cost model; the instruction sequences
+(MOP/replay of `MVMUL`, unpack configs, fidelity phases) become isel patterns for `FPU(MVMUL)` / `UNPACK`. Don't paste
+`emit_matrix` back as a special-case compiler: it walks a schedule and emits, which this design forbids.
+
 ## Copy from tinygrad, don't invent
 - **Sync PM = `pm_implicit_barriers`** (`codegen/__init__.py`): `add_raw_barrier` matches an `AFTER` on a LOCAL
   buffer whose deps store to it (read-after-write → our `WAIT(full)`/`SIGNAL(full)`), `add_war_barrier` matches the

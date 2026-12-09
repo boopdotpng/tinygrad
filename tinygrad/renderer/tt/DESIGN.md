@@ -80,6 +80,14 @@ The FPU is the default for tile math; the SFPU only does what the FPU cannot.
   kernel. Placement picks the port by this rule; for elementwise ops the transposed operand is the SrcA one.
 - **SFPU:** transcendentals, `DIV`/reciprocal, compares / `WHERE`, casts, integer and bitwise ALU, and any op whose
   operands live in Dst already (e.g. an epilogue after `MVMUL`). One SFPU node = one fused ALU DAG over Dst tiles.
+- **Transcendentals run entirely in fp32 on the SFPU.** A decomposed transcendental (exp, log, sin, atan, acosh, pow...
+  and the add/mul/where chains of their polynomials) is one fused SFPU program on fp32 values in Dst, full precision.
+  Its intermediate adds/muls never bounce to the FPU (pack → unpack → TF32). TF32 applies only to FPU ops on values
+  read from memory; a transcendental test failing on precision is a placement bug, not a "known limit".
+- **Reductions split between the FPU and the SFPU.** The FPU does the bulk: `GAPOOL`/`GMPOOL` (or `MVMUL` by a ones
+  tile) reduce a tile down to one column. The SFPU finishes the rest (the lanes left in that column, the identity
+  for padded lanes, max/min/integer/bool cases). A reduction done entirely on the SFPU is too slow. Check how
+  the archive and the old backend (`1402df50f`) feed the ones/scaler operand.
 - Anything matching neither (unsupported operand read, dtype) is a named `KernelOptError`, never a silent fallback.
 - **float32 on the FPU is TF32, and that's accepted.** SrcA/SrcB hold 19-bit values (TF32), so FPU math on float32
   rounds its operands; Dst accumulates in fp32. Don't route float32 to the SFPU to get exact fp32, and don't split

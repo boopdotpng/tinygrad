@@ -15,7 +15,7 @@ ABI = ("zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", *(f"a{i}" f
        *(f"t{i}" for i in range(3, 7)))
 GP, TP = 3, 4
 GP_BASE = hw.CTRL_BASE + 0x800 # the TT lowering pins gp here and tp at INSTRN_BUF (renderer/tt/rv32.py)
-# the Tensix semaphores the 5-role lowering uses (renderer/tt/lower.py), checked against it in test_tt_viz
+# the Tensix semaphores the 5-role lowering uses (DESIGN.md "Sync"), named for disassembly
 SEMAPHORES = {0: "SEM_UNP_FREE", 1: "SEM_MATH_PACK", 2: "SEM_UNP_DONE"}
 MOP_CFG_BASE = 0xFFB80000
 LOCAL_MEM, RETURN_PC, TRISC_ID, DEBUG_REGS = 0xFFB00000, 0xFFB007F0, 0xFFB007F4, 0xFFB12000

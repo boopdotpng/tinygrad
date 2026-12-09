@@ -1,6 +1,6 @@
 """Reference numpy evaluator for plain tinygrad kernel SINKs (`eval_uop_sink`): one numpy axis per RANGE, NaN-poisoned tiled buffers."""
 from __future__ import annotations
-import itertools, random
+import itertools
 import numpy as np
 from dataclasses import dataclass
 from tinygrad.dtype import AddrSpace, DType, dtypes, _to_np_dtype
@@ -126,7 +126,7 @@ def unpack_tiled(raw:np.ndarray, tl:TileLayout|None, shape:tuple[int, ...]) -> n
     arr = arr.reshape(pshape).transpose(tuple(np.argsort(tl.perm)))
   return arr.reshape(shape).copy()
 
-def eval_uop_sink(sink:UOp, bufs:dict[int, np.ndarray], scalar_args:dict[int, int], *, role_seed:int|None=None) -> None:
+def eval_uop_sink(sink:UOp, bufs:dict[int, np.ndarray], scalar_args:dict[int, int]) -> None:
   """Execute a plain kernel SINK, with one NumPy axis per RANGE and one flat array per buffer PARAM."""
   cache: dict[UOp, LaneVal] = {}
   written: set[int] = set()
@@ -207,9 +207,6 @@ def eval_uop_sink(sink:UOp, bufs:dict[int, np.ndarray], scalar_args:dict[int, in
     def iterations(axes):
       return itertools.product(*(range(r.src[0].arg) for r in axes))
     globals_ = tuple(r for r in sink.toposort() if r.op is Ops.RANGE and r.axis_type is AxisType.GLOBAL)
-    from tinygrad.renderer.tt.roles import role_schedule, RING_DEPTH
-    schedule = role_schedule(sink) if role_seed is not None else None
-    rng = random.Random(role_seed)
     for core in iterations(globals_):
       coords.update(zip(globals_, core))
       visited: dict[UOp, tuple[int, ...]] = {}
@@ -229,42 +226,7 @@ def eval_uop_sink(sink:UOp, bufs:dict[int, np.ndarray], scalar_args:dict[int, in
         else:
           for src in u.src: execute(src)
           if u.op is Ops.STORE: store(u)
-      if schedule is None:
-        execute(sink)
-        continue
-      # Different versions of an L1 window occupy different ring slots. Src and Dst are single-buffered.
-      slots = {b:[v.copy() for _ in range(RING_DEPTH if b.addrspace is AddrSpace.LOCAL else 1)] for b,v in temps.items()}
-      published, released = dict.fromkeys(buffers,0), dict.fromkeys(buffers,0)
-      def actions(program):
-        for flat, step in enumerate(iterations(schedule.loops)):
-          for ins in program:
-            if flat % ins.period == ins.phase: yield ins, flat//ins.period, step
-      threads = [actions(p) for p in schedule.programs.values()]
-      heads = [next(t,None) for t in threads]
-      bindings: list[dict[UOp,np.ndarray]] = [{} for _ in threads]
-      while any(heads):
-        ready = [i for i,h in enumerate(heads) if h is not None and
-                 (h[0].op != "wait" or published[h[0].node] > h[1]) and
-                 (h[0].op != "reserve" or released[h[0].node] + len(slots[h[0].node]) > h[1])]
-        assert ready, f"deadlocked TT roles at {[(h[0].op,h[1],h[2]) if h else None for h in heads]}"
-        i = rng.choice(ready)
-        head = heads[i]
-        assert head is not None
-        ins, version, step = head
-        b = ins.node
-        if ins.op == "store":
-          coords.update(zip(schedule.loops, step))
-          temps.update(bindings[i])
-          store(b)
-        elif ins.op in ("wait","reserve"): bindings[i][b] = slots[b][version % len(slots[b])]
-        elif ins.op == "publish":
-          assert published[b] == version
-          published[b] += 1
-        elif ins.op == "release":
-          assert released[b] == version
-          released[b] += 1
-        heads[i] = next(threads[i],None)
-      assert published == released, "unconsumed TT handoff"
+      execute(sink)
     return
   structure = (Ops.END, Ops.NOOP, Ops.SINK)
   supported = GroupOp.Elementwise | {Ops.RANGE, Ops.CONST, Ops.REDUCE, Ops.STORE, Ops.INDEX, Ops.STAGE, *structure}

@@ -1,0 +1,103 @@
+"""Choose face axes from storage, then place tile values in L1, SrcA/SrcB and Dst."""
+from __future__ import annotations
+from dataclasses import dataclass
+from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
+from tinygrad.codegen.opt.postrange import Scheduler
+from tinygrad.codegen.simplify import pm_flatten_range
+from tinygrad.codegen.tile import lower_tiled_params
+from tinygrad.dtype import AddrSpace, dtypes
+from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, StageOpts, UOp, UPat, graph_rewrite
+from tinygrad.uop.symbolic import sym
+
+def schedule_tiles(sink, ren):
+  # Recover the physical coordinates while the ranges still have their logical bounds. Thus r*w+c
+  # unravels to (r,c) even when PADTO will extend the range of c past the logical row.
+  choices = {}
+  stores = [st.src[0] for st in sink.toposort() if st.op is Ops.STORE]
+  reductions = {r for u in sink.toposort() if u.op is Ops.REDUCE for r in u.src[1:]}
+  for idx in (*stores, *(i for i in sink.toposort() if i.op is Ops.INDEX and i not in stores)):
+    if idx.src[0].op is not Ops.PARAM or (tl:=idx.src[0].arg.tile) is None: continue
+    for coord, width in zip(tl.logical_to_view_coords(idx.src[1].get_idx())[-2:], tl.tile):
+      r = coord.simplify()
+      if r.op is Ops.RANGE and width > 1 and (idx in stores or r in reductions): choices.setdefault(r, width)
+  sched = Scheduler(graph_rewrite(lower_tiled_params(sink), sym, name="TT physical storage"), ren)
+  if sched.ast.arg.opts_to_apply is not None:
+    for opt in sched.ast.arg.opts_to_apply: sched.apply_opt(opt)
+  else:
+    for rng, width in choices.items():
+      if rng not in sched.rngs: continue
+      if rng.vmax+1 <= width//4: width = 1 << int(rng.vmax).bit_length()
+      if (rng.vmax+1) % width: rng = sched.apply_opt(Opt(OptOps.PADTO, sched.rngs.index(rng), width))
+      sched.apply_opt(Opt(OptOps.SPLIT, sched.rngs.index(rng), (width, AxisType.UPCAST)))
+    workers = ren.target.get("workers", 1)
+    for rng in [sched.rngs[i] for i in reversed(sched.axes_of(AxisType.WEAK, reduce=False))]:
+      axis = sched.rngs.index(rng)
+      extent = int(rng.vmax)+1
+      factor = next(n for n in range(min(extent, workers), 0, -1) if extent % n == 0)
+      if factor > 1:
+        sched.apply_opt(Opt(OptOps.SPLIT, axis, (factor, AxisType.GLOBAL, True)))
+        workers //= factor
+    for rng in [r for r in sched.rngs if r.axis_type is AxisType.WEAK]:
+      sched.apply_opt(Opt(OptOps.SPLIT, sched.rngs.index(rng), (0, AxisType.LOOP)))
+  return graph_rewrite(sched.get_optimized_ast(), sym+pm_flatten_range, name="TT scheduled faces")
+
+@dataclass(frozen=True)
+class TileStage(StageOpts):
+  engine: str = ""
+
+def lanes(u:UOp):
+  return tuple(sorted((r for r in u.ranges if r.axis_type is AxisType.UPCAST), key=lambda r:r.axis_id))
+
+def storage_lanes(idx):
+  off = idx.src[1].get_idx()
+  def stride(r):
+    delta = (off.substitute({r:r.const_like(1)})-off.substitute({r:r.const_like(0)})).simplify()
+    if delta.vmin != delta.vmax: raise KernelOptError("TT non-affine in-tile coordinate")
+    return int(delta.vmin)
+  return tuple(sorted(lanes(idx), key=stride, reverse=True))
+
+def stage(v, engine, axes):
+  space = AddrSpace.LOCAL if engine in ("read", "pack") else AddrSpace.REG
+  return v.stage(*axes, arg=TileStage(None,space,engine=engine)).index(*axes)
+
+def operands(x):
+  if x.op is Ops.INDEX: return (x,)
+  return tuple(dict.fromkeys(s for v in x.toposort(gate=lambda n:n.op is not Ops.INDEX) for s in v.src if s.op is Ops.INDEX))
+
+def is_stage(x): return x.op is Ops.INDEX and x.src[0].op is Ops.STAGE
+
+def source(x, port, axes):
+  if x.op is Ops.INDEX and x.src[0].op is Ops.PARAM:
+    mem = stage(x, "read", axes)
+  elif is_stage(x):
+    mem = stage(x, "pack", axes)
+  else: return None
+  return stage(mem, port, axes)
+
+def place_fpu(x,a,b):
+  if x.dtype not in (dtypes.float, dtypes.half, dtypes.bfloat16): return None
+  if not all(is_stage(v) or (v.op is Ops.INDEX and v.src[0].op is Ops.PARAM) for v in (a,b)): return None
+  def layout(v): return v.src[1:] if is_stage(v) else storage_lanes(v)
+  if layout(a) != layout(b): return None
+  axes = layout(a)
+  return stage(x.replace(src=(source(a,"srca",axes),source(b,"srcb",axes))), "elw", axes)
+
+pm_sub = PatternMatcher([(UPat.var("a")+(UPat.var("b")*UPat.cvar("c")), lambda a,b,c: a.alu(Ops.SUB,b) if c.val == -1 else None)])
+
+pm_engine = PatternMatcher([(UPat((Ops.ADD,Ops.SUB,Ops.MUL), src=(UPat.var("a"),UPat.var("b")), name="x"), place_fpu)])
+
+def pack_store(idx,v):
+  axes = storage_lanes(idx)
+  if not is_stage(v):
+    reads = [x for x in operands(v) if not is_stage(x)]
+    if any(storage_lanes(x) != axes for x in reads): raise KernelOptError("TT SFPU operand needs a tile broadcast or transpose")
+    v = stage(v.substitute({x:source(x,"dst",axes) for x in reads},walk=True), "sfpu", axes)
+  if v.src[1:] != axes: raise KernelOptError("TT pack needs tile transpose")
+  return idx.store(stage(v,"pack",axes))
+
+pm_output = PatternMatcher([(UPat(Ops.INDEX, name="idx").store(UPat.var("v")), pack_store)])
+
+def stage_tiles(sink):
+  sink = graph_rewrite(sink, pm_sub, name="TT subtract")
+  sink = graph_rewrite(sink, pm_engine, walk=True, name="TT place FPU ops")
+  return graph_rewrite(sink, pm_output, walk=True, name="TT place SFPU and pack")

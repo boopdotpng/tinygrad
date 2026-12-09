@@ -1,8 +1,10 @@
 """Select tile instructions from staged UOps and assign their issuing RISCs."""
+import functools, operator
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from tinygrad.codegen.opt import KernelOptError
 from tinygrad.dtype import dtypes
+from tinygrad.helpers import dedup
 from tinygrad.uop import FastEnum, GroupOp, Ops, auto
 from tinygrad.uop.ops import PatternMatcher, UOp, UPat, graph_rewrite
 
@@ -20,16 +22,20 @@ issuers = {TTOps.READ:"ncrisc", TTOps.MCAST:"ncrisc", TTOps.WRITE:"brisc", TTOps
            TTOps.FPU:"trisc1", TTOps.SFPU:"trisc1", TTOps.PACK:"trisc2"}
 
 def tile_address(idx, axes):
+  """(buffer, byte offset of the tile, tile-level gate). An in-tile gate would need a masked transfer: that is a storage
+  bug upstream, never something a transfer patches."""
   if idx.src[0].op is not Ops.PARAM: raise KernelOptError("TT tile address needs PARAM")
   offset = idx.src[1]
-  if offset.get_valid().simplify().vmin != 1: raise KernelOptError("TT masked tile transfer")
+  clauses = tuple(offset.get_valid().split_uop(Ops.AND)) if offset.op is Ops.WHERE else ()
+  if any(r in axes for c in clauses for r in c.ranges): raise KernelOptError("TT masked partial-tile transfer")
+  gate = functools.reduce(operator.and_, clauses) if clauses else UOp.const(True, dtypes.bool)
   base = offset.get_idx().substitute({r:r.const_like(0) for r in axes}).simplify()
   lane = base.const_like(0)
   for r in axes: lane = lane * (int(r.vmax)+1) + r
   linear = (base+lane).simplify()
   if Counter(linear.split_uop(Ops.ADD)) != Counter(offset.get_idx().simplify().split_uop(Ops.ADD)):
     raise KernelOptError("TT transfer needs contiguous tile lanes")
-  return idx.src[0], (base*idx.dtype.itemsize).simplify()
+  return idx.src[0], (base*idx.dtype.itemsize).simplify(), gate
 
 def select_stage(idx, st):
   value, *axes = st.src
@@ -49,7 +55,8 @@ def select_stage(idx, st):
 def select_write(idx, value):
   from tinygrad.renderer.tt.lower import storage_lanes
   axes = storage_lanes(idx)
-  return UOp.ins(TileInstruction(TTOps.WRITE, tuple(int(r.vmax)+1 for r in axes)), (*tile_address(idx, axes),value), dtypes.void)
+  buf, off, gate = tile_address(idx, axes)
+  return UOp.ins(TileInstruction(TTOps.WRITE, tuple(int(r.vmax)+1 for r in axes)), (buf, off, gate, value), dtypes.void)
 
 pm_tile_ops = PatternMatcher([
   (UPat(Ops.INDEX, src=(UPat(Ops.STAGE, name="st"),), allow_any_len=True, name="idx"), select_stage),
@@ -82,17 +89,49 @@ class ChannelInstruction:
 def tile_ins(x):
   return x.body.arg.code if x.op is Ops.CALL and x.body.op is Ops.NATIVE and isinstance(x.body.arg.code, TileInstruction) else None
 
+def code(x):
+  return x.body.arg.code if x.op is Ops.CALL and x.body.op is Ops.NATIVE else None
+
+def tile_gate(x) -> UOp:
+  """The tile-level valid of the step a tile op belongs to: READ/WRITE carry it, the rest inherit it from their operands."""
+  ins = tile_ins(x)
+  if ins.op is TTOps.READ: return x.src_without_body[2]
+  if ins.op is TTOps.WRITE: return x.src_without_body[2]
+  gates = dedup(tile_gate(p) for arg in x.src_without_body for p in tile_operands(arg))
+  return functools.reduce(operator.and_, gates) if gates else UOp.const(True, dtypes.bool)
+
+def tile_operands(arg):
+  """The tile ops whose values `arg` (an operand of a tile op) reads: directly, or through an SFPU ALU DAG."""
+  if tile_ins(arg) is not None: return [arg]
+  if arg.op is Ops.AFTER: return tile_operands(arg.src[0])
+  if arg.op in GroupOp.ALU or arg.op in (Ops.CAST, Ops.BITCAST): return dedup(p for s in arg.src for p in tile_operands(s))
+  return []
+
+def role_programs(sink) -> dict[str, list[UOp]]:
+  """A role's program: the tile and channel ops it issues, in the graph's topological order. Simulation and isel share it."""
+  programs: dict[str, list[UOp]] = defaultdict(list)
+  for x in sink.toposort():
+    if isinstance(ins:=code(x), (TileInstruction, ChannelInstruction)): programs[ins.role].append(x)
+  return programs
+
+def event_owner(sink) -> dict[UOp, UOp]:
+  """The tile op each WAIT (a source of it) or SIGNAL (after it) synchronizes: the event runs in its loops, under its gate."""
+  owner = {}
+  for x in sink.toposort():
+    if tile_ins(x) is None: continue
+    for s in x.src_without_body:
+      if isinstance(code(s), ChannelInstruction): owner[s] = x
+  for x in sink.toposort():
+    if isinstance(code(x), ChannelInstruction) and code(x).op is TTOps.SIGNAL: owner[x] = x.src_without_body[0]
+  return owner
+
 def discover_edges(ctx, x):
   if (consumer:=tile_ins(x)) is None: return None
-  def operands(arg):
-    if (producer:=tile_ins(arg)) is not None:
-      yield arg, producer
-    elif arg.op in GroupOp.ALU or arg.op in (Ops.CAST,Ops.BITCAST):
-      for s in arg.src: yield from operands(s)
   for arg in x.src_without_body:
-    for p, prod in operands(arg):
+    for p in tile_operands(arg):
+      prod = tile_ins(p)
       if prod.role == consumer.role or (prod.op is TTOps.UNPACK and prod.mode in ("srca","srcb")): continue
-      kind = {(TTOps.READ,TTOps.UNPACK):"CB", (TTOps.PACK,TTOps.WRITE):"CB",
+      kind = {(TTOps.READ,TTOps.UNPACK):"CB", (TTOps.PACK,TTOps.WRITE):"CB", (TTOps.READ,TTOps.WRITE):"CB",
               (TTOps.UNPACK,TTOps.SFPU):"UNPACK_TO_DEST", (TTOps.FPU,TTOps.PACK):"MATH_PACK",
               (TTOps.SFPU,TTOps.PACK):"MATH_PACK"}.get((prod.op,consumer.op))
       if kind is None: raise KernelOptError(f"TT unsupported channel {prod.op} to {consumer.op}")
@@ -121,20 +160,15 @@ def verify_channels(sink, iterations:int, depth:int, seed:int=0):
   """Run one coroutine per issuer, using independent full/free credits on every channel."""
   import random
   if iterations < 1 or depth < 1: raise KernelOptError("TT invalid channel simulation bounds")
-  programs = defaultdict(list)
   initial = {}
   for node in sink.toposort():
-    if node.op is not Ops.CALL or node.body.op is not Ops.NATIVE: continue
-    ins = node.body.arg.code
-    if isinstance(ins, ChannelInstruction):
-      initial[ins.channel,False] = 0
-      initial[ins.channel,True] = depth if ins.channel.kind == "CB" else 1
-    if isinstance(ins,(ChannelInstruction,TileInstruction)): programs[ins.role].append(ins)
+    if isinstance(ins:=code(node), ChannelInstruction):
+      initial[ins.channel,False], initial[ins.channel,True] = 0, depth
   credits = initial.copy()
   def run(program):
     for _ in range(iterations):
-      for ins in program:
-        if isinstance(ins,ChannelInstruction):
+      for x in program:
+        if isinstance(ins:=code(x), ChannelInstruction):
           key = ins.channel,ins.free
           if ins.op is TTOps.WAIT:
             while not credits[key]: yield False
@@ -142,7 +176,7 @@ def verify_channels(sink, iterations:int, depth:int, seed:int=0):
           else: credits[key] += 1
         yield True
   rng = random.Random(seed)
-  roles = [run(program) for program in programs.values()]
+  roles = [run(program) for program in role_programs(sink).values()]
   while roles:
     rng.shuffle(roles)
     progress = False

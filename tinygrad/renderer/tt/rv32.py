@@ -114,7 +114,9 @@ def _load_consts(x:UOp) -> UOp|None:
   return x.replace(src=(x.body,) + nsrc) if nsrc != all_srcs else None
 
 def _isel_special(grid_2d:bool, s:UOp) -> UOp:
-  if s.arg == "gidx0": addr = hw.CORE_X if grid_2d else hw.CORE_ID
+  # the core's identity, written to low L1 at boot (hw.h): one LW of its slot
+  if s.arg in ("core.id", "core.x", "core.y"): addr = {"core.id":hw.CORE_ID, "core.x":hw.CORE_X, "core.y":hw.CORE_Y}[s.arg]
+  elif s.arg == "gidx0": addr = hw.CORE_X if grid_2d else hw.CORE_ID
   elif s.arg == "gidx1": addr = hw.CORE_Y
   else: raise NotImplementedError(f"unsupported TT SPECIAL {s.arg}")
   return UOp.ins(RVOps.LW_ABS, (_cc(addr),), dtypes.int32)

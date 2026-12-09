@@ -201,7 +201,9 @@ def materialize_cross_device_src(dest:UOp, src:UOp):
     return dest.store(done.reshape(src.max_shape).shrink_to(src.shape))
   if dest_tl is not None and not _can_compute(src.device):
     from tinygrad.device import host_of
-    host = dest.device if _can_compute(dest.device) else (host_of(dest.device) if isinstance(dest.device, str) else "CPU")
+    # the host lays out the tiles, as it takes them apart in the other direction: the device then gets whole tiles
+    host = host_of(dest.device) if isinstance(dest.device, str) else "CPU"
+    if not _can_compute(host): host = dest.device
     if _can_compute(host):
       raw = UOp.alloc((src.max_numel(),), src.dtype, device=host)
       return dest.store(raw.after(raw.store(src.reshape((src.max_numel(),)))).reshape(src.max_shape).shrink_to(src.shape))

@@ -194,9 +194,15 @@ def select_unpack(s:Step, x:UOp):
           ins(tensix.STALLWAIT, stall=tensix.Stall.UNPACK, wait=tensix.Wait.TRISC_CFG),
           ins(tensix.UNPACR, unpacker=0, steps=0x11, per_ctx=1, last=1), ins(tensix.STALLWAIT, stall=tensix.Stall.SYNC, wait=tensix.Wait.UNPACK0))
 
+_AM = cfg.ADDR_MOD
 MATH_CONFIG = (config(cfg.MATH.fp32_dst_acc(1), cfg.MATH.sfpu_fp32_acc(1), cfg.MATH.dst_fmt(cfg.DataFormat.FLOAT32)),
-               config(cfg.ADDR_MOD[1].srca_incr(8), cfg.ADDR_MOD[1].srcb_incr(8), cfg.ADDR_MOD[1].dst_incr(8)))
-ELW = {"ELWADD":tensix.ELWADD, "ELWSUB":tensix.ELWSUB}
+               # 1: next 8 rows of both sources and Dst. 2: next fidelity phase over the same rows. 3: the block's last phase done.
+               config(_AM[1].srca_incr(8), _AM[1].srcb_incr(8), _AM[1].dst_incr(8),
+                      _AM[2].srca_clear(1), _AM[2].srcb_clear(1), _AM[2].dst_cr(1), _AM[2].fidelity_incr(1),
+                      _AM[3].srca_clear(1), _AM[3].srcb_clear(1), _AM[3].dst_incr(8), _AM[3].dst_c_to_cr(1), _AM[3].fidelity_clear(1)))
+ELW = {"ELWADD":tensix.ELWADD, "ELWSUB":tensix.ELWSUB, "ELWMUL":tensix.ELWMUL}
+# ELWMUL multiplies the TF32 mantissas in four fidelity phases (HiFi4), each adding into Dst; ADD/SUB need one pass
+PHASES = {"ELWADD":1, "ELWSUB":1, "ELWMUL":4}
 
 def select_fpu(s:Step, x:UOp):
   i, p = tile_ins(x), s.p
@@ -204,8 +210,12 @@ def select_fpu(s:Step, x:UOp):
   p.words(*MATH_CONFIG)
   p.push(imm_word(tensix.SETC16, s.half(), word=cfg.THREAD.dst_offset.word))
   p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.MATH, wait=tensix.Wait.SRCA_VLD|tensix.Wait.SRCB_VLD))
-  blocks = tile_rows(x)//8
-  p.words(*(ins(ELW[i.mode], release=3 if b == blocks-1 else 0, addr_mod=1, dst=s.res.dst[x]) for b in range(blocks)))
+  blocks, phases = tile_rows(x)//8, PHASES[i.mode]
+  for ph in range(phases):
+    for b in range(blocks):
+      last = b == blocks-1
+      mod = 1 if not last else 1 if phases == 1 else 2 if ph < phases-1 else 3
+      p.word(ins(ELW[i.mode], release=3 if last and ph == phases-1 else 0, addr_mod=mod, dst=s.res.dst[x]))
 
 def select_sfpu(s:Step, x:UOp):
   from tinygrad.renderer.tt.sfpu import build_sfpu_program, compile_sfpu_dag, dst_load, dst_store, param_word, scalar_word

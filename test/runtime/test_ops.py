@@ -22,6 +22,14 @@ NAN_UNSAFE = Device.DEFAULT == "WEBGPU" or isinstance(Device[Device.DEFAULT].ren
 def slow_test(test_func):
   return unittest.skipIf(getenv("SKIP_SLOW_TEST"), "Skipping slow test")(test_func)
 
+# TT runs float32 tile math on the FPU, whose source registers hold TF32 (10 mantissa bits): like ALLOW_TF32 on CUDA, its
+# float32 results compare at TF32 precision. An operand rounds by up to 2**-11 of itself, so the error scales with the
+# magnitudes going in (bounded by the largest result), not with each result: e.g. a+b that cancels keeps a's rounding.
+TF32_EPS = 2**-10
+def tf32_tolerance(out:np.ndarray, ref:np.ndarray, atol:float, rtol:float) -> tuple[float, float]:
+  if Device.DEFAULT != "TT" or out.dtype != np.float32 or not (finite:=np.abs(ref[np.isfinite(ref)])).size: return atol, rtol
+  return max(atol, 4*TF32_EPS*max(1.0, float(finite.max()))), max(rtol, 2*TF32_EPS)
+
 def helper_test_op(shps, torch_fxn, tinygrad_fxn=None, atol=1e-6, rtol=1e-3, grad_atol=1e-4, grad_rtol=1e-3,
                    forward_only=False, vals=None, low=-2, high=2):
   if tinygrad_fxn is None: tinygrad_fxn = torch_fxn
@@ -43,6 +51,7 @@ def helper_test_op(shps, torch_fxn, tinygrad_fxn=None, atol=1e-6, rtol=1e-3, gra
   def compare(s, tinygrad_output, torch_output, atol, rtol):
     if COMPILE_ONLY: return
     if PRINT_TENSORS or DEBUG >= 6: print(s, tinygrad_output, torch_output)
+    atol, rtol = tf32_tolerance(tinygrad_output, torch_output, atol, rtol)
     try:
       assert tinygrad_output.shape == torch_output.shape, f"shape mismatch: tinygrad={tinygrad_output.shape} | torch={torch_output.shape}"
       assert tinygrad_output.dtype == torch_output.dtype, f"dtype mismatch: tinygrad={tinygrad_output.dtype} | torch={torch_output.dtype}"

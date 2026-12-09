@@ -18,6 +18,7 @@ class TileInstruction:
   mode: str = ""
   role: str = ""
   consumer: bytes = b""   # a SrcA/SrcB UNPACK feeds exactly one FPU op (`TileStage.consumer`)
+  bcast: str = ""         # a SrcB UNPACK's broadcast: "", "row", "col" (a row vector transposed into column 0), "scalar"
 
 issuers = {TTOps.READ:"ncrisc", TTOps.MCAST:"ncrisc", TTOps.WRITE:"brisc", TTOps.UNPACK:"trisc0",
            TTOps.FPU:"trisc1", TTOps.SFPU:"trisc1", TTOps.PACK:"trisc2"}
@@ -51,7 +52,7 @@ def select_stage(idx, st):
   elif mode == "sfpu": op, args = TTOps.SFPU, (value,)
   elif mode == "pack": op, args = TTOps.PACK, (value,)
   else: raise KernelOptError(f"TT unknown stage engine {mode}")
-  return UOp.ins(TileInstruction(op, shape, mode, consumer=st.arg.consumer), args, idx.dtype)
+  return UOp.ins(TileInstruction(op, shape, mode, consumer=st.arg.consumer, bcast=st.arg.bcast), args, idx.dtype)
 
 def select_write(idx, value):
   from tinygrad.renderer.tt.lower import storage_lanes

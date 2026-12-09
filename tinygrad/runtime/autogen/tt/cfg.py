@@ -182,6 +182,7 @@ class UnpackerCfg:
   offset_addr: tuple[Field, ...]
   dst_addr: tuple[Field, ...]
   tile_x_dim: tuple[Field, ...]
+  out_base: Field  # ADDR_BASE_REG_1_Base: bytes added to the SrcA/SrcB address the unpack writes (Ystride units are bytes too)
 
   @staticmethod
   def unit(i: int) -> UnpackerCfg:
@@ -216,6 +217,7 @@ class UnpackerCfg:
       offset_addr=tuple(_c(sec + 28 + c, 0, 16, f"{p}.offset_addr[{c}]") for c in range(min(n, 4))),
       dst_addr=tuple(_c(sec + 20 + (c >> 1), (c & 1) * 16, 16, f"{p}.dst_addr[{c}]") for c in range(4)),
       tile_x_dim=tuple(_c(sec + 22 + (c >> 1), (c & 1) * 16, 16, f"{p}.tile_x_dim[{c}]") for c in range(4)),
+      out_base=_c(49 if i == 0 else 61, 0, 18, f"{p}.out_base"),
     )
 
 UNPACK = (UnpackerCfg.unit(0), UnpackerCfg.unit(1))

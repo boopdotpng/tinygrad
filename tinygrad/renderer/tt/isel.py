@@ -149,21 +149,35 @@ def select_event(s:Step, x:UOp):
   else:
     p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.SYNC, wait=UNIT_WAIT[e.role]), ins(tensix.SEMPOST if producer else tensix.SEMGET, sems=sems))
 
+GRANULE = 64  # NoC transfers move whole aligned 64-byte granules: a smaller read fetches the granule holding it
+
+def small_read(x:UOp) -> bool: return tile_ins(x).op is TTOps.READ and prod(tile_ins(x).shape)*cb_dtype(x).itemsize < GRANULE
+
 def select_dma(s:Step, x:UOp):
   i, (buf, off, *_) = tile_ins(x), x.src_without_body
   write = i.op is TTOps.WRITE
   cb = tile_operands(x.src_without_body[3])[0] if write else x
-  s.p.kapi(hw.KAPI_DMA, off.substitute(s.subs), UOp.ins(RVOps.ADDI, (S0, _cc(8*buf.arg.slot)), dtypes.int32), s.slot(cb),
+  off = off.substitute(s.subs)
+  if small_read(x): off = off & _cc(~(GRANULE-1))
+  s.p.kapi(hw.KAPI_DMA, off, UOp.ins(RVOps.ADDI, (S0, _cc(8*buf.arg.slot)), dtypes.int32), s.slot(cb),
            s.res.slot[cb], 0, int(write), int(not write))
 
-def unpack_ab_config(unit:int, n:int, dt) -> list[UOp]:
+def cb_data(s:Step, cb:UOp) -> UOp:
+  """L1 address of a CB slot's data: a small read's datums sit at their offset within the granule it fetched."""
+  if small_read(cb): return s.slot(cb) + (cb.src_without_body[1].substitute(s.subs) & _cc(GRANULE-1))
+  return s.slot(cb)
+
+SRCB_COL_ROW = 16  # TRNSPSRCB transposes SrcB rows 16..31: a column-broadcast operand is unpacked there
+
+def unpack_ab_config(unit:int, n:int, dt, row:int=0) -> list[UOp]:
   up, fmt = cfg.UNPACK[unit], FMT[dt]
   src_fmt = cfg.DataFormat.TF32 if dt is dtypes.float else fmt
+  if unit == 1 and row and dt not in (dtypes.float, dtypes.half, dtypes.bfloat16): raise KernelOptError(f"TT SrcB row offset for {dt}")
   fields = [up.in_fmt(fmt), up.out_fmt(src_fmt), up.x_dim(n), up.y_dim(1), up.z_dim(1), up.override_fmt(1), up.transpose(0),
             up.lf8_e4m3(0), up.row_stride(16*dt.itemsize), up.face_stride(n*dt.itemsize), up.context_in_fmt[0](fmt),
             up.context_out_fmt[0](src_fmt), up.disable_zero_compress[0](1), up.unpack_to_dst[0](0)]
   if unit == 0: fields += [up.add_dst_addr_cntr(1), up.tile_x_dim[0](n), up.dst_addr[0](64), cfg.MATH.srca_fmt(src_fmt)]
-  else: fields.append(cfg.MATH.srcb_fmt(src_fmt))
+  else: fields += [cfg.MATH.srcb_fmt(src_fmt), up.out_base(row*16*(4 if dt is dtypes.float else 2))]
   words = [config(*fields, pre_stall=(tensix.Stall.SYNC, (tensix.Wait.UNPACK0, tensix.Wait.UNPACK1)[unit]))]
   return words + [config(cfg.THREAD.srca_override_addr(1))] if unit == 0 else words
 
@@ -173,8 +187,8 @@ def select_unpack(s:Step, x:UOp):
   n, dt = prod(i.shape), cb_dtype(src)
   if i.mode in ("srca", "srcb"):
     unit = int(i.mode == "srcb")
-    p.words(*unpack_ab_config(unit, n, dt))
-    p.l1_reg(s.slot(src), 4+unit)
+    p.words(*unpack_ab_config(unit, n, dt, SRCB_COL_ROW if i.bcast == "col" else 0))
+    p.l1_reg(cb_data(s, src), 4+unit)
     p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.CFG, wait=tensix.Wait.THCON|tensix.Wait.UNPACK0|tensix.Wait.UNPACK1),
             ins(tensix.WRCFG, gpr=4+unit, word=cfg.UNPACK[unit].base_addr[0].word), ins(tensix.NOP), ins(tensix.NOP),
             ins(tensix.SETADCXX, counters=(tensix.Adc.UNPACK0, tensix.Adc.UNPACK1)[unit], x_end=n-1),
@@ -185,7 +199,7 @@ def select_unpack(s:Step, x:UOp):
   # Unpacker 0 writes the tile straight into Dst rows (fp32 keeps every bit; SrcA would round it to TF32).
   dst_word = cfg.UNPACK[0].dst_addr[0].word
   p.words(config(*_unpack_sets(n, 0, dt, 0), pre_stall=(tensix.Stall.SYNC, tensix.Wait.UNPACK0)), config(cfg.THREAD.srca_override_addr(0)))
-  p.l1_reg(s.slot(src), 4)
+  p.l1_reg(cb_data(s, src), 4)
   p.dma_reg(_cc(64) + (s.half() + _cc(s.res.dst[x])) * 16, 6)
   p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.CFG, wait=tensix.Wait.THCON|tensix.Wait.UNPACK0),
           ins(tensix.WRCFG, gpr=4, word=cfg.UNPACK[0].base_addr[0].word), ins(tensix.WRCFG, gpr=6, word=dst_word),
@@ -195,27 +209,38 @@ def select_unpack(s:Step, x:UOp):
           ins(tensix.UNPACR, unpacker=0, steps=0x11, per_ctx=1, last=1), ins(tensix.STALLWAIT, stall=tensix.Stall.SYNC, wait=tensix.Wait.UNPACK0))
 
 _AM = cfg.ADDR_MOD
-MATH_CONFIG = (config(cfg.MATH.fp32_dst_acc(1), cfg.MATH.sfpu_fp32_acc(1), cfg.MATH.dst_fmt(cfg.DataFormat.FLOAT32)),
-               # 1: next 8 rows of both sources and Dst. 2: next fidelity phase over the same rows. 3: the block's last phase done.
-               config(_AM[1].srca_incr(8), _AM[1].srcb_incr(8), _AM[1].dst_incr(8),
-                      _AM[2].srca_clear(1), _AM[2].srcb_clear(1), _AM[2].dst_cr(1), _AM[2].fidelity_incr(1),
-                      _AM[3].srca_clear(1), _AM[3].srcb_clear(1), _AM[3].dst_incr(8), _AM[3].dst_c_to_cr(1), _AM[3].fidelity_clear(1)))
+def math_config(srcb_step:int) -> tuple[UOp, ...]:
+  """Dst format and the ELW address modes. SrcB returns to its carriage-return row (where the block starts) between fidelity
+  phases; a row or scalar broadcast reads the same SrcB row for every block (srcb_step 0)."""
+  return (config(cfg.MATH.fp32_dst_acc(1), cfg.MATH.sfpu_fp32_acc(1), cfg.MATH.dst_fmt(cfg.DataFormat.FLOAT32)),
+          # 1: next 8 rows of both sources and Dst. 2: next fidelity phase over the same rows. 3: the block's last phase done.
+          config(_AM[1].srca_incr(8), _AM[1].srcb_incr(srcb_step), _AM[1].srcb_cr(0), _AM[1].dst_incr(8),
+                 _AM[2].srca_clear(1), _AM[2].srcb_incr(0), _AM[2].srcb_cr(1), _AM[2].dst_cr(1), _AM[2].fidelity_incr(1),
+                 _AM[3].srca_clear(1), _AM[3].srcb_incr(0), _AM[3].srcb_cr(1), _AM[3].dst_incr(8), _AM[3].dst_c_to_cr(1),
+                 _AM[3].fidelity_clear(1)))
+MATH_CONFIG = math_config(8)
 ELW = {"ELWADD":tensix.ELWADD, "ELWSUB":tensix.ELWSUB, "ELWMUL":tensix.ELWMUL}
 # ELWMUL multiplies the TF32 mantissas in four fidelity phases (HiFi4), each adding into Dst; ADD/SUB need one pass
 PHASES = {"ELWADD":1, "ELWSUB":1, "ELWMUL":4}
+BCAST = {"":tensix.Broadcast.NONE, "row":tensix.Broadcast.ROW, "col":tensix.Broadcast.COLUMN, "scalar":tensix.Broadcast.SCALAR}
 
 def select_fpu(s:Step, x:UOp):
   i, p = tile_ins(x), s.p
   if i.mode not in ELW: raise NotImplementedError(f"TT FPU {i.mode}")
-  p.words(*MATH_CONFIG)
+  bcast = tile_ins(tile_operands(x.src_without_body[1])[0]).bcast
+  p.words(*math_config(0 if bcast in ("row", "scalar") else 8))
   p.push(imm_word(tensix.SETC16, s.half(), word=cfg.THREAD.dst_offset.word))
   p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.MATH, wait=tensix.Wait.SRCA_VLD|tensix.Wait.SRCB_VLD))
+  if bcast == "col":
+    # the row vector sits in SrcB row 16: transpose it into column 0 of rows 16..31, and start SrcB (and its carriage return)
+    # there (SETRWC/INCRWC fields are 4 bits wide: two steps of 8)
+    p.words(ins(tensix.TRNSPSRCB), ins(tensix.SETRWC, srcb=8, mask=2), ins(tensix.INCRWC, srcb=8, cr=2))
   blocks, phases = tile_rows(x)//8, PHASES[i.mode]
   for ph in range(phases):
     for b in range(blocks):
       last = b == blocks-1
       mod = 1 if not last else 1 if phases == 1 else 2 if ph < phases-1 else 3
-      p.word(ins(ELW[i.mode], release=3 if last and ph == phases-1 else 0, addr_mod=mod, dst=s.res.dst[x]))
+      p.word(ins(ELW[i.mode], release=3 if last and ph == phases-1 else 0, broadcast=BCAST[bcast], addr_mod=mod, dst=s.res.dst[x]))
 
 def select_sfpu(s:Step, x:UOp):
   from tinygrad.renderer.tt.sfpu import build_sfpu_program, compile_sfpu_dag, dst_load, dst_store, param_word, scalar_word

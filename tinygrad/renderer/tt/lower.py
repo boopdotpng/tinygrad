@@ -107,6 +107,8 @@ class TileStage(StageOpts):
   # SrcA/SrcB are consumed by the FPU op that reads them (its dvalid clears), so a source register stage belongs to exactly
   # one consumer: the key of the op it feeds keeps hash-consing from merging two unpacks of the same tile into one
   consumer: bytes = b""
+  # how a SrcB operand with fewer lanes than its FPU op is read (ELW SrcB broadcast, see `read_mode`)
+  bcast: str = ""
 
 def lanes(u:UOp):
   return tuple(sorted((r for r in u.ranges if r.axis_type is AxisType.UPCAST), key=lambda r:r.axis_id))
@@ -119,9 +121,9 @@ def storage_lanes(idx):
     return int(delta.vmin)
   return tuple(sorted(lanes(idx), key=stride, reverse=True))
 
-def stage(v, engine, axes, consumer=b""):
+def stage(v, engine, axes, consumer=b"", bcast=""):
   space = AddrSpace.LOCAL if engine in ("read", "pack") else AddrSpace.REG
-  return v.stage(*axes, arg=TileStage(None,space,engine=engine,consumer=consumer)).index(*axes)
+  return v.stage(*axes, arg=TileStage(None,space,engine=engine,consumer=consumer,bcast=bcast)).index(*axes)
 
 def operands(x):
   if x.op is Ops.INDEX: return (x,)
@@ -129,25 +131,57 @@ def operands(x):
 
 def is_stage(x): return x.op is Ops.INDEX and x.src[0].op is Ops.STAGE
 
-def source(x, port, axes, consumer=b""):
+def source(x, port, axes, consumer=b"", bcast=""):
   if x.op is Ops.INDEX and x.src[0].op is Ops.PARAM:
     mem = stage(x, "read", axes)
   elif is_stage(x):
     mem = stage(x, "pack", axes)
   else: return None
-  return stage(mem, port, axes, consumer)
+  return stage(mem, port, axes, consumer, bcast)
+
+def layout(v): return v.src[1:] if is_stage(v) else storage_lanes(v)
+
+def lane_stride(v, r) -> int:
+  """The storage stride of lane `r` in the tile operand `v` reads (a staged value's lanes are packed row-major)."""
+  if is_stage(v): return prod(int(a.vmax)+1 for a in v.src[1+v.src[1:].index(r)+1:])
+  off = v.src[1].get_idx()
+  return int((off.substitute({r:r.const_like(1)})-off.substitute({r:r.const_like(0)})).simplify().vmin)
+
+def read_mode(v, axes) -> str|None:
+  """How an operand with lanes `layout(v)` is read by a tile op over `axes` (row-major (row, col) lanes): whole tile (""),
+  row broadcast (a contiguous row of the column lane), column broadcast (a contiguous row vector, one datum per row lane:
+  transposed into a column by TRNSPSRCB), or scalar. None if it is none of these."""
+  lanes = layout(v)
+  if lanes == axes: return ""
+  if lanes == (): return "scalar"
+  if len(lanes) == 1 and lane_stride(v, lanes[0]) == 1:
+    if lanes[0] == axes[-1]: return "row"
+    if len(axes) == 2 and lanes[0] == axes[0]: return "col"
+  return None
 
 def place_fpu(x,a,b):
   if x.dtype not in (dtypes.float, dtypes.half, dtypes.bfloat16): return None
   if not all(is_stage(v) or (v.op is Ops.INDEX and v.src[0].op is Ops.PARAM) for v in (a,b)): return None
-  def layout(v): return v.src[1:] if is_stage(v) else storage_lanes(v)
-  if layout(a) != layout(b): return None
+  # the operand with every lane goes to SrcA; the other is read by SrcB, broadcast if it has fewer lanes (SrcB is the only
+  # port that broadcasts: a - b with a broadcast is -(b - a), the negation an SFPU epilogue on the Dst result)
+  if (swap:=len(layout(a)) < len(layout(b))): a, b = b, a
   axes = layout(a)
-  return stage(x.replace(src=(source(a,"srca",axes,x.key),source(b,"srcb",axes,x.key))), "elw", axes)
+  if (mode:=read_mode(b, axes)) is None: return None
+  out = stage(x.replace(src=(source(a,"srca",axes,x.key),source(b,"srcb",layout(b),x.key,mode))), "elw", axes)
+  return -out if swap and x.op is Ops.SUB else out
 
 pm_sub = PatternMatcher([(UPat.var("a")+(UPat.var("b")*UPat.cvar("c")), lambda a,b,c: a.alu(Ops.SUB,b) if c.val == -1 else None)])
 
 pm_engine = PatternMatcher([(UPat((Ops.ADD,Ops.SUB,Ops.MUL), src=(UPat.var("a"),UPat.var("b")), name="x"), place_fpu)])
+
+def replace_leaves(v:UOp, subs:dict[UOp, UOp]) -> UOp:
+  """Substitute the tile reads an ALU DAG reads directly, never the ones inside an already staged operand."""
+  @functools.cache
+  def go(u:UOp) -> UOp:
+    if u in subs: return subs[u]
+    if u.op is Ops.INDEX: return u
+    return u.replace(src=tuple(go(s) for s in u.src))
+  return go(v)
 
 def pack_store(idx,v):
   axes = storage_lanes(idx)
@@ -157,7 +191,7 @@ def pack_store(idx,v):
   if not is_stage(v):
     reads = [x for x in operands(v) if not is_stage(x)]
     if any(storage_lanes(x) != axes for x in reads): raise KernelOptError("TT SFPU operand needs a tile broadcast or transpose")
-    v = stage(v.substitute({x:source(x,"dst",axes) for x in reads},walk=True), "sfpu", axes)
+    v = stage(replace_leaves(v, {x:source(x,"dst",axes) for x in reads}), "sfpu", axes)
   if v.src[1:] != axes: raise KernelOptError("TT pack needs tile transpose")
   return idx.store(stage(v,"pack",axes))
 

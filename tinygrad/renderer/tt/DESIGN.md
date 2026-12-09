@@ -3,6 +3,22 @@
 Goal: a lean lowering that stays in UOps end to end and uses tinygrad's own machinery. The graph handed to
 `TTRenderer.lower_sink` is already shaped for the hardware; the lowering never repairs graph structure.
 
+## Reference material: read before designing a kernel shape, don't guess hardware behaviour
+- **Fast hand-written kernels and their sync protocols:** `/home/boop/tenstorrent/blackhole-py-archive`, TTRV sources
+  under `examples/` (`common/`: `copy_tile`, `matmul_phases`, `reduce_lanes`, `vector_math`, `rsqrt`, `attention`;
+  `prefill/`: `projection`, `summa_projection`, `pack`, `unpack`, `vector`; plus the llama/qwen/inkling decode kernels).
+  Lower one to see exactly what each RISC runs: `cd blackhole-py-archive && python -m ttrv expand <file.ttrv>` (the
+  per-role program, incl. CB/semaphore handshakes) or `python -m ttrv build <file.ttrv>` (artifacts in `<file>.build/`,
+  RISC-V `.S` per role). They answer "how do the five RISCs hand off", "what goes on the FPU vs the SFPU", "how deep are
+  the CBs", "how are NoC reads paced/coalesced". `ttrv/hw.py` and `ttrv/movement.py` hold the sync rules (CB stream
+  counters, Tensix semaphores, the PC_BUF load/consume bug); `research.md` holds the measured rooflines and planner math.
+- **Measured hardware costs:** `/home/boop/tenstorrent/boop-docs` (`README.md` is a timing reference, `notes/`): `FPU.md`,
+  `SFPU.md`, `UNPACK.md`, `PACK.md` (incl. L1 accumulate), `RISCSYNC.md` (RISC↔RISC handshakes), `noc_findings.md`
+  (NoC/DRAM/dispatch), `core_scaling.md` (138 workers, multicast), `LAYOUT.md`, `KERNELS.md` (measured llama kernels:
+  the numbers our kernels should approach). Cost-model constants come from here, with the note they came from.
+- **ISA semantics:** `/home/boop/tenstorrent/tt-isa-documentation` (Blackhole tree; shared pages point at Wormhole).
+- **Firmware / KAPI:** `/home/boop/tenstorrent/blackhole-py/tinybh/fw` (see "Firmware and core identity").
+
 ## What arrives at `lower_sink` (done, in core)
 - **Logical kernels.** Shapes, RANGEs and indices are logical; `REDUCE` is intact. Each tiled `PARAM` carries a
   `TileLayout` (`codegen/tile.py`): logical shape, view `(*outer, R, C)`, tile `(r, 16)` with `r ∈ {1,2,4,8,16}`.

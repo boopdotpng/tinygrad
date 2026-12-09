@@ -163,6 +163,11 @@ The old backend was correct but slow for three reasons. Each is a hard rule, che
    level, never a masked partial-tile transfer and never a core-count special case.
 
 ## Matmul: port the old emitter's mechanics, not its structure
+**There is only one matmul: the cross-core efficient one** (grid split, multicast slabs, K slabs, L1 accumulation, the
+cost model). Never write a simple per-core / non-multicast matmul as a stepping stone; it's wasted work. Matmul is a
+separate work item for a dedicated session. Until then contraction kernels (matmul, conv, einsum) raise a named
+`NotImplementedError` and their test_ops cases stay failing. Only 23 of 362 test_ops tests contain one.
+
 The previous backend's `renderer/tt/matrix.py` (`git show 1402df50f:tinygrad/renderer/tt/matrix.py`, deleted in
 60c64cf88) was a very high-performance matmul; its tuning history is `git log 1402df50f --grep="TT matmul"` (grid search
 cost model calibrated on ~10 B/cycle slab feed, K slabs, M×N passes when the window exceeds L1, multicast slabs, last
@@ -219,4 +224,6 @@ simplest kernel, then widen coverage; never finish one step for every op before 
   ~40 s. A kernel that makes no progress for `TT_TIMEOUT_MS` (2000) is a hang: `TTDevice.recover` reboots every core and
   catches up the TT and host timelines (as AMD does), so the next test starts clean. A test stuck past `TEST_TIMEOUT`
   dumps its stack and exits: that's a bug in hang detection, fix it rather than raising the timeout.
+- Two sessions at once: one uses `DEV=TT` (card 0), the other `DEV=KMD:1+TT` (card 1). `smi.py -r` resets both cards, so
+  only reset when the other session is idle.
 - A card that won't boot after a killed process: `python /home/boop/tenstorrent/blackhole-py/smi.py -r` (3 s).

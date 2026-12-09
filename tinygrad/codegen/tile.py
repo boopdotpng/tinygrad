@@ -1,29 +1,24 @@
-"""First-class 2D tiled storage layout on `ParamArg` + post-rangeify kernel layout lowering (Blackhole / TPU style).
+"""First-class 2D row-major tiled storage layout metadata on `ParamArg` (logical shapes in graph, physical tiling in backend).
 
-Layout belongs to buffers (`ParamArg.tile: TileLayout | None`), while the tensor graph, scheduling, and rangeify
-operate purely on logical shapes (identical to CPU/GPU):
-  - Every tiled buffer has logical shape `logical_shape` and physical storage shape `(*B, rt, ct, r, tc)` where
-    `r = row_tile(R, tr)`: the smallest power of two >= R capped at `tr` (r=1 for 1D vectors / decode rows, r=2..8
-    for small-batch rows like (2, 4096), r=tr otherwise).
+Every tiled buffer uses one uniform, predictable row-major 2D tile layout on its last two non-singleton dims:
+  - Logical shape `logical_shape`, view shape `(*B, R, C)`, physical shape `(*B, rt, ct, r, tc)` where
+    `r = row_tile(R, tr)` is the smallest power of two >= R capped at `tr` (r in {1, 2, 4, 8, 16}).
   - Buffer allocation (`new_buffer`, `bufferize_buf`, `memory_plan_rewrite`) allocates `layout.phys_numel()` elements.
-  - Cross-device copies between different tile layouts stage a 1-kernel tilize/untilize on the compute-capable host so
-    the cross-device transfer is always a raw contiguous DMA of `phys_numel()` bytes.
-  - After rangeify, `apply_tile_layout(sink)` unravels each tiled `PARAM`'s logical index into `view_shape` coords,
-    pads tiled row/col/reduce ranges (dropping `LOAD`/`STORE` gates ONLY on dedicated storage-padding lanes, never on
-    partial-slice writes), and lowers every tiled `INDEX` to its physical tile offset.
+  - Cross-device copies stage a host tilize/untilize kernel so PCIe/DMA always transfers `phys_numel()` raw bytes.
+  - Native tiled backends (`Renderer.lower_sink`) receive the pure logical SINK with `ParamArg.tile` intact and own all
+    physical tile lowering, range splitting, padding, and codegen. Host copy kernels use `lower_tiled_params`.
 """
 from __future__ import annotations
 from dataclasses import dataclass
-from tinygrad.helpers import all_int, ceildiv, prod, strides_for_shape, getenv
-from tinygrad.uop.ops import Ops, GroupOp, UOp, graph_rewrite, identity_element, sint
-from tinygrad.uop.symbolic import sym, uop_given_valid, parse_valid
+from tinygrad.helpers import all_int, ceildiv, prod, strides_for_shape
+from tinygrad.uop.ops import Ops, GroupOp, PatternMatcher, UOp, UPat, graph_rewrite, sint
+from tinygrad.dtype import AddrSpace, dtypes
 
 @dataclass(frozen=True, order=True)
 class TileLayout:
   logical_shape: tuple[int, ...]
   view_shape: tuple[int, ...]          # (*B, R, C) with prod(view_shape) == prod(logical_shape)
   tile: tuple[int, int]                # (r, tc) with r a power of two <= tr (see row_tile)
-  perm: tuple[int, ...] = ()           # optional dim permute before reshaping to view_shape (empty = identity)
 
   @property
   def padded_view(self) -> tuple[int, ...]:
@@ -45,11 +40,6 @@ class TileLayout:
 
   def logical_to_view_coords(self, flat:UOp) -> tuple[UOp, ...]:
     """Unravel a logical flat index into `(*B, row, col)` coordinates of `self.view_shape`."""
-    if self.perm:
-      lcoords = _unravel(flat, self.logical_shape)
-      pcoords = tuple(lcoords[i] for i in self.perm)
-      pshape = tuple(self.logical_shape[i] for i in self.perm)
-      flat = _ravel(pcoords, pshape, flat.dtype)
     return _unravel(flat, self.view_shape)
 
   def view_coords_to_phys(self, vcoords:tuple[UOp, ...], dtype) -> UOp:
@@ -63,15 +53,7 @@ class TileLayout:
     return _ravel((*bcoords, rt_c, ct_c, ri_c, ci_c), self.phys_shape, dtype)
 
   def equiv(self, other:TileLayout|None) -> bool:
-    """True iff self and other map every logical flat index to the exact same physical flat offset."""
-    if other is None or self.view_shape != other.view_shape or self.tile != other.tile: return False
-    if not self.perm and not other.perm: return True
-    def nz_perm(tl:TileLayout) -> tuple[tuple[int, ...], tuple[int, ...]]:
-      nz = [i for i, d in enumerate(tl.logical_shape) if d != 1]
-      pos = {i: k for k, i in enumerate(nz)}
-      p = tl.perm or tuple(range(len(tl.logical_shape)))
-      return tuple(tl.logical_shape[i] for i in nz), tuple(pos[i] for i in p if i in pos)
-    return nz_perm(self) == nz_perm(other)
+    return other is not None and self.view_shape == other.view_shape and self.tile == other.tile
 
 def tiles_equiv(a:TileLayout|None, b:TileLayout|None) -> bool:
   return a is b or (a is not None and a.equiv(b))
@@ -99,10 +81,6 @@ def _ravel(coords:tuple[UOp, ...], shape:tuple[int, ...], dtype) -> UOp:
   for t in terms[1:]: out = out + t
   return out
 
-# which two dims a buffer tiles: "rowmajor" = last two, "narrow" = byte-minimal pair only when the last dim is < tc,
-# "bytes" = always the byte-minimal pair (XLA's compact TPU entry layout)
-TILE_LAYOUT_RULE = getenv("TILE_LAYOUT_RULE", "narrow")
-
 def row_tile(h:int, tr:int) -> int:
   """Rows per tile for a view with `h` rows: the smallest power of two >= h, capped at `tr` (so r in {1, 2, 4, ..., tr})."""
   r = 1
@@ -116,32 +94,78 @@ def dev_tile_shape(dev:str|tuple[str, ...]|None) -> tuple[int, int]|None:
   from tinygrad.device import Device
   return Device.get_class(d).tile_shape
 
-def tile_layout_for(ishape:tuple[int, ...], ri:int, ci:int, ts:tuple[int, int]) -> TileLayout:
-  """The layout tiling logical dims (ri rows, ci cols); every other dim is an unpadded outer dim, in order."""
-  outer = [i for i in range(len(ishape)) if i not in (ri, ci)]
-  perm = (*outer, ri, ci)
-  view = (*(ishape[i] for i in outer if ishape[i] != 1), ishape[ri], ishape[ci])
-  return TileLayout(ishape, view, (row_tile(ishape[ri], ts[0]), ts[1]), perm=() if perm == tuple(range(len(ishape))) else perm)
-
 def default_tile_layout(shape:tuple[sint, ...], ts:tuple[int, int]) -> TileLayout|None:
-  """Minimal byte-efficient storage layout for a concrete non-empty tensor shape, or None if untiled."""
+  """Uniform row-major 2D tile layout on the last two non-singleton dims, or None if untiled."""
   if not shape or not all_int(shape) or 0 in shape: return None
   ishape = tuple(int(x) for x in shape)
   tr, tc = ts
-  # 1. Pure 1D / single-axis vector -> flat 1x16 rows (at most tc-1 elements padded)
   if prod(ishape) == max(ishape):
     return TileLayout(ishape, (1, prod(ishape)), (1, tc))
-  # 2. Size-1 dims never affect layout: (77,1,300) == (77,300), (4,77,1) == (4,77), (2,8,1,64) == (2,8,64),
-  #    so reshapes that only add/remove 1s are always free (same physical bytes).
-  dims = [i for i, d in enumerate(ishape) if d != 1]
-  # 3. The tile covers exactly two logical dims (R rows, C cols); every other dim is an unpadded outer (batch) dim, so a
-  #    tile never mixes batches. Like XLA's compact TPU layout, the two tiled dims may be any pair, the others keep order.
-  def make(ri:int, ci:int) -> TileLayout: return tile_layout_for(ishape, ri, ci, ts)
-  row_major = make(dims[-2], dims[-1])
-  if TILE_LAYOUT_RULE == "rowmajor" or (TILE_LAYOUT_RULE == "narrow" and ishape[dims[-1]] >= tc): return row_major
-  # fewest padded bytes, then fuller row tiles, then closest to row-major (C as late as possible, then R)
-  return min((make(ri, ci) for ci in dims for ri in dims if ri != ci),
-             key=lambda l: (l.phys_numel, -l.tile[0], -l.perm[-1] if l.perm else -dims[-1], -l.perm[-2] if l.perm else -dims[-2]))
+  view = tuple(d for d in ishape if d != 1)
+  # a last dim narrower than a tile (conv taps kh*kw, small spatial W) merges into the dim before it instead of padding to tc,
+  # so (Cout, Cin, 3, 3) is stored as (Cout, Cin*9) and (N, C, 7, 7) as (N, C, 49)
+  while len(view) > 2 and view[-1] < tc: view = (*view[:-2], view[-2] * view[-1])
+  return TileLayout(ishape, view, (row_tile(view[-2], tr), tc))
+
+def stage_tile_layout(stage:UOp) -> TileLayout|None:
+  """The tile layout `tile_stage_to_store` gives a GLOBAL STAGE (a buffer rangeify adds between kernels)."""
+  if stage.arg.addrspace is not AddrSpace.GLOBAL or stage.src[0].op is Ops.AFTER: return None
+  if (tl := choose_tile_layout(stage.shape, stage.arg.device)) is None: return None
+  return reduce_column_layout(stage.shape, stage.src[0], stage.src[1:], stage.arg.device) or tl
+
+def _read_coords(u:UOp) -> tuple[UOp, ...]|None:
+  """View coordinates of an INDEX into a tiled buffer, or into a STAGE that will become one."""
+  if u.src[0].op is Ops.STAGE:
+    if (tl := _stage_layout_cached(u.src[0])) is None or len(u.src) != 1 + len(u.src[0].shape): return None
+    return tl.logical_to_view_coords(_ravel(tuple(i.get_idx() for i in u.src[1:]), tl.logical_shape, dtypes.weakint))
+  if len(u.src) != 2 or (b := u.src[0].storage_base).op not in GroupOp.Defines or (tl := b.arg.tile) is None: return None
+  return tl.logical_to_view_coords(u.src[1].get_idx())
+
+def reduce_column_layout(shape:tuple[sint, ...], value:UOp, out_idxs:tuple[UOp, ...], dev) -> TileLayout|None:
+  """A reduction along the tile columns of its input, one value per input tile row (softmax max/sum, norm statistics), is stored as a
+  column vector (*outer, S, 1): the layout a row reduce leaves in Dst and a column broadcast reads, with outer dims (heads, batch)
+  outside the tile instead of packed into its rows. Anything else (matmul, dW, reductions over tile rows) returns None."""
+  if (ts := dev_tile_shape(dev)) is None or not shape or not all_int(shape) or 0 in shape: return None
+  rngs = [i for i in out_idxs if i.op is Ops.RANGE]
+  if not rngs or out_idxs[-1] is not rngs[-1]: return None
+  # the value's own graph: stop at INDEX (a read of another buffer) without descending into that buffer's producer
+  inner, stack = dict[UOp, None](), [value]
+  while stack:
+    if (u := stack.pop()) in inner: continue
+    inner[u] = None
+    if u.op is not Ops.INDEX: stack.extend(u.src)
+  last = rngs[-1]
+  if not (red := {r for u in inner if u.op is Ops.REDUCE for r in u.src[1:] if r.op is Ops.RANGE}): return None
+  along_cols, per_row = False, {}
+  for u in inner:
+    if u.op is not Ops.INDEX or (vc := _read_coords(u)) is None: continue
+    coords = [{r for r in c.simplify().toposort() if r.op is Ops.RANGE} for c in vc]
+    *_, row, col = coords
+    if any(r in row | col for r in rngs if r is not last): return None   # another output dim lives inside an input tile: a matrix
+    per_row[u] = last in set().union(*coords)
+    along_cols |= last in row and bool(col) and col <= red
+  if not along_cols: return None
+  # a contraction (matvec y[n] = x[k] W[n,k]) multiplies a per-row read by one shared across rows: its output is a row like a matmul's
+  def reads(x:UOp) -> set[UOp]:
+    seen, stack = set(), [x]
+    while stack:
+      if (v := stack.pop()) in seen: continue
+      seen.add(v)
+      if v.op is not Ops.INDEX: stack.extend(v.src)
+    return seen & per_row.keys()
+  for m in inner:
+    if m.op is Ops.MUL and any((ra := reads(a)) and not any(per_row[v] for v in ra) and any(per_row[v] for v in reads(b))
+                               for a, b in (m.src, m.src[::-1])): return None
+  ishape = tuple(int(x) for x in shape)
+  view = (*(d for d in ishape[:-1] if d != 1), ishape[-1], 1)
+  return TileLayout(ishape, view, (row_tile(ishape[-1], ts[0]), ts[1]))
+
+_stage_cache: dict[UOp, TileLayout|None] = {}
+def _stage_layout_cached(stage:UOp) -> TileLayout|None:
+  if stage not in _stage_cache:
+    if len(_stage_cache) > 4096: _stage_cache.clear()
+    _stage_cache[stage] = stage_tile_layout(stage)
+  return _stage_cache[stage]
 
 def choose_tile_layout(shape:tuple[sint, ...], dev:str|tuple[str, ...]|None) -> TileLayout|None:
   if (ts := dev_tile_shape(dev)) is None: return None
@@ -155,337 +179,26 @@ def effective_tile_layout(u:UOp) -> TileLayout|None:
     if want is None or base.arg.tile.equiv(want): return base.arg.tile
   return want
 
-def tiled_dims(shape:tuple[sint, ...], ts:tuple[int, int]) -> tuple[tuple[int, ...], tuple[int, ...]]|None:
-  """Compatibility helper returning `(padded_view, phys_shape)` for `default_tile_layout(shape, ts)`."""
-  if (tl := default_tile_layout(shape, ts)) is None: return None
-  return tl.padded_view, tl.phys_shape
-
 def _can_compute(dev:str|tuple[str, ...]|None) -> bool:
   if not isinstance(dev, str): return False
   from tinygrad.device import Device
   return bool(Device.get_class(dev).renderers)
 
-# **** post-rangeify kernel layout lowering ****
+def _lower_tiled_idx(ctx:dict[UOp, UOp], idx:UOp, p:UOp) -> UOp|None:
+  if (new_p := ctx.get(p)) is None: return None
+  tl = p.arg.tile
+  raw, valid = idx.src[1].get_idx(), idx.src[1].get_valid()
+  phys = tl.view_coords_to_phys(tl.logical_to_view_coords(raw), raw.dtype)
+  return new_p.index(phys.valid(valid) if isinstance(valid, UOp) else phys)
 
-_UNSAFE_PAD_ALU = {Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD}
+pm_lower_tiled_params = PatternMatcher([
+  (UPat(Ops.INDEX, src=(UPat(Ops.PARAM, name="p"), UPat()), name="idx"), _lower_tiled_idx),
+])
 
-def has_unsafe_val_op(sink:UOp) -> bool:
-  return any(u.op in _UNSAFE_PAD_ALU for u in sink.toposort(gate=lambda u: u.op not in (Ops.INDEX, Ops.PARAM, Ops.RANGE)))
-
-def _merge_view_ranges(sink:UOp, tiled_idxs:list[tuple[UOp, TileLayout]]) -> UOp:
-  """If a merged dim of a tiled buffer's `view_shape` is indexed as a pure linear chain `r0*d1 + r1` (or more)
-  and those ranges NEVER appear separately anywhere else in the kernel, collapse them into one range so padding
-  and tile-splitting apply directly without div/mod."""
-  topo = sink.toposort()
-  # Map each range to its parent UOps in the DAG (excluding END)
-  parents: dict[UOp, list[UOp]] = {}
-  reduce_of: dict[UOp, UOp|None] = {}
-  for u in topo:
-    if u.op is Ops.REDUCE:
-      for r in u.src[1:]:
-        if r.op is Ops.RANGE: reduce_of[r] = u
-    if u.op is Ops.END: continue
-    for s in u.src:
-      parents.setdefault(s, []).append(u)
-
-  # Find candidate linear expressions from unraveled view coords (only when flat index is a clean chain of ranges)
-  def extract_chain(u:UOp) -> list[UOp]|None:
-    """Extract `[r0, r1, ...]` if `u` is `((r0*s1 + r1)*s2 + r2)...` with exact range sizes."""
-    terms = list(u.split_uop(Ops.ADD))
-    if len(terms) < 2: return None
-    pairs: list[tuple[int, UOp]] = []
-    for t in terms:
-      if t.op is Ops.RANGE and t.src[0].op is Ops.CONST: pairs.append((1, t))
-      elif t.op is Ops.MUL and len(t.src) == 2:
-        a, b = t.src
-        if a.op is Ops.RANGE and a.src[0].op is Ops.CONST and b.op is Ops.CONST: pairs.append((int(b.arg), a))
-        elif b.op is Ops.RANGE and b.src[0].op is Ops.CONST and a.op is Ops.CONST: pairs.append((int(a.arg), b))
-        else: return None
-      else: return None
-    pairs.sort(key=lambda x: x[0])
-    stride = 1
-    chain: list[UOp] = []
-    for st, r in pairs:
-      if st != stride: return None
-      chain.append(r)
-      stride *= int(r.vmax) + 1
-    chain.reverse()  # outermost first
-    return chain
-
-  used_rngs: set[UOp] = set()
-  merges: list[tuple[list[UOp], UOp]] = []
-  next_axis = max((r.axis_id[0] for r in topo if r.op is Ops.RANGE), default=-1) + 1
-  for idx_uop, tl in tiled_idxs:
-    raw = idx_uop.src[1].get_idx()
-    for vc in tl.logical_to_view_coords(raw):
-      vc_s = graph_rewrite(vc, sym)
-      if (chain := extract_chain(vc_s)) is None: continue
-      if any(r in used_rngs for r in chain): continue
-      # All ranges in chain must have the same axis_type and belong to the same REDUCE (or none)
-      if len({(r.axis_type, reduce_of.get(r)) for r in chain}) != 1: continue
-      # Check that EVERY occurrence of every range in chain (outside END/REDUCE) is inside a linear expr matching chain!
-      # Simple sound check: rebuild the exact linear expr and verify substituting chain -> new_r leaves no old range.
-      total = prod(int(r.vmax) + 1 for r in chain)
-      new_r = UOp.range(total, next_axis, chain[0].axis_type, dtype=chain[0].dtype)
-      # Build unraveled expressions for each old range in terms of new_r
-      unr = _unravel(new_r, tuple(int(r.vmax) + 1 for r in chain))
-      # Only merge if EVERY index in the kernel that uses any range in chain simplifies to no DIV/MOD on new_r!
-      subs = dict(zip(chain, unr))
-      ok = True
-      for u in topo:
-        if u.op is Ops.INDEX and any(r in u.src[1].ranges for r in chain):
-          tl_u = u.src[0].arg.tile if u.src[0].op is Ops.PARAM else None
-          if tl_u is not None:
-            raw_u, val_u = u.src[1].get_idx(), u.src[1].get_valid()
-            exprs = list(tl_u.logical_to_view_coords(raw_u)) + ([val_u] if isinstance(val_u, UOp) else [])
-          else:
-            exprs = [u.src[1]]
-          for e in exprs:
-            test = graph_rewrite(e.substitute(subs), sym)
-            if any(x.op in _UNSAFE_PAD_ALU and new_r in x.ranges for x in test.toposort()):
-              ok = False; break
-          if not ok: break
-        elif u.op not in (Ops.INDEX, Ops.END, Ops.REDUCE, Ops.STORE, Ops.LOAD, Ops.AFTER, Ops.SINK) and any(r in u.src for r in chain):
-          # Don't merge ranges used directly as value data (e.g. arange) unless they simplify cleanly
-          if not all(p.op in (Ops.ADD, Ops.MUL, Ops.INDEX, Ops.WHERE, Ops.CMPLT, Ops.END, Ops.REDUCE) for p in parents.get(u, [])):
-            ok = False; break
-      if not ok: continue
-      next_axis += 1
-      used_rngs.update(chain)
-      merges.append((chain, new_r))
-
-  if not merges: return sink
-  subs_all: dict[UOp, UOp] = {}
-  end_subs: dict[UOp, UOp] = {}
-  for chain, new_r in merges:
-    unr = _unravel(new_r, tuple(int(r.vmax) + 1 for r in chain))
-    for r, expr in zip(chain, unr): subs_all[r] = expr
-    # In END / REDUCE range lists, replace the chain ranges with [new_r]
-    for r in chain: end_subs[r] = new_r
-  # First substitute values inside non-range slots, then update END/REDUCE range lists
-  # Do it in one clean bottom-up walk
-  memo: dict[UOp, UOp] = {}
-  for u in topo:
-    if u in subs_all:
-      memo[u] = subs_all[u]
-    elif u.op in (Ops.END, Ops.REDUCE):
-      ns0 = memo.get(u.src[0], u.src[0])
-      new_rngs, seen = [], set()
-      for r in u.src[1:]:
-        nr = end_subs.get(r, memo.get(r, r))
-        if nr not in seen: new_rngs.append(nr); seen.add(nr)
-      memo[u] = u.replace(src=(ns0, *new_rngs))
-    elif u.src:
-      ns = tuple(memo.get(s, s) for s in u.src)
-      memo[u] = u.replace(src=ns) if ns != u.src else u
-    else:
-      memo[u] = u
-  return graph_rewrite(memo[sink], sym)
-
-def apply_tile_layout(sink:UOp, pad:bool=True, tile_steps:dict[UOp, int]|None=None) -> UOp:
-  """Post-rangeify pass: lower `ParamArg.tile` on all global `PARAM`s in `sink` to physical tile indexing,
-  padding tiled row/col/reduce ranges cleanly without tensor-graph `pad_undef` or `untile` movement ops.
-  If requested, record the smallest storage tile step for each surviving row/column RANGE."""
-  if tile_steps is not None: tile_steps.clear()
-  topo = sink.toposort()
-  tiled_params = [u for u in topo if u.op is Ops.PARAM and u.arg.tile is not None]
-  if not tiled_params: return sink
-
-  # 0. Collect tiled INDEXes and optionally collapse pure merged-view range chains (e.g. H*W=14*14 -> 196)
-  tiled_idxs = [(u, u.src[0].arg.tile) for u in topo if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and u.src[0].arg.tile is not None]
-  if pad and tiled_idxs:
-    sink = _merge_view_ranges(sink, tiled_idxs)
-    topo = sink.toposort()
-
-  # 1. Unravel EVERY tiled INDEX into simplified `view_shape` coordinates WHILE ranges still have exact logical bounds!
-  #    This guarantees padding a range later NEVER overflows an inner dim into an outer batch/row dim.
-  st_idx_set = {u.src[0] for u in topo if u.op is Ops.STORE and u.src[0].op is Ops.INDEX}
-  idx_meta: dict[UOp, tuple[TileLayout, tuple[UOp, ...], UOp|bool]] = {}
-  for u in topo:
-    if u.op is Ops.INDEX and u.src[0].op is Ops.PARAM and (tl := u.src[0].arg.tile) is not None:
-      idx_meta[u] = (tl, view_coords(u.src[1], tl), u.src[1].get_valid())
-
-  # 2. Decide which ranges to pad to tile multiples (when pad=True)
-  pad_map: dict[UOp, tuple[UOp, int]] = {}  # old_rng -> (new_rng, old_size)
-  reduce_rngs = {r for u in topo if u.op is Ops.REDUCE for r in u.src[1:] if r.op is Ops.RANGE}
-  backedge_rngs = {r for u in topo if u.op is Ops.BACKEDGE for r in u.ranges}
-  # Integer div/mod in the value computation (outside INDEX addressing) can trap on padded lanes: gated loads read 0, so
-  # `x // y` divides by zero. Those kernels keep their logical loop bounds (still physically tiled, just not padded).
-  if pad and not has_unsafe_val_op(sink):
-    # Gather candidate (rng, step) pairs from tiled INDEX row/col coords
-    cand_steps: dict[UOp, int] = {}
-    for tl, coords, _ in idx_meta.values():
-      for r, step in zip(coords[-2:], tl.tile):
-        if r.op is Ops.RANGE and r.src[0].op is Ops.CONST: cand_steps[r] = min(step, cand_steps.get(r, step))
-
-    stores = [u for u in topo if u.op is Ops.STORE]
-    for rng, step in cand_steps.items():
-      if rng in backedge_rngs: continue
-      L = int(rng.vmax) + 1
-      if L <= 1 or L % step == 0: continue
-      L_pad = ceildiv(L, step) * step
-      if rng in reduce_rngs:
-        pad_map[rng] = (rng.replace(src=(rng.src[0].const_like(L_pad),)), L)
-      else:
-        # Non-reduce range: pad ONLY if every STORE touching rng is strictly storage-padding-only!
-        # (Protects partial slice assigns like buf[:10, :20].assign(zeros) from ever clobbering live lanes.)
-        rng_stores = [st for st in stores if rng in st.ranges]
-        if not rng_stores: continue
-        for st in rng_stores:
-          if (idx_u:=st.src[0]) not in idx_meta: break
-          tl, vcoords, _ = idx_meta[idx_u]
-          *batch, row, col = vcoords
-          if any(rng in c.ranges for c in batch): break
-          if row is rng and rng not in col.ranges and L == tl.view_shape[-2] and L_pad <= tl.padded_view[-2]: continue
-          if col is rng and rng not in row.ranges and L == tl.view_shape[-1] and L_pad <= tl.padded_view[-1]: continue
-          break
-        else:
-          pad_map[rng] = (rng.replace(src=(rng.src[0].const_like(L_pad),)), L)
-
-  # 3. Build physical PARAMs (size = phys_numel, tile = None) and lower every INDEX + padded range
-  phys_params: dict[UOp, UOp] = {}
-  for p in tiled_params:
-    tl: TileLayout = p.arg.tile
-    phys_params[p] = UOp.param(p.arg.slot, p.dtype, tl.phys_numel, device=p.device, name=p.arg.name,
-                               addrspace=p.arg.addrspace, volatile=p.arg.volatile)
-
-  rng_subs = {old: new for old, (new, _) in pad_map.items()}
-  valid_for = {old: (new < L) for old, (new, L) in pad_map.items()}
-
-  def _idx_needs_gate(idx_u:UOp, old_rng:UOp) -> bool:
-    """Return True if padding `old_rng` -> `new_rng` could read/write out-of-bounds."""
-    if idx_u in st_idx_set: return False  # stores were already verified storage-padding-only (or old_rng wasn't padded)
-    if idx_u not in idx_meta: return True
-    tl, vcoords, _ = idx_meta[idx_u]
-    # Check that substituting old_rng -> new_rng keeps every view coord strictly inside padded_view bounds!
-    pview = tl.padded_view
-    for vc, bound in zip(vcoords, pview):
-      if old_rng not in vc.ranges: continue
-      vc_pad = graph_rewrite(vc.substitute(rng_subs), sym)
-      if not isinstance(vc_pad.vmin, int) or not isinstance(vc_pad.vmax, int): return True
-      if vc_pad.vmin < 0 or vc_pad.vmax >= bound: return True
-    return False
-
-  def _subst_memo(expr:UOp, cache:dict[UOp, UOp]) -> UOp:
-    if expr in memo: return memo[expr]
-    if expr in cache: return cache[expr]
-    if not expr.src: return expr
-    ns = tuple(_subst_memo(s, cache) for s in expr.src)
-    res = expr.replace(src=ns) if ns != expr.src else expr
-    cache[expr] = res
-    return res
-
-  # Rebuild DAG bottom-up
-  memo: dict[UOp, UOp] = {}
-  scache: dict[UOp, UOp] = {}
-  for u in topo:
-    if u in rng_subs:
-      memo[u] = rng_subs[u]
-    elif u in phys_params:
-      memo[u] = phys_params[u]
-    elif u.op is Ops.INDEX and u.src[0].op is Ops.PARAM:
-      p = u.src[0]
-      new_p = memo.get(p, p)
-      if u in idx_meta:
-        tl, vcoords, orig_valid = idx_meta[u]
-        new_vcoords = tuple(_subst_memo(c, scache) for c in vcoords)
-        phys_idx = tl.view_coords_to_phys(new_vcoords, u.src[1].get_idx().dtype)
-        # Re-apply original valid + any safety gates required for padded ranges
-        v: UOp|bool = _subst_memo(orig_valid, scache) if isinstance(orig_valid, UOp) else orig_valid
-        for old_r in pad_map:
-          if old_r in u.src[1].ranges and _idx_needs_gate(u, old_r):
-            g = valid_for[old_r]
-            v = g if v is True else (v & g)
-        if isinstance(v, UOp): phys_idx = phys_idx.valid(v)
-        memo[u] = new_p.index(phys_idx)
-      else:
-        # Untiled PARAM (e.g. cross-device tilize/untilize host buffer): substitute ranges and gate if padded!
-        new_idx = memo.get(u.src[1], u.src[1])
-        v_list = [valid_for[old_r] for old_r in pad_map if old_r in u.src[1].ranges]
-        if v_list:
-          g = v_list[0]
-          for x in v_list[1:]: g = g & x
-          raw_i, old_v = new_idx.get_idx(), new_idx.get_valid()
-          new_idx = raw_i.valid(g if old_v is True else (old_v & g))
-        memo[u] = new_p.index(new_idx)
-    elif u.op is Ops.REDUCE:
-      new_src = memo.get(u.src[0], u.src[0])
-      new_rngs = tuple(memo.get(r, r) for r in u.src[1:])
-      # Mask padded reduce axes right before REDUCE
-      red_gates = [valid_for[r] for r in u.src[1:] if r in pad_map]
-      if red_gates:
-        g = red_gates[0]
-        for x in red_gates[1:]: g = g & x
-        op = u.arg[0]
-        if op is Ops.ADD and new_src.op is Ops.MUL:
-          # Contraction (sum of product): mask BOTH operands with 0 so 0 * NaN cannot produce NaN
-          a, b = new_src.src
-          new_src = g.where(a, UOp.const(0, a.dtype)) * g.where(b, UOp.const(0, b.dtype))
-        else:
-          new_src = g.where(new_src, UOp.const(identity_element(op, new_src.dtype), new_src.dtype))
-      memo[u] = u.replace(src=(new_src, *new_rngs))
-    elif u.src:
-      ns = tuple(memo.get(s, s) for s in u.src)
-      memo[u] = u.replace(src=ns) if ns != u.src else u
-    else:
-      memo[u] = u
-
-  sink = graph_rewrite(memo[sink], sym, name="tile layout sym")
-  if tile_steps is not None:
-    live = sink.toposort()
-    for tl, coords, _ in idx_meta.values():
-      for coord, step in zip(coords[-2:], tl.tile):
-        if coord.op is not Ops.RANGE: continue
-        rng = memo.get(coord, coord)
-        if rng not in live: rng = graph_rewrite(rng, sym, name="tile step sym")
-        if rng.op is Ops.RANGE and rng in live: tile_steps[rng] = min(step, tile_steps.get(rng, step))
-  return sink
-
-# **** logical-to-view coordinate unraveling ****
-
-def _bounds_given_valid(e:UOp, valid:UOp|bool) -> tuple[int, int]|None:
-  lo, hi = e.vmin, e.vmax
-  if not isinstance(lo, int) or not isinstance(hi, int): return None
-  if isinstance(valid, UOp):
-    for stmt in valid.split_uop(Ops.AND):
-      if (res := parse_valid(stmt)) is not None and res[0] is e:
-        if res[1]: hi = min(hi, int(res[2]))
-        else: lo = max(lo, int(res[2]))
-  return lo, hi
-
-def _unravel_affine(flat:UOp, shape:tuple[int, ...], valid:UOp|bool) -> tuple[UOp, ...]|None:
-  """Split an affine flat index into per-dim coords by stride, instead of `(flat // stride) % dim`. A constant offset such
-  as `-15 = -1*14 + -1` (a padded conv window) is split per dim so each coord stays in [0, dim) wherever the access is valid.
-  None if a term does not belong to one dim."""
-  strides = [prod(shape[k+1:]) for k in range(len(shape))]
-  parts: list[list[UOp]] = [[] for _ in shape]
-  const = 0
-  for t in flat.split_uop(Ops.ADD):
-    if t.op is Ops.CONST: const += int(t.arg); continue
-    coef, x = (int(t.src[1].arg), t.src[0]) if t.op is Ops.MUL and t.src[1].op is Ops.CONST else (1, t)
-    k = next((k for k, st in enumerate(strides) if shape[k] != 1 and coef % st == 0), None)
-    if k is None: return None
-    parts[k].append(x * (coef // strides[k]) if coef // strides[k] != 1 else x)
-  coords: list[UOp] = []
-  outermost = next(k for k, d in enumerate(shape) if d != 1)
-  for k in range(len(shape)-1, -1, -1):
-    if shape[k] == 1: coords.append(flat.const_like(0)); continue
-    e = UOp.usum(*parts[k]) if parts[k] else flat.const_like(0)
-    outer = strides[k] * shape[k] if k > outermost else None
-    if (bounds := _bounds_given_valid(e, valid)) is None: return None
-    for c in ((const % outer) // strides[k], (const % outer) // strides[k] - shape[k]) if outer is not None else (const // strides[k],):
-      if outer is None or (0 <= bounds[0] + c and bounds[1] + c < shape[k]): break
-    else: return None
-    ce = graph_rewrite(e + c if c else e, sym)
-    const -= c * strides[k]
-    coords.append(ce)
-  return tuple(reversed(coords)) if const == 0 else None
-
-def view_coords(idx:UOp, tl:TileLayout) -> tuple[UOp, ...]:
-  """`(*B, row, col)` coords of `tl.view_shape` for a logical INDEX src (simplified given its valid: masked lanes never access)."""
-  raw, valid = idx.get_idx(), idx.get_valid()
-  pshape = tuple(tl.logical_shape[i] for i in tl.perm) if tl.perm else tl.logical_shape
-  if tuple(d for d in pshape if d != 1) == tl.view_shape and (lc := _unravel_affine(raw, tl.logical_shape, valid)) is not None:
-    return tuple(lc[i] for i in (tl.perm or range(len(lc))) if tl.logical_shape[i] != 1)
-  coords = tuple(graph_rewrite(c, sym) for c in tl.logical_to_view_coords(raw))
-  return tuple(graph_rewrite(uop_given_valid(valid, c), sym) for c in coords) if isinstance(valid, UOp) else coords
+def lower_tiled_params(sink:UOp) -> UOp:
+  """Lower `ParamArg.tile` on global `PARAM`s to physical flat offsets without padding ranges (used for host tilize/untilize)."""
+  tiled = {u: UOp.param(u.arg.slot, u.dtype, u.arg.tile.phys_numel, device=u.device, name=u.arg.name,
+                        addrspace=u.arg.addrspace, volatile=u.arg.volatile)
+           for u in sink.toposort() if u.op is Ops.PARAM and u.arg.tile is not None}
+  if not tiled: return sink
+  return graph_rewrite(sink, pm_lower_tiled_params, ctx=tiled, name="lower tiled params").substitute(tiled)

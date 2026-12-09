@@ -1580,6 +1580,24 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     ret = ret.reshape(bs, oy, ox, groups * (rcout - added_output_channels)).permute(0,3,1,2)
     return ret if bias is None else ret.add(bias.reshape(1, -1, 1, 1))
 
+  def _conv2d_tagged(self, weight:Self, groups:int, stride, dilation, padding, dtype:DTypeLike|None) -> Self:
+    """conv2d as a tagged CALL whose body is the reference conv: devices without a lowering inline it unchanged, a device with
+    `lower_call` (TT) swaps in its own. The backward is two more tagged CALLs whose bodies are the autodiff of the reference."""
+    from tinygrad.uop.ops import UOp
+    from tinygrad.mixin.gradient import compute_gradient
+    x, w = self._uop, weight._uop
+    cfg = tuple(tuple(v) if isinstance(v, list) else v for v in (groups, stride, dilation, padding))
+    def ref(X:UOp, W:UOp) -> UOp: return X._conv2d_ref(W, None, groups, stride, dilation, padding, dtype)
+    def tagged(tag:tuple, fxn:Callable, *ins:UOp, grad_fxn:Callable|None=None) -> UOp:
+      return fxn(*[u.param_like(i) for i,u in enumerate(ins)]).call_with_output(*ins, grad_fxn=grad_fxn, tag=tag)
+    def vjp(G:UOp, X:UOp, W:UOp, wrt:UOp) -> UOp: return compute_gradient(ref(X, W), G, {wrt})[wrt]
+    def grad_fxn(g:UOp, call:UOp) -> tuple[UOp, UOp]:
+      xs, ws = x.shape, w.shape
+      dx = tagged(("conv2d_dx", *cfg, xs), lambda G, W: vjp(G, X:=UOp.placeholder(xs, x.dtype, 1 << 20), W, X).cast(x.dtype), g, w)
+      dw = tagged(("conv2d_dw", *cfg, ws), lambda X, G: vjp(G, X, W:=UOp.placeholder(ws, w.dtype, 1 << 20), W).cast(w.dtype), x, g)
+      return dx, dw
+    return self._wrap_uop(tagged(("conv2d", *cfg), ref, x, w, grad_fxn=grad_fxn))
+
   def conv2d(self, weight:Self, bias:Self|None=None, groups=1, stride=1, dilation=1, padding:int|Sequence[int]=0,
              dtype:DTypeLike|None=None) -> Self:
     """
@@ -1609,6 +1627,14 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     """
     if IMAGE: return self.image_conv2d(weight, bias, groups, stride, dilation, padding, dtype)
     if WINO and all(x == 3 for x in weight.shape[2:]) and stride == dilation == 1: return self._conv2d_winograd(weight, bias, groups, padding, dtype)
+    from tinygrad.codegen.tile import dev_tile_shape
+    if dev_tile_shape(self.device) is not None and not (groups > 1 and weight.shape[1] == 1 and weight.shape[0] == groups):
+      ret = self._conv2d_tagged(weight, groups, stride, dilation, padding, dtype)
+      return ret if bias is None else ret.add(bias.reshape(1, -1, *[1] * len(weight.shape[2:])))
+    return self._conv2d_ref(weight, bias, groups, stride, dilation, padding, dtype)
+
+  def _conv2d_ref(self, weight:Self, bias:Self|None=None, groups=1, stride=1, dilation=1, padding:int|Sequence[int]=0,
+                  dtype:DTypeLike|None=None) -> Self:
     (bs,cin_), (cout,cin), HW = self.shape[:2], weight.shape[:2], weight.shape[2:]
     padding_ = resolve_pool_pads(padding, len(HW))
     assert groups*cin == cin_ and len(self.shape) == len(weight.shape),\

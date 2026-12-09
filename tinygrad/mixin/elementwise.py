@@ -66,7 +66,13 @@ class ElementwiseMixin(CreationMixin):
     Returns a contiguous tensor.
     """
     uop = self._uop
-    if self.dtype in dtypes.weaks or uop.op is Ops.STAGE or self.device is None or uop.has_buffer_identity(): return self
+    if self.dtype in dtypes.weaks or uop.op is Ops.STAGE or self.device is None: return self
+    if uop.has_buffer_identity():
+      from tinygrad.codegen.tile import choose_tile_layout, tiles_equiv
+      from tinygrad.uop.ops import GroupOp
+      base = uop.storage_base
+      buf_tl = base.arg.tile if base.op in GroupOp.Defines else None
+      if tiles_equiv(buf_tl, choose_tile_layout(uop.max_shard_shape, self.device)): return self
     return self._wrap_uop(uop.stage())
 
   def contiguous_backward(self) -> Self:

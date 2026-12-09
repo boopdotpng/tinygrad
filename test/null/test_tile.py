@@ -2,13 +2,13 @@ import unittest
 from unittest.mock import patch
 import numpy as np
 from tinygrad import Device, Tensor, TinyJit, nn
-from tinygrad.codegen.simplify import pm_flatten_range, pm_split_ranges
-from tinygrad.codegen.tile import default_tile_layout, tiled_dims, apply_tile_layout
+from tinygrad.codegen import preprocess_logical_sink
+from tinygrad.codegen.tile import default_tile_layout
 from tinygrad.helpers import Context
-from tinygrad.uop.ops import Ops, graph_rewrite
-from tinygrad.uop.symbolic import sym
+from tinygrad.uop.ops import Ops
 
 def _read_tiled(t:Tensor, ts:tuple[int, int]=(8, 16)) -> np.ndarray:
+  if not t.uop.has_buffer_identity(): t = t.contiguous().realize()
   shape = t.shape
   tl = t.uop.storage_base.arg.tile if t.uop.storage_base.op in (Ops.BUFFER, Ops.ALLOC, Ops.PARAM) else default_tile_layout(shape, ts)
   raw = np.frombuffer(t.uop.storage_base.buffer.as_memoryview(), dtype=np.float32)
@@ -17,47 +17,33 @@ def _read_tiled(t:Tensor, ts:tuple[int, int]=(8, 16)) -> np.ndarray:
   perm = (*range(nb), nb, nb + 2, nb + 1, nb + 3)
   valid = tuple(slice(n) for n in tl.view_shape)
   arr = raw.reshape(tl.phys_shape).transpose(perm).reshape(tl.padded_view)[valid]
-  if tl.perm:
-    pshape = tuple(tl.logical_shape[i] for i in tl.perm)
-    arr = arr.reshape(pshape).transpose(tuple(np.argsort(tl.perm)))
   return arr.reshape(shape).copy()
 
 class TestTiledStorage(unittest.TestCase):
-  def test_kernel_structure_null(self):
+  def test_logical_sink_preserves_tiles_null(self):
     NullDev = Device.get_class("NULL")
-    def lower_sink(s):
-      s = apply_tile_layout(s, pad=True)
-      s = graph_rewrite(s, pm_split_ranges+pm_flatten_range, init_ctx=dict)
-      return graph_rewrite(s, sym+pm_flatten_range)
     with patch.object(NullDev, "tile_shape", (8, 16)):
       a = Tensor.empty(77, 1000, device="NULL").realize()
       b = Tensor.empty(77, 1000, device="NULL").realize()
       self.assertEqual(a.uop.storage_base.storage_numel(), 10 * 63 * 8 * 16)
 
-      # Elementwise add on odd shape [77, 1000]: zero masks, zero div/mod, identical to [80, 1008]
+      # Logical SINK keeps ParamArg.tile intact, logical ranges unpadded, and zero physical div/mod
       lin = (a + b).schedule_linear()
-      sinks = [lower_sink(c.src[0]) for c in lin.src if c.src[0].op is Ops.SINK]
+      sinks = [preprocess_logical_sink(c.src[0]) for c in lin.src if c.src[0].op is Ops.SINK]
       self.assertEqual(len(sinks), 1)
-      self.assertEqual(sum(1 for u in sinks[0].toposort() if u.op is Ops.WHERE), 0)
+      params = [u for u in sinks[0].toposort() if u.op is Ops.PARAM]
+      self.assertEqual(len(params), 3)
+      self.assertTrue(all(p.arg.tile is not None and p.arg.tile.view_shape == (77, 1000) for p in params))
       self.assertEqual(sum(1 for u in sinks[0].toposort() if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD)), 0)
 
-      # Matmul [77, 300] @ [300, 200]: zero M/N masks, only K-tail mask (300 < 304)
+      # Matmul [77, 300] @ [300, 200]: logical ranges stay (77, 200, 300), zero masks
       x = Tensor.empty(77, 300, device="NULL").realize()
       w = Tensor.empty(300, 200, device="NULL").realize()
       lin = (x @ w).schedule_linear()
-      sinks = [lower_sink(c.src[0]) for c in lin.src if c.src[0].op is Ops.SINK]
+      sinks = [preprocess_logical_sink(c.src[0]) for c in lin.src if c.src[0].op is Ops.SINK]
       self.assertEqual(len(sinks), 1)
-      cmps = [u for u in sinks[0].toposort() if u.op is Ops.CMPLT]
-      self.assertEqual(len(cmps), 1)
-      self.assertEqual(cmps[0].src[1].arg, 300)
-
-      # Softmax [77, 1000]: zero div/mod in every kernel, masks only on reduction K tails
-      lin = a.softmax(-1).schedule_linear()
-      sinks = [lower_sink(c.src[0]) for c in lin.src if c.src[0].op is Ops.SINK]
-      self.assertGreaterEqual(len(sinks), 1)
-      for s in sinks:
-        self.assertLessEqual(sum(1 for u in s.toposort() if u.op is Ops.WHERE), 1)
-        self.assertEqual(sum(1 for u in s.toposort() if u.op in (Ops.DIV, Ops.MOD, Ops.TRUNCDIV, Ops.TRUNCMOD)), 0)
+      self.assertEqual(sorted(int(u.vmax) + 1 for u in sinks[0].toposort() if u.op is Ops.RANGE), [77, 200, 300])
+      self.assertEqual(sum(1 for u in sinks[0].toposort() if u.op is Ops.WHERE), 0)
 
       # Decode [2, 4, 1, 77]: H=1 uses r=1 (zero 8x row bloat)
       d = Tensor.empty(2, 4, 1, 77, device="NULL").realize()
@@ -65,31 +51,30 @@ class TestTiledStorage(unittest.TestCase):
 
   def test_layout_policy(self):
     ts = (16, 16)
-    self.assertEqual(tiled_dims((2, 3), ts)[1], (1, 1, 2, 16))
+    self.assertEqual(default_tile_layout((2, 3), ts).phys_shape, (1, 1, 2, 16))
     # small-batch rows use the smallest power-of-two row tile (r in {1, 2, 4, 8, 16}), not a full 16-row tile
-    self.assertEqual(tiled_dims((2, 4096), ts)[1], (1, 256, 2, 16))
-    self.assertEqual(tiled_dims((3, 77), ts)[1], (1, 5, 4, 16))
-    self.assertEqual(tiled_dims((8, 4096), ts)[1], (1, 256, 8, 16))
-    self.assertEqual(tiled_dims((15, 300), ts)[1], (1, 19, 16, 16))
-    self.assertEqual(tiled_dims((77, 1, 1), ts)[1], (1, 5, 1, 16))
-    # a tile covers exactly two logical dims: batches are never merged into tile rows
-    self.assertEqual(tiled_dims((2, 4, 1, 77), ts)[1], (2, 1, 5, 4, 16))
-    self.assertEqual(tiled_dims((32, 2, 64), ts)[1], (32, 1, 4, 2, 16))
+    self.assertEqual(default_tile_layout((2, 4096), ts).phys_shape, (1, 256, 2, 16))
+    self.assertEqual(default_tile_layout((3, 77), ts).phys_shape, (1, 5, 4, 16))
+    self.assertEqual(default_tile_layout((8, 4096), ts).phys_shape, (1, 256, 8, 16))
+    self.assertEqual(default_tile_layout((15, 300), ts).phys_shape, (1, 19, 16, 16))
+    self.assertEqual(default_tile_layout((77, 1, 1), ts).phys_shape, (1, 5, 1, 16))
+    # a tile covers the last two non-singleton dims in row-major order (no narrow flip heuristic)
+    self.assertEqual(default_tile_layout((2, 4, 1, 77), ts).phys_shape, (2, 1, 5, 4, 16))
+    self.assertEqual(default_tile_layout((32, 2, 64), ts).phys_shape, (32, 1, 4, 2, 16))
+    # a trailing dim narrower than a tile merges into the dim before it: NCHW with small W is (N, C, H*W), conv weights are (Cout, Cin*kh*kw)
+    self.assertEqual(default_tile_layout((8, 16, 14, 14), ts).view_shape, (8, 16, 196))
+    self.assertEqual(default_tile_layout((64, 64, 3, 3), ts).view_shape, (64, 576))
+    self.assertEqual(default_tile_layout((8, 16, 28, 28), ts).view_shape, (8, 16, 28, 28))
+    self.assertEqual(default_tile_layout((16, 10), ts).view_shape, (16, 10))
     # size-1 dims never change the layout, so reshapes that only add/remove 1s are free
     for a, b in [((77, 1, 300), (77, 300)), ((77, 300, 1), (77, 300)), ((4, 77, 1), (4, 77)), ((2, 8, 1, 64), (2, 8, 64)),
                  ((1, 77, 512), (77, 512))]:
       self.assertEqual(default_tile_layout(a, ts).view_shape, default_tile_layout(b, ts).view_shape)
       self.assertEqual(default_tile_layout(a, ts).tile, default_tile_layout(b, ts).tile)
-    self.assertEqual(tiled_dims((4, 50, 300), ts), ((4, 64, 304), (4, 4, 19, 16, 16)))
-    self.assertEqual(tiled_dims((4, 77, 300), ts), ((4, 80, 304), (4, 5, 19, 16, 16)))
-    # narrow last dim (< 16 wide): the tile takes the byte-minimal pair of dims, the rest become outer dims in order
-    for sh, view, perm in [((8, 16, 14, 14), (14, 14, 8, 16), (2, 3, 0, 1)), ((64, 64, 3, 3), (3, 3, 64, 64), (2, 3, 0, 1)),
-                           ((512, 1, 32, 20, 20, 5, 5), (20, 20, 5, 5, 512, 32), (1, 3, 4, 5, 6, 0, 2))]:
-      tl = default_tile_layout(sh, ts)
-      self.assertEqual((tl.view_shape, tl.perm), (view, perm))
-      self.assertEqual(tl.phys_numel, tl.logical_numel)
-    # full-width last dim stays row-major even when another pair would pad less: (4, 50, 300) must not put batch in rows
-    self.assertEqual(default_tile_layout((4, 50, 300), ts).perm, ())
+    tl = default_tile_layout((4, 50, 300), ts)
+    self.assertEqual((tl.padded_view, tl.phys_shape), ((4, 64, 304), (4, 4, 19, 16, 16)))
+    tl = default_tile_layout((4, 77, 300), ts)
+    self.assertEqual((tl.padded_view, tl.phys_shape), ((4, 80, 304), (4, 5, 19, 16, 16)))
 
   def test_int_div_no_trap_on_padding(self):
     # padded lanes load 0: integer division must not run on them (SIGFPE on CPU)

@@ -7,6 +7,7 @@ from tinygrad.device import BufferStorage, BufferSpec, Buffer, Allocator, Compil
 from tinygrad.dtype import dtypes
 from tinygrad.helpers import round_up, getenv, fetch, pluralize, unwrap, PROFILE, VIZ, DEBUG, colored
 from tinygrad.renderer.tt import TTRenderer, MAX_ARGS
+from tinygrad.renderer.tt.conv import tt_lower_call
 from tinygrad.runtime.autogen.tt import rv32
 from tinygrad.runtime.support.memory import MMIOInterface, TLSFAllocator
 from tinygrad.runtime.support.system import FileIOInterface, filter_visible_devices
@@ -315,6 +316,7 @@ class TTDevice(Compiled):
   renderers = [TTRenderer]
   ifaces = [KMDIface]
   tile_shape = (16, 16)
+  lower_call = staticmethod(tt_lower_call) # tagged conv CALLs -> im2col/col2im + matmul (renderer/tt/conv.py)
   prof_sync_calls = bool(TT_PMC and PROFILE) # the counters are read on the host, after each call (codegen/hcq2.py sched_batches)
 
   def __init__(self, device:str=""):

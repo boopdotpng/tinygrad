@@ -27,7 +27,7 @@ from tinygrad.codegen.late.gater import pm_move_gates_from_index
 from tinygrad.codegen.simplify import pm_simplify_ranges, pm_flatten_range, pm_split_ranges, pm_load_collapse, pm_reduce_unparented
 from tinygrad.codegen.multi import multi_pm
 from tinygrad.codegen.prepare import pm_mops, expand_bitcast, prepare_rangeify
-from tinygrad.codegen.tile import dev_tile_shape, apply_tile_layout, tiles_equiv
+from tinygrad.codegen.tile import dev_tile_shape, lower_tiled_params, tiles_equiv
 from tinygrad.codegen.indexing import _stack_select
 from tinygrad.codegen.late.linearizer import add_control_flow, pm_split_ends, linearize
 from tinygrad.codegen.late.coalesce import indexing_simplify, memory_coalescing, pm_simplify_add_image
@@ -293,8 +293,8 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
     # collapse loads reduce (indexing by a tensor)
     sink = graph_rewrite(sink, pm_load_collapse, name="load collapse")
 
-    # lower first-class buffer tile layouts (unravel -> pad tiled ranges -> physical tile index)
-    sink = apply_tile_layout(sink, pad=True)
+    # lower host-side tiled buffer params (e.g. CPU tilize/untilize copy kernels) to physical offsets
+    sink = lower_tiled_params(sink)
 
     # split ranges
     sink = graph_rewrite(sink, pm_split_ranges+pm_flatten_range, init_ctx=dict, name="split ranges")
@@ -308,7 +308,7 @@ def full_rewrite_to_sink(ast:UOp, ren:Renderer, optimize:bool=True) -> UOp:
     # do postrange optimization, BEAM or hand_coded_optimizations
     sink = apply_opts(sink, ren, beam=ast.arg.beam)
   else:
-    sink = apply_tile_layout(sink, pad=False)
+    sink = lower_tiled_params(sink)
 
   # ** expander (expand_rewrite) **
   # reduce_unparented: a REDUCE whose src folded to a CONST (e.g. x*0) has no parented ranges, collapse it before the expander

@@ -288,10 +288,17 @@ earliest_rewrites = mop_cleanup+PatternMatcher([
   (UPat(Ops.AFTER, name="s"), lambda s: s.replace(src=(s.src[0],)+tuple(walk_mop(u) for u in s.src[1:] if u.op is not Ops.NOOP))),
 ])
 
+def lower_tagged_call(c:UOp) -> UOp|None:
+  if getattr(c.arg, "tag", None) is None or not isinstance(dev := next((a.device for a in c.src[1:] if a.device is not None), None), str): return None
+  from tinygrad.device import Device
+  return fn(c) if (fn := Device.get_class(dev).lower_call) is not None else None
+pm_lower_tagged_calls = PatternMatcher([(UPat(Ops.CALL, name="c"), lower_tagged_call)])
+
 @rewrite_group(new_ctx=False)
 def prepare_rangeify(sink:UOp) -> UOp:
   # prepare for rangeify
   tsink = graph_rewrite(forward_call_outputs(sink), multi_pm, name="multi_pm")
+  tsink = graph_rewrite(tsink, pm_lower_tagged_calls, name="device lowering of tagged calls")
   tsink = graph_rewrite(tsink, pm_mops+pm_inline_calls+pm_disk_copy, name="inline calls")
   if OPENPILOT_HACKS: tsink = graph_rewrite(tsink, pm_fold_moved_after, init_ctx=dict, name="fold moved afters")
   tsink = graph_rewrite(tsink, pm_mops+earliest_rewrites, bottom_up=True, name="earliest rewrites")

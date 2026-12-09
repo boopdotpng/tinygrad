@@ -9,7 +9,7 @@ from tinygrad.helpers import prod, dedup, VIZ, MAX_KERNEL_BUFFERS, SPEC, get_sin
 from tinygrad.codegen.simplify import pm_flatten_range, pm_reduce_simplify
 from tinygrad.codegen.indexing import run_rangeify, apply_movement_op
 from tinygrad.codegen.prepare import pm_mops
-from tinygrad.codegen.tile import choose_tile_layout
+from tinygrad.codegen.tile import stage_tile_layout
 
 # creation can recurse a lot
 import sys
@@ -232,7 +232,7 @@ def remove_noop_afters(x:UOp) -> UOp|None:
 
 def tile_stage_to_store(ctx:itertools.count, x:UOp):
   if x.arg.addrspace != AddrSpace.GLOBAL or x.src[0].op is Ops.AFTER: return None
-  if (tl := choose_tile_layout(x.shape, x.arg.device)) is None: return None
+  if (tl := stage_tile_layout(x)) is None: return None
   dtype = x.commit_dtype()
   idxs = x.src[1:]
   rngs = sorted([r for i in idxs for r in i.ranges if r.axis_type is not AxisType.DEVICE], key=lambda r: r.arg)

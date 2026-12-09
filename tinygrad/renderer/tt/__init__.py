@@ -65,13 +65,7 @@ class TTRenderer(ISARenderer):
 
   def lower_logical_sink(self, sink:UOp) -> tuple[UOp, tuple[int, int, int]]:
     """Lower a preprocessed logical SINK (ParamArg.tile, logical RANGE bounds, intact Ops.REDUCE) to (role_sink, global_size)."""
-    from tinygrad.renderer.tt.lower import tt_stage1, tt_stage2, tt_stage3_grid, tt_stage4_stage, grid_size
-    from tinygrad.renderer.tt.roles import tt_stage5_dst, tt_stage6_materialize, lower_roles
-    staged = tt_stage5_dst(tt_stage4_stage(tt_stage3_grid(tt_stage2(tt_stage1(sink), self), self), self))
-    progs, ctrl_bytes = lower_roles(tt_stage6_materialize(staged))
-    gs = grid_size(staged)
-    roles = tuple(UOp.ins(Role(role, ctrl_bytes, gs[1] > 1), prog.src, dtypes.void) for role, prog in progs.items())
-    return UOp(Ops.SINK, src=roles, arg=sink.arg), gs
+    raise NotImplementedError("TT kernel lowering not implemented")
 
   def lower_sink(self, ast:UOp) -> tuple[UOp, ProgramInfo]:
     # programs that are already native role/RV32 code (hand-written or pre-lowered) pass straight through

@@ -363,6 +363,8 @@ class Compiled:
 
   # 2D tile shape (rows, cols) for tiled device storage on the last two dims, None for plain row-major
   tile_shape: tuple[int, int]|None = None
+  # optional fn(CALL) -> CALL|None: replaces the body of a tagged CALL (CallInfo.tag) with a device lowering before it's inlined
+  lower_call: Callable|None = None
 
   # hcq2
   pm_encode:PatternMatcher = PatternMatcher([])

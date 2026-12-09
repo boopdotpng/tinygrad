@@ -5,9 +5,10 @@ Goal: a lean lowering that stays in UOps end to end and uses tinygrad's own mach
 
 ## Reference material: read before designing a kernel shape, don't guess hardware behaviour
 - **Fast hand-written kernels and their sync protocols:** `/home/boop/tenstorrent/blackhole-py-archive`, TTRV sources
-  under `examples/` (`common/`: `copy_tile`, `matmul_phases`, `reduce_lanes`, `vector_math`, `rsqrt`, `attention`;
-  `prefill/`: `projection`, `summa_projection`, `pack`, `unpack`, `vector`; plus the llama/qwen/inkling decode kernels).
-  Lower one to see exactly what each RISC runs: `cd blackhole-py-archive && python -m ttrv expand <file.ttrv>` (the
+  under `examples/`: complete kernels in `prefill/` (`projection`, `summa_projection`, `vector`, ...) and the
+  llama/qwen/inkling dirs; `common/` (`copy_tile`, `matmul_phases`, `reduce_lanes`, `vector_math`, ...) are macro
+  libraries they include, readable but not buildable alone. Lower a complete kernel to see exactly what each RISC runs:
+  `cd blackhole-py-archive && python -m ttrv expand examples/prefill/projection.ttrv` (the
   per-role program, incl. CB/semaphore handshakes) or `python -m ttrv build <file.ttrv>` (artifacts in `<file>.build/`,
   RISC-V `.S` per role). They answer "how do the five RISCs hand off", "what goes on the FPU vs the SFPU", "how deep are
   the CBs", "how are NoC reads paced/coalesced". `ttrv/hw.py` and `ttrv/movement.py` hold the sync rules (CB stream

@@ -574,18 +574,6 @@ def core_coords(sink:UOp) -> tuple[dict[UOp, UOp], int]:
     stride *= int(r.vmax)+1
   return subs, cores
 
-def hoisted_config(program:list[UOp], res:Resources, cores:dict) -> list[UOp]:
-  """The config words a role's ops set, in program order, to set once before its loops: `dst.lower_config` then emits only what
-  an op changes, so an op whose config is already live re-emits nothing per tile (boop-docs PIPE.md: the 23-word unpack and
-  26-word pack configs per tile were most of their fixed cost)."""
-  from tinygrad.renderer.tt.dst import Configure
-  p = Chain(itertools.count(1 << 20))
-  for x in program:
-    if (i:=tile_ins(x)) is None or i.op is TTOps.FILL: continue
-    loops = op_loops(x)
-    SELECT[i.op](Step(p, [(r, _cc(0)) for r in loops], {**cores, **{r:r.const_like(0) for r in loops}}, res), x)
-  return [u for u in p.dep.toposort() if u.op is Ops.CALL and isinstance(u.body.arg.code, Configure)]
-
 def place_events(program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes, UOp], res:Resources) -> list[tuple[UOp, list[UOp]]]:
   """Each item of a role program with the loops it runs in. A channel steps once per iteration of its buffer's loops, so an event of
   an op in more loops (the tiles of a block, an accumulator, a re-read loop-invariant tile) happens on their first (WAIT) or last
@@ -650,7 +638,6 @@ def role_graph(program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes, UOp], re
   for ch, sem in res.sems.items():  # the producer sizes its semaphore before its first post
     if any(isinstance(c:=code(x), ChannelInstruction) and c.channel == ch and c.op is TTOps.SIGNAL and not c.free for x in program):
       p.word(ins(tensix.SEMINIT, max=DST_DEPTH, init=0, sems=1 << sem))
-  p.words(*hoisted_config(program, res, cores))
   # each opening of a graph loop is a fresh RANGE of this program (a role may run one loop twice, after sibling loops)
   open_loops: list[tuple[UOp, UOp]] = []
   for x, need in place_events(program, owner, ops, res):

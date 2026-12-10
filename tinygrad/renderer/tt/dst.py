@@ -147,10 +147,47 @@ class Configure:
 def config(*fields:cfg.Set, pre_stall:tuple[int,int]|None=None) -> UOp:
   return UOp.ins(Configure(fields, pre_stall), (), dtypes.void)
 
+def hoist_config(stream:list[UOp]) -> list[UOp]:
+  """Move each config field write out of the outermost loop that writes the field only with this value (and no WRCFG of its word):
+  it is written once before the loop opens instead of on every iteration. An op sets the config it reads before it reads it, so a
+  loop's other ops never rely on the value the field had before the write. Gates are transparent: a write moved out of one runs
+  even when its gate skips, and nothing else in the loop sets that field. `lower_config` then drops the writes already live."""
+  from tinygrad.renderer.tt.rv32 import is_gate
+  loops: list[tuple[int, int]] = []   # (index of a loop's RANGE, index of its END / BACKEDGE), outermost first by start
+  stack: list[tuple[int, bool]] = []
+  for i, u in enumerate(stream):
+    if u.op is Ops.RANGE: stack.append((i, is_gate(u)))
+    elif u.op in (Ops.END, Ops.BACKEDGE):
+      start, gate = stack.pop()
+      if not gate: loops.append((start, i))
+  loops.sort()
+  def configure(u:UOp) -> Configure|None:
+    return op if u.op is Ops.CALL and isinstance(op:=u.body.arg.code, Configure) else None
+  values: dict[cfg.Field, list[tuple[int, int]]] = {}   # field -> (index, value) of every write
+  wrcfg: dict[int, list[int]] = {}                      # cfg word -> indices of the WRCFGs that write it
+  for i, u in enumerate(stream):
+    if (c:=configure(u)) is not None:
+      for s in c.fields: values.setdefault(s.field, []).append((i, s.value))
+    elif u.op is Ops.CALL and isinstance(op:=u.body.arg.code, TensixInsn) and op.op is tensix.TensixOp.WRCFG:
+      wrcfg.setdefault(op.field("word"), []).append(i)
+  def invariant(s:cfg.Set, lo:int, hi:int) -> bool:
+    if any(lo < i < hi and v != s.value for i, v in values[s.field]): return False
+    return s.field.space is cfg.Space.THREAD or not any(lo < i < hi for i in wrcfg.get(s.field.word, ()))
+  hoisted: dict[int, list[UOp]] = {}
+  out: list[UOp|None] = list(stream)
+  for i, u in enumerate(stream):
+    if (c:=configure(u)) is None: continue
+    at: dict[int, list[cfg.Set]] = {}
+    for st in c.fields: at.setdefault(next((lo for lo, hi in loops if lo < i < hi and invariant(st, lo, hi)), i), []).append(st)
+    for lo, sets in at.items():
+      if lo != i: hoisted.setdefault(lo, []).append(config(*sets, pre_stall=c.stall))
+    out[i] = (u if len(at[i]) == len(c.fields) else config(*at[i], pre_stall=c.stall)) if i in at else None
+  return [w for i, u in enumerate(out) for w in (*hoisted.get(i, ()), *(() if u is None else (u,)))]
+
 def lower_config(stream:list[UOp]) -> list[UOp]:
   from tinygrad.renderer.tt.rv32 import is_gate
   state, out = StateTracker(), list[UOp]()
-  for u in stream:
+  for u in hoist_config(stream):
     # a gate (a 0/1-trip RANGE, `rv32.is_gate`) is an IF: its body may not run, and it never repeats
     if u.op is Ops.RANGE and is_gate(u): state.if_enter()
     elif u.op is Ops.END and is_gate(u.src[1]): state.if_exit()

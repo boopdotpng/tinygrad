@@ -321,8 +321,9 @@ packer's accumulate is safe: the NoC's L1 accumulate (`NOC_CMD_L1_ACC_AT_EN`) ha
 Fixed by op, never by graph shape (`ops.issuers`): `IN` → its own `brisc/<n>`, `OUT` → its own `ncrisc/<n>` (the engine walks
 each stream independently; no code), `FILL` and `UNPACK` → trisc0, `FPU` and `SFPU` → trisc1, `PACK` → trisc2. A role's program
 is the TT ops it owns plus the `RANGE`s they sit in, in the graph's topological order. Every role walks the same loop nest, so
-per-channel counts balance by construction. Each TRISC's config words are set once before its loops (`isel.hoisted_config`;
-`dst.lower_config` then emits only what an op changes), so a kernel whose ops share a config pays none of it per tile.
+per-channel counts balance by construction. A config field a loop writes with only one value is written once before the loop
+(`dst.hoist_config`, on the linear program: no second selection pass), and `dst.lower_config` emits only what an op changes, so a
+kernel whose ops share a config pays none of it per tile.
 
 ## Sync (step 7)
 A **channel** is a cross-role (or cross-core) edge: producer op → buffer → consumer op. One PM rule per edge kind

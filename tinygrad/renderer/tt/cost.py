@@ -8,8 +8,8 @@ through the same loops, first/last gating and channel counters isel emits (`isel
 table below; roles block on channel counts exactly like the hardware, so pipelining across the three threads, a deeper CB, Dst
 halves and blocks come out of the run. Work on one thread adds: the FPU and the SFPU share trisc1 (boop-docs PIPE.md).
 
-Every op costs a fixed part (setup, stalls) plus a part per 16x16 tile; config words are set once per kernel (`isel.hoisted_config`)
-and not charged. Deterministic and cheap (op costs are cached per node): the placement search calls it per candidate."""
+Every op costs a fixed part (setup, stalls) plus a part per 16x16 tile; config words a loop doesn't change are set before it
+(`dst.hoist_config`) and not charged. Deterministic and cheap (op costs are cached per node): the placement search calls it per candidate."""
 from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field

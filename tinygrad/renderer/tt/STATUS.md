@@ -20,7 +20,7 @@ the ADC W counter). Gathers off the tile grid still fail to lower (DESIGN.md "Ga
 6. Roles: fixed by op: trisc0 unpack + fill, trisc1 FPU + SFPU, trisc2 pack; BRISC/NCRISC a stream stub + table.
 7. Sync (`ops.insert_sync`, PMs): CB / UNPACK_TO_DEST / MATH_PACK channels; buffer-loop iteration, first/last gating (blocks too).
 8. Verify: SrcA/SrcB FIFO order and single-consumer checks (`verify_src_fifos`); sync, deadlock and values are checked by running.
-9. Isel: `isel.role_graph` (order, loops, gates as `Issue`s) then `pm_isel`, a PatternMatcher, selects each; config hoisted per role.
+9. Isel: `isel.role_graph` (order, loops, gates as `Issue`s) then `pm_isel`, a PatternMatcher, selects each; `dst.hoist_config` writes loop-invariant config fields before their loop.
 
 ## Failure buckets (count: message)
 - 35 matmul/conv (by design, dedicated session).

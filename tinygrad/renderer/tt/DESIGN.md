@@ -86,11 +86,19 @@ passes, and the lowering after it must generate correct code for **every** legal
 |---|---|---|---|
 | FPU | `ELWADD`/`ELWSUB` | SrcA, SrcB → Dst | float |
 | FPU | `ELWMUL` | Dst += SrcA·SrcB (seed Dst with `c` → `a*b + c` in one op) | float |
-| FPU | `GAPOOL`/`GMPOOL` | Dst += pool(SrcA by a ones row in SrcB): a tile → one row | float |
-| FPU | `MVMUL` | Dst += SrcB @ SrcA | float |
+| FPU | `MVMUL` | Dst += SrcB @ SrcA; by a ones SrcB it is the **sum** reduction (each 16-row face → column sums) | float |
+| FPU | `GMPOOL` | Dst = max(Dst row, column-max of a 16×16 SrcA face): the **max** reduction; **min** = −max(−x) | float, int8 → int32 |
+| FPU | `MOVA2D`/`MOVB2D`, `MOVD2A`/`MOVD2B`, `TRNSPSRCB` | moves and transposes inside the math thread (below) | as the move |
 | SFPU | any ALU DAG | Dst → Dst, fp32 / int32 | all |
 
-The SFPU is the only engine for transcendentals, `DIV`/reciprocal, compares / `WHERE`, casts, and integer / bitwise ops.
+- **Don't use `GAPOOL`.** It is `MVMUL` with 4×16 Dst/SrcB and no SrcB row broadcast, at half `MVMUL`'s rate
+  (tt-isa-documentation `GAPOOL.md`). Sums are `MVMUL` by ones.
+- **`GMPOOL` ignores SrcB except as a power-of-two scale.** Keep SrcB at 1.0 so nothing is scaled. `ZEROACC` first
+  for a fresh max, since GMPOOL reads undefined Dst rows as −inf.
+- **Both FPU reductions reduce along SrcA's rows.** Reducing the other axis transposes SrcA at unpack, which is free
+  on unpacker 0.
+- The SFPU is the only engine for transcendentals, `DIV`/reciprocal, compares / `WHERE`, casts, and integer / bitwise
+  ops other than the int8 max above.
 
 **Moves** (edges between spaces; each has an issuing role, a cost and a precision effect):
 
@@ -103,6 +111,7 @@ The SFPU is the only engine for transcendentals, `DIV`/reciprocal, compares / `W
 | Dst → SrcA / SrcB | `MOVD2A` / `MOVD2B` | trisc1 (same thread: no channel) | TF32 |
 | SrcB → Dst (broadcast) | `MOVB2D` | trisc1 | as SrcB |
 | SrcB row vector → column | `TRNSPSRCB` | trisc1 | as SrcB |
+| Dst face → transposed Dst face | `MOVD2B` (rows 16–31) → `TRNSPSRCB` → `MOVB2D` (tt-llk `llk_math_transpose_dest.h`) | trisc1 | TF32 |
 | Dst → L1 (optionally `+=`) | pack | trisc2 | exact / the L1 dtype |
 
 Hardware facts these tables encode:
@@ -144,9 +153,10 @@ What falls out:
 - **Most elementwise kernels are DRAM-bound.** There every assignment costs the same, and the tie-break picks the
   simplest.
 - **An SFPU value feeding a reduction or contraction moves `MOVD2A`/`MOVD2B`**, not pack → L1 → unpack.
-- **Reductions split between the FPU and the SFPU**: `GAPOOL`/`GMPOOL` (or `MVMUL` by a ones tile) reduce a tile to
-  one row, and the SFPU finishes that row's lanes and the min/integer/bool cases. A reduction done entirely on the
-  SFPU is too slow; the cost model must show it.
+- **Reductions run on the FPU as far as they can.** `MVMUL` by ones (sum) and `GMPOOL` (max, and min as −max(−x))
+  reduce a tile to one row. The remaining lanes of that row are reduced either by the FPU, with a transposing move
+  and a second pass, or by the SFPU, whichever the cost model says. The SFPU handles integer sums and bool
+  reductions. A reduction done entirely on the SFPU is too slow; the cost model must show it.
 - **Matmul prologues and epilogues are the same problem.** `MVMUL` is one more engine op with a fixed signature,
   so the matmul session plugs into this pass rather than adding special cases.
 
@@ -178,7 +188,7 @@ computes one staged block (its `STAGE` axes); its address / tile index is an ord
 | `MCAST` | L1 CB slot → same slot on a core rect (sender side; rect = `GLOBAL` axes the address doesn't use) | ncrisc | `KAPI_MCAST` / `KAPI_STREAM_FILL` |
 | `WRITE` | L1 CB slot → DRAM tile(s) | brisc | `KAPI_DMA` write |
 | `UNPACK` | L1 CB slot → SrcA \| SrcB \| Dst; arg: port, transpose (SrcA only), broadcast {none,row,col,scalar} | trisc0 | UNPACK cfg + `UNPACR` |
-| `FPU` | SrcA, SrcB → Dst rows; arg: `ELWADD`/`ELWSUB`/`ELWMUL`/`MVMUL`/`GAPOOL`/`GMPOOL`/`MOVA2D`, accumulate flag | trisc1 | MOP / replay of the instruction (+ `ZEROACC` when not accumulating) |
+| `FPU` | SrcA, SrcB → Dst rows; arg: `ELWADD`/`ELWSUB`/`ELWMUL`/`MVMUL`/`GMPOOL`/`MOVA2D`/`MOVB2D`/`MOVD2A`/`MOVD2B`/`TRNSPSRCB`, accumulate flag | trisc1 | MOP / replay of the instruction (+ `ZEROACC` when not accumulating) |
 | `SFPU` | Dst rows → Dst rows; src[0] is the ALU DAG over `dst_load`s | trisc1 | `compile_sfpu_dag` |
 | `PACK` | Dst rows → L1 CB slot; arg: dtype, accumulate (`+=` into L1) | trisc2 | PACK cfg (`Pack_L1_Acc` when accumulating) + `PACR` |
 | `WAIT` | block until channel count ≥ n | any | channel-specific (below) |
@@ -196,7 +206,7 @@ large or multi-output reductions), and let the cost model trade Dst-resident vs 
 packer's accumulate is safe: the NoC's L1 accumulate (`NOC_CMD_L1_ACC_AT_EN`) has a hardware bug, never use it.
 
 ## Roles (step 6)
-Fixed by op, never by graph shape: `READ`/`MCAST` → ncrisc (NoC 1), `WRITE` → brisc (NoC 0), `UNPACK` → trisc0,
+Fixed by op, never by graph shape: `READ`/`MCAST` → ncrisc (NoC 0), `WRITE` → brisc (NoC 1), `UNPACK` → trisc0,
 `FPU`/`SFPU` → trisc1, `PACK` → trisc2. A role's program is the TT ops it owns plus the `RANGE`s they sit in, in the
 graph's topological order. Every role walks the same loop nest, so per-channel counts balance by construction.
 
@@ -216,18 +226,43 @@ Buffer depth follows the performance rules below: ≥ 2 slots on every edge insi
 
 ## Performance rules (what sank the previous backend; check these from step 1, not at the end)
 The old backend was correct but slow for three reasons. Each is a hard rule, checked in step 8 and by tests.
-1. **Coalesce NoC traffic.** One `READ`/`WRITE` per *contiguous byte run*, not per tile, face, row or datum.
-   A `(r,16)` tile is contiguous in storage, and a run of tiles adjacent along the view's fastest dim is one
-   transfer (split only at `NOC_MAX_BURST` = 16 KiB). Step 5 derives runs from the affine address (stride ==
-   bytes per tile ⇒ one `READ` over the run), so isel never sees one request per tile when addresses are consecutive. DRAM peaks at
-   2–4 KiB+ requests with 2–4 in flight per core (archive `research.md` §1: 506 GB/s paced over 138 cores);
-   thousands of 64 B requests run at a fraction of that. Step 8 reports requests and bytes per request per kernel;
-   a gather (im2col, embedding) is the only kernel allowed small requests, and still coalesces each row.
-2. **Buffer so data movement overlaps compute.** Every CB inside a `LOOP` has ≥ 2 slots, 3 on DRAM-fed edges
-   whose read latency exceeds the compute per block (cost model decides; `L1` checked at opt time). The reader
-   issues block i+1 (and i+2) before the consumer finishes block i; the writer drains behind the packer. Step 8's
-   interleaved sim checks the reader can run ahead by the full depth: a schedule where every role waits on the
-   previous one in lockstep is a failure, not a pass.
+1. **Coalesce NoC traffic: requests of ≥ 512 B, ideally 2–4 KiB.** Measured (boop-docs `notes/noc_findings.md`):
+   - A DRAM bank serves one request per **~18 cycles at least**, and moves **~47 B/cycle**. So below ~850 B a
+     request is bound by the request count, not the bytes: 256 B and 512 B cost the same 18–20 cycles.
+   - One core reading alone saturates at 4 KiB+ requests with 8 outstanding (2 KiB 27, 4 KiB 54, 8 KiB 60 B/cycle).
+   - The whole chip tops out at **~350 B/cycle on NoC0**, the DRAM banks' limit. With ~120 cores that is only
+     ~3 B/cycle each. Per-core request depth matters less than request size and request count.
+   - DRAM is 4 KiB pages striped over the banks (`ops_tt.py` `DRAM_PAGE`). A contiguous run is contiguous within
+     a bank only inside one page, so a request never usefully exceeds 4 KiB. **Split runs at page boundaries.**
+     Several page-sized requests in flight to different banks is the ideal.
+
+   How runs are made:
+   - **A CB slot holds a block of B tiles**, so one `READ` fills a slot.
+   - B is an opt (`SPLIT` of the tile loop into the stage), chosen by the cost model so a slot is 2–4 KiB: B = 2–4
+     fp32 tiles or 4–8 bf16 tiles.
+   - Step 5 derives the requests from the affine address: consecutive tiles with stride = tile bytes merge into one
+     request, split at 4 KiB page boundaries. Isel never sees one request per tile.
+   - A slot that isn't one run (a gather, or tiles of a row from different storage rows) is filled by several
+     requests **issued back to back, with one completion wait before the `SIGNAL(full)`**, never wait-per-request.
+   - **Dealing tiles to cores must keep runs contiguous.** Round-robin dealing by single tiles (`t = core + P·i`)
+     gives every core a stride of P tiles and defeats coalescing. Deal blocks of B tiles round-robin
+     (block-cyclic: `t = (core + P·i)·B + j`). That keeps the load even to within one block and every block one run.
+   - Stagger the start addresses of concurrent streams: streams whose starts differ by multiples of 2 MiB conflict
+     inside a bank (33 vs 18 cycles per request).
+   - **Reads go on NoC0, writes on NoC1.** NoC1 reads climb the DRAM columns and contend: 88 cores get 163 B/cycle
+     on NoC1 against 350 on NoC0. NoC1 writes spread out (338).
+   - Step 8 reports requests per kernel and bytes per request. A gather (im2col, embedding) is the only kernel
+     allowed requests under 512 B, and it still merges each row's run.
+2. **Overlap data movement with compute using shallow CBs of big slots.** Depth is **3 on DRAM-fed edges** (4 at
+   most) and 2 elsewhere inside a `LOOP`.
+   - Bandwidth comes from slot size (rule 1) and from the requests in flight inside a slot, not from depth.
+   - Depth beyond 3–4 only spends L1, which belongs to accumulators (L1 `+=` partial sums, matmul output blocks).
+   - Little's law sizes it: bytes in flight per core = (depth − 1) × slot ≥ that core's share of bandwidth × read
+     latency.
+   - The reader issues blocks i+1 and i+2 before the consumer finishes block i; the writer drains behind the packer.
+   - The cost model trades slot bytes × depth × CBs against the accumulators' L1 at opt time.
+   - Step 8's sim checks the reader can run ahead by the full depth. A schedule where every role waits on the
+     previous one in lockstep is a failure, not a pass.
 3. **Use the whole chip.** 138 worker cores (14×10 minus CQ/DMA, column 13 has 8 rows; read from
    the device: `ren.target.props` `workers`; never hardcoded). The default policy fills the grid: `GLOBAL` splits until
    `cores × work-per-core` covers the kernel, and a kernel left on < ~all cores needs a cost-model reason (too
@@ -239,8 +274,9 @@ The old backend was correct but slow for three reasons. Each is a hard rule, che
    **Any tile count shards evenly, to within one tile per core.** Never pick "the largest divisor ≤ workers" (a prime
    tile count lands on one core). The work unit is the tile: the parallel (non-lane, non-reduce) tile axes are one
    tile index `t ∈ [0, T)`, `PADTO` rounds `T` up to a multiple of the cores used (P = min(T, workers)), and
-   `SPLIT → GLOBAL` deals it out (round-robin `t = core + P·i` or contiguous blocks of ⌈T/P⌉; the cost model
-   picks, contiguous when neighbouring tiles share operand reads). The padded iterations are a whole-step
+   `SPLIT → GLOBAL` deals it out block-cyclically in blocks of B tiles (`t = (core + P·i)·B + j`, rule 1; B = 1 only
+   when nothing coalesces), or as contiguous ranges of ⌈T/P⌉ when neighbouring tiles share operand reads (the cost
+   model picks). The padded iterations are a whole-step
    valid gate: every role skips that iteration (no `READ`, no math, no `WAIT`/`SIGNAL`), so channel counts still
    balance, and per-core trip counts differ by at most one. This is ordinary `PADTO` + valid gating at the tile
    level, never a masked partial-tile transfer and never a core-count special case.

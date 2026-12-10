@@ -10,13 +10,15 @@ from tinygrad.runtime.autogen.tt import hw, rv32, tensix, cfg
 
 ROLES = ("brisc", "ncrisc", "trisc0", "trisc1", "trisc2")
 PROG_HDR = 64
+CODE_SLOT_BYTES = 0x2000                          # blackhole-py fw hw.h: two code slots right below CTRL_BASE
+CODE_SLOT_BASE = hw.CTRL_BASE - 2 * CODE_SLOT_BYTES
 RET_WORDS = (0xFFB002B7, 0x7F02A283, 0x00028067) # lui t0, 0xffb00; lw t0, 0x7f0(t0); jr t0: back to the worker firmware
 ABI = ("zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", *(f"a{i}" for i in range(8)), *(f"s{i}" for i in range(2, 12)),
        *(f"t{i}" for i in range(3, 7)))
 GP, TP = 3, 4
 GP_BASE = hw.CTRL_BASE + 0x800 # the TT lowering pins gp here and tp at INSTRN_BUF (renderer/tt/rv32.py)
-# the Tensix semaphores the 5-role lowering uses (DESIGN.md "Sync"), named for disassembly
-SEMAPHORES = {0: "SEM_UNP_FREE", 1: "SEM_MATH_PACK", 2: "SEM_UNP_DONE"}
+# the lowering numbers the Tensix semaphores of its Dst channels in order (isel.allocate): sem<k>
+SEMAPHORES: dict[int, str] = {}
 MOP_CFG_BASE = 0xFFB80000
 LOCAL_MEM, RETURN_PC, TRISC_ID, DEBUG_REGS = 0xFFB00000, 0xFFB007F0, 0xFFB007F4, 0xFFB12000
 # the zero page of worker L1 (blackhole-py tinybh/fw/hw.h), the part hw.py doesn't carry is here
@@ -74,8 +76,9 @@ def addr_name(a:int) -> str|None:
   if a in KAPI: return KAPI[a]
   if hw.CTRL_BASE <= a < hw.CTRL_BASE + hw.CTRL_MAX:
     off = a - hw.CTRL_BASE
-    what = {0: "wr_ptr", 4: "rd_ptr"}.get(off % 32, f"+{off % 32:#x}")
-    return f"ctrl+{off:#x} (ring{off // 32}.{what})"
+    # a CB channel's counters (isel.allocate): 64 bytes each, the full count at +0 and the freed count at +32
+    what = {0: "full", 32: "freed"}.get(off % 64, f"+{off % 64:#x}")
+    return f"ctrl+{off:#x} (cb{off // 64}.{what})"
   if hw.CTRL_BASE + hw.CTRL_MAX <= a < hw.L1_SIZE: return f"L1 data+{a - hw.CTRL_BASE - hw.CTRL_MAX:#x}"
   if a == hw.INSTRN_BUF: return "INSTRN_BUF"
   if hw.PC_BUF <= a < hw.PC_BUF + 12: return PC_BUF_NAMES.get(a - hw.PC_BUF, f"PC_BUF+{a - hw.PC_BUF}")
@@ -85,7 +88,7 @@ def addr_name(a:int) -> str|None:
   if a == TRISC_ID: return "TRISC_ID"
   if DEBUG_REGS <= a < DEBUG_REGS + 0x1000: return f"DEBUG_REGS+{a - DEBUG_REGS:#x}"
   if LOCAL_MEM <= a < LOCAL_MEM + 0x2000: return f"LOCAL_MEM+{a - LOCAL_MEM:#x}"
-  if hw.CTRL_BASE - 2 * 0x10000 <= a < hw.CTRL_BASE: return f"code slot {(a - 0x2000) // 0x10000}+{(a - 0x2000) % 0x10000:#x}"
+  if CODE_SLOT_BASE <= a < hw.CTRL_BASE: return f"code slot {(a - CODE_SLOT_BASE) // CODE_SLOT_BYTES}+{(a - CODE_SLOT_BASE) % CODE_SLOT_BYTES:#x}"
   return None
 
 # ***** RV32 decode
@@ -193,8 +196,10 @@ def _imm(v:int) -> str: return str(v) if -10 < v < 10 else (f"{v:#x}" if v >= 0 
 
 class _Consts:
   # register constants: pinned gp/tp, values defined once in a role (hoisted), and lui/addi pairs within a block
+  # hints: a register holding a Tensix word with runtime fields. A branch target forgets values but keeps hints: the lowering
+  # builds a word and pushes it in one loop iteration, often across a gate loop's head, and a redefinition clears the hint
   def __init__(self, glob:dict[int, int]): self.glob, self.vals, self.hints = glob, dict(glob), {}
-  def reset(self): self.vals, self.hints = dict(self.glob), {}
+  def reset(self): self.vals = dict(self.glob)
   def get(self, r:int) -> int|None: return 0 if r == 0 else self.vals.get(r)
   def set(self, r:int, v:int|None, hint:str|None=None):
     if r == 0: return
@@ -203,7 +208,7 @@ class _Consts:
     if hint is None: self.hints.pop(r, None)
     else: self.hints[r] = hint
 
-def _rv_insn(pc:int, w:int, role:str, regs:_Consts, defs:dict[int, list[int|None]]|None=None) -> Insn:
+def _rv_insn(pc:int, w:int, role:str, regs:_Consts, defs:dict[int, list[tuple[int, int|None]]]|None=None) -> Insn:
   if (d:=rv_decode(w)) is None: return Insn(pc, w, role, ".word", [f"{w:#010x}"], kind="data")
   name, i = d
   R = lambda r: ABI[r]
@@ -278,7 +283,7 @@ def _rv_insn(pc:int, w:int, role:str, regs:_Consts, defs:dict[int, list[int|None
       static = ", ".join(tensix_args(t)) if (t:=tensix_decode(c)) is not None else ""
       hint = f"{op}{' ' + static if static else ''} |"
   if rd is not None:
-    if defs is not None and rd: defs.setdefault(rd, []).append(None if val is None else val & 0xFFFFFFFF)
+    if defs is not None and rd: defs.setdefault(rd, []).append((pc, None if val is None else val & 0xFFFFFFFF))
     regs.set(rd, val, hint)
     # a resolved 32-bit constant: annotate it where nothing else did
     if val is not None and not ins.comment and ins.op != "li" and name in ("lui", "addi", "ori", "xori"):
@@ -293,17 +298,45 @@ def _tensix_insn(pc:int, w:int, role:str) -> Insn:
   if (t:=tensix_decode(tensix.outline(w))) is None: return Insn(pc, w, role, ".tensix", [f"{tensix.outline(w):#010x}"], kind="data")
   return Insn(pc, w, role, t.name, tensix_args(t), comment=tensix_comment(t), kind="tensix")
 
+STREAM_FIELDS = {getattr(hw, k): k for k in dir(hw) if k.startswith("S_") and k not in ("S_SINK", "S_OTHER")}
+STUB_WORDS = 5   # the BRISC / NCRISC stub: a1 = args, a0 = the table (PC-relative), a2 = engine, call KAPI_STREAMS
+
+def _stream_table(words:tuple[int, ...], off:int, role:str) -> list[Insn]:
+  """The stream table after a stub, as labelled data: its header, then each descriptor's S_* fields."""
+  out = []
+  for k, w in enumerate(words):
+    if k < hw.STREAMS_HDR_WORDS: c = ("table flags", "streams", "", "")[k]
+    else:
+      n, f = divmod(k - hw.STREAMS_HDR_WORDS, hw.STREAM_WORDS)
+      name = next((STREAM_FIELDS[i] + (f"[{f - i}]" if i in (hw.S_COUNT, hw.S_STRIDE) else "")
+                   for i in sorted(STREAM_FIELDS, reverse=True) if i <= f and (f - i < 4 if i in (hw.S_COUNT, hw.S_STRIDE) else f == i)), "")
+      if f == hw.S_FLAGS and name: name += f" ({'write' if w & 1 else 'read'}, arg {w >> 8 & 15})"
+      c = f"stream {n} {name}" if name else ""
+    out.append(Insn(off + 4 * k, w, role, ".word", [f"{w:#010x}"], comment=c, kind="data"))
+  return out
+
 def _decode_role(lib:bytes, role:str, off:int, size:int) -> list[Insn]:
   words = struct.unpack_from(f"<{size // 4}I", lib, off)
+  # a stream-engine stub: decode its code and the firmware return after it, the table as data
+  if role in ("brisc", "ncrisc") and len(words) > STUB_WORDS + 3 and words[STUB_WORDS:STUB_WORDS+3] == RET_WORDS and \
+     words[STUB_WORDS-1] == int(rv32.jalr(rd=1, rs1=0, imm=hw.KAPI_STREAMS)):
+    n = STUB_WORDS + 3
+    tail = 3 if words[-3:] == RET_WORDS else 0
+    return _decode_role(lib, role, off, 4 * n) + _stream_table(words[n:len(words)-tail], off + 4 * n, role) + \
+      (_decode_role(lib, role, off + 4 * (len(words) - 3), 12) if tail else [])
   is_tensix = lambda w: role.startswith("trisc") and w & 3 != 3
   # pass 1: the values each register is defined with, to find the constants hoisted out of loops
   targets = {off + 4 * k + i.imm for k, w in enumerate(words) if not is_tensix(w) and (d:=rv_decode(w)) and isinstance(i:=d[1], (rv32.B, rv32.J))}
-  defs:dict[int, list[int|None]] = {}
+  defs:dict[int, list[tuple[int, int|None]]] = {}
   regs = _Consts({GP: GP_BASE, TP: hw.INSTRN_BUF})
   for k, w in enumerate(words):
     if off + 4 * k in targets: regs.reset()
     if not is_tensix(w): _rv_insn(off + 4 * k, w, role, regs, defs)
-  glob = {GP: GP_BASE, TP: hw.INSTRN_BUF} | {r: vs[0] for r, vs in defs.items() if None not in vs and len(set(vs)) == 1 and r not in (GP, TP)}
+  # a register holds a constant everywhere if every definition is the same value, or if all of them are known and come before
+  # the first branch target (a lui/addi pair hoisted into the prologue): the last one
+  first = min(targets, default=off + 4 * len(words))
+  glob = {GP: GP_BASE, TP: hw.INSTRN_BUF} | {r: vs[-1][1] for r, vs in defs.items() if r not in (GP, TP) and all(v is not None for _, v in vs) and
+                                             (len({v for _, v in vs}) == 1 or all(pc < first for pc, _ in vs))}
   # pass 2
   regs, out = _Consts(glob), []
   for k, w in enumerate(words):
@@ -326,7 +359,7 @@ def header_lines(p:Program) -> list[str]:
   out = [f"# TT program: {p.size} bytes, ctrl_bytes={p.ctrl_bytes} ({p.ctrl_bytes:#x}), {len(p.roles)} roles"]
   for role, (o, n) in p.roles.items():
     t = sum(i.kind == "tensix" for i in p.insns[role])
-    out.append(f"#   {role:<7} offset {o:#06x}  L1 {hw.CTRL_BASE - 0x20000 + o - PROG_HDR:#07x}/{hw.CTRL_BASE - 0x10000 + o - PROG_HDR:#07x}"
+    out.append(f"#   {role:<7} offset {o:#06x}  L1 {CODE_SLOT_BASE + o - PROG_HDR:#07x}/{CODE_SLOT_BASE + CODE_SLOT_BYTES + o - PROG_HDR:#07x}"
                f"  {n:5d} bytes  {n // 4:4d} insns" + (f" ({t} Tensix)" if t else ""))
   return out
 

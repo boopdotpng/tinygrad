@@ -6,10 +6,11 @@ from tinygrad.renderer import Compiler, Estimates
 from tinygrad.uop.ops import Ops, UOp, ProgramInfo
 from tinygrad.renderer.x86 import ISARenderer
 
-# a program is the code of the five RISCs of a Tensix core, each runs its own with the kernel args in its launch slot (16 x u64)
+# a program is the code of the five RISCs of a Tensix core, each runs its own with the kernel args in its launch slot (16 x u64):
+# the three TRISCs' generated code, and for BRISC / NCRISC a stub calling the firmware's stream engine with the kernel's table
 ROLES = ("brisc", "ncrisc", "trisc0", "trisc1", "trisc2")
 ARG_BASE, MAX_ARGS = 0x0, 16 # an arg is 8 bytes
-PROG_HDR, MAX_CODE = 64, 0x10000 # the L1 a worker runs a program from
+PROG_HDR, MAX_CODE = 64, 0x2000 # a code slot of worker L1 (blackhole-py fw hw.h CODE_SLOT_BYTES)
 # What one role of one core may cost per launch: RISC-V instructions it runs (firmware calls count as their usual latency in cycles),
 # and bytes of code. The defaults are about a second of RISC work and half of the L1 a worker runs programs from.
 MAX_RISCV_WORK, MAX_ROLE_CODE = getenv("TT_MAX_RISCV_WORK", 1 << 30), getenv("TT_MAX_ROLE_CODE", MAX_CODE // 2)
@@ -33,7 +34,7 @@ def pack_program(code:dict[str, bytes], ctrl_bytes:int=0) -> bytes:
 class Role:
   name: str
   ctrl_bytes: int
-  grid_2d: bool = False
+  raw: bytes = b""   # the role's finished code (a stream-engine stub with its table), instead of a program to select
 
 def program_info_from_logical_sink(sink:UOp, global_size:tuple[int, int, int], target:Target) -> ProgramInfo:
   """Extract ProgramInfo from a logical SINK (before pm_add_loads, where buffer reads are bare Ops.INDEX on PARAM)."""
@@ -45,6 +46,15 @@ def program_info_from_logical_sink(sink:UOp, global_size:tuple[int, int, int], t
   ins = tuple(sorted(dedup(u.buf_uop.arg.slot for u in read_idxs if u.buf_uop.op is Ops.PARAM)))
   if not outs and not ins: outs = ins = globs
   return ProgramInfo(global_size, (1, 1, 1), params, globs, outs, ins, target)
+
+# the block sizes tried (`lower.deal_runs`, the cheapest by `cost.estimate` wins): B = 4 amortizes each handoff's fixed cost and
+# makes 4 KiB fp32 requests; B = 8 adds 2-13% and overflows a Dst half for exp (boop-docs PIPE.md). A block that doesn't fit L1 /
+# Dst, or doesn't divide the tiles, is skipped. TT_BLOCK=B fixes the largest.
+BLOCKS = tuple(b for b in (4, 2, 1) if b <= getenv("TT_BLOCK", 4))
+
+def stream_roles(synced:UOp, ctrl_bytes:int) -> tuple[UOp, ...]:
+  from tinygrad.renderer.tt.streams import derive, images
+  return tuple(UOp.ins(Role(r, ctrl_bytes, raw=code), (), dtypes.void) for r, code in images(derive(synced)).items())
 
 class TTCompiler(Compiler): # TT programs are assembled by the renderer; this only reads them back
   def disassemble(self, lib:bytes):
@@ -65,13 +75,23 @@ class TTRenderer(ISARenderer):
 
   def lower_logical_sink(self, sink:UOp) -> tuple[UOp, tuple[int, int, int]]:
     """Lower a preprocessed logical SINK (ParamArg.tile, logical RANGE bounds, intact Ops.REDUCE) to (role_sink, global_size)."""
-    from tinygrad.renderer.tt.lower import schedule_tiles, stage_tiles
+    from tinygrad.codegen.opt import KernelOptError
+    from tinygrad.renderer.tt.cost import estimate
+    from tinygrad.renderer.tt.lower import is_block, schedule_tiles, stage_tiles
     from tinygrad.renderer.tt.ops import insert_sync, lower_tile_ops, verify_channels
-    from tinygrad.renderer.tt.isel import CB_DEPTH, select_roles
-    synced = insert_sync(lower_tile_ops(stage_tiles(schedule_tiles(sink, self))))
-    verify_channels(synced, iterations=3, depth=CB_DEPTH)
+    from tinygrad.renderer.tt.isel import channel_depth, select_roles
+    tried: dict[int, tuple[float, UOp]] = {}
+    for block in BLOCKS:
+      synced = insert_sync(lower_tile_ops(stage_tiles(schedule_tiles(sink, self, block))))
+      if (B:=next((int(r.vmax)+1 for r in synced.toposort() if is_block(r)), 1)) in tried: continue   # it shrank to one tried
+      try: tried[B] = (estimate(synced).cycles, synced)
+      except KernelOptError:
+        if B == 1: raise
+    cycles, synced = min(tried.values(), key=lambda t: t[0])
+    if DEBUG >= 3: print("TT blocks: " + "  ".join(f"B={B} {c:.0f}" for B, (c, _) in tried.items()))
+    verify_channels(synced, iterations=4, depth=channel_depth)
     progs, ctrl_bytes, cores = select_roles(synced)
-    roles = tuple(UOp.ins(Role(role, ctrl_bytes), prog.src, dtypes.void) for role, prog in progs.items())
+    roles = tuple(UOp.ins(Role(role, ctrl_bytes), prog.src, dtypes.void) for role, prog in progs.items()) + stream_roles(synced, ctrl_bytes)
     return UOp(Ops.SINK, src=roles, arg=sink.arg), (cores, 1, 1)
 
   def lower_sink(self, ast:UOp) -> tuple[UOp, ProgramInfo]:
@@ -91,19 +111,23 @@ class TTRenderer(ISARenderer):
     if all(u.op is Ops.CALL and u.body.op is Ops.NATIVE and not isinstance(u.body.arg.code, Role) for u in sink.src): return list(sink.src)
     rv = RV32Renderer(self.target)
     return [ins for u in sink.src for r in (u.body.arg.code,)
-            for ins in (UOp.ins(Role(r.name, r.ctrl_bytes), (), dtypes.void), *rv.lower_role(UOp.sink(*u.src_without_body), r.grid_2d))]
+            for ins in (UOp.ins(replace(r), (), dtypes.void), *(() if r.raw else rv.lower_role(UOp.sink(*u.src_without_body))))]
 
   def asm(self, prg:UOp, lin:UOp) -> bytes:
     from tinygrad.renderer.tt.rv32 import RV32Renderer
     streams:dict[str, list[UOp]] = {}
+    raw:dict[str, bytes] = {}
     role, ctrl_bytes = "brisc", 0
     for u in lin.src:
       op = u.body.arg.code
-      if isinstance(op, Role): role, ctrl_bytes = op.name, op.ctrl_bytes
+      if isinstance(op, Role):
+        role, ctrl_bytes = op.name, op.ctrl_bytes
+        if op.raw: raw[role] = op.raw
       elif isinstance(op, str): role = op
       else: streams.setdefault(role, []).append(u)
     rv = RV32Renderer(self.target)
     code = {r: struct.pack(f"<{len(words)}I", *words) for r, stream in streams.items() if (words:=rv.encode_uops(stream))}
+    code.update(raw)
     if (big:={r:len(c) for r,c in code.items() if len(c) > MAX_ROLE_CODE}): raise KernelBudget(f"TT role code {big} exceeds {MAX_ROLE_CODE} bytes")
     lib = pack_program(code, ctrl_bytes)
     if DEBUG >= 5: self.compiler.disassemble(lib)

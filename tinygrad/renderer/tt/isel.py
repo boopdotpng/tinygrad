@@ -1,9 +1,10 @@
 """Step 9: per-role instruction selection for synchronized tile ops.
 
-Every role's program is its tile and channel ops in the graph's order (`ops.role_programs`), inside the LOOP ranges and
+Every TRISC's program is its tile and channel ops in the graph's order (`ops.role_programs`), inside the LOOP ranges and
 under the tile-level gate of the op they belong to. Each op selects to a fixed short sequence of RV32 / Tensix words;
 nothing here decides schedule, placement or synchronization. The resources the words name (L1 circular buffers, Dst
-rows, counters, semaphores) are derived from the graph by `allocate`, the way `add_local_buffer` sizes a GPU's locals."""
+rows, counters, semaphores) are derived from the graph by `allocate`, the way `add_local_buffer` sizes a GPU's locals.
+BRISC / NCRISC get no code: they run the firmware's stream engine from the table `streams.py` derives."""
 from __future__ import annotations
 import functools, itertools, math, operator, struct
 from dataclasses import dataclass, field
@@ -13,16 +14,19 @@ from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import ceildiv, round_up
 from tinygrad.renderer.tt.dst import config
 from tinygrad.renderer.tt.isa import ins, immediate
+from tinygrad.renderer.tt.lower import is_block
 from tinygrad.renderer.tt.ops import (Channel, ChannelInstruction, TTOps, code, const_arg, event_owner, role_programs, tile_gate, tile_ins,
                                       tile_operands)
-from tinygrad.renderer.tt.rv32 import RVOps, S0, _cc
+from tinygrad.renderer.tt.rv32 import RVOps, _cc
 from tinygrad.renderer.tt.tiles import FMT, _pack_config, _unpack_sets
 from tinygrad.runtime.autogen.tt import cfg, hw, tensix
 from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, UOp, UPat, graph_rewrite
 from tinygrad.uop.weak import commit_weak_consts, pm_commit_weak, pm_lower_weak
 
-ROLES = ("brisc", "ncrisc", "trisc0", "trisc1", "trisc2")
-CB_DEPTH = 2            # every CB is double-buffered: the producer fills slot i+1 while the consumer drains slot i
+ROLES = ("trisc0", "trisc1", "trisc2")
+CB_DEPTH = 3            # every L1 CB has 3 slots: the stream engine fills i+1 and i+2 while the TRISCs drain slot i
+DST_DEPTH = 2           # a Dst channel alternates the two Dst halves
+def channel_depth(kind:str) -> int: return CB_DEPTH if kind == "CB" else DST_DEPTH
 DST_HALF_ROWS = 256     # fp32 Dst rows in each half; Dst channels alternate halves like their CBs alternate slots
 L1_DATA = hw.CTRL_BASE + hw.CTRL_MAX
 L1_END = hw.L1_SIZE - 128
@@ -32,26 +36,31 @@ SEMS = 8
 
 @dataclass
 class Resources:
-  l1: dict[UOp, int] = field(default_factory=dict)          # READ/PACK -> L1 address of its CB's slot 0
-  slot: dict[UOp, int] = field(default_factory=dict)        # READ/PACK -> bytes per slot
+  l1: dict[UOp, int] = field(default_factory=dict)          # IN/FILL/PACK -> L1 address of its CB's slot 0
+  slot: dict[UOp, int] = field(default_factory=dict)        # IN/FILL/PACK -> bytes per slot (a block's tiles, back to back)
   dst: dict[UOp, int] = field(default_factory=dict)         # UNPACK(dst)/FPU/SFPU -> first Dst row in each half
   counters: dict[Channel, int] = field(default_factory=dict)  # CB channel -> ctrl address of its full count (free count +32)
   sems: dict[Channel, int] = field(default_factory=dict)    # Dst channel -> Tensix semaphore
   # the loops a buffer (CB slot, Dst rows) is indexed by: its producer's loops that every consumer also runs in. A producer that
-  # accumulates over loops its consumers don't run in (a reduction) fills one slot across them.
+  # accumulates over loops its consumers don't run in (a reduction) fills one slot across them. Never the block range: a slot
+  # and a Dst half hold the whole block.
   loops: dict[UOp, tuple[UOp, ...]] = field(default_factory=dict)
-  dst_rows: int = 0
+  dst_rows: int = 0         # Dst rows of one tile's values; tile b of a block starts b*dst_stride rows into the half
+  dst_stride: int = 0
   ctrl_bytes: int = 0
-  scratch: int = 0          # L1 the gathers stage their source granules in
+  block: UOp|None = None    # the block range (`lower.block_range`), if the kernel is blocked
 
 def tile_bytes(x:UOp, dtype) -> int: return round_up(prod(tile_ins(x).shape)*dtype.itemsize, 64)
 def tile_rows(x:UOp) -> int: return round_up(ceildiv(prod(tile_ins(x).shape), 16), 8)
 
 def cb_dtype(x:UOp):
-  """The dtype an L1 tile is stored in: a READ's buffer's (or constant's), a PACK's WRITE buffer's."""
-  return x.src_without_body[0].dtype if tile_ins(x).op is TTOps.READ else x.dtype
+  """The dtype an L1 tile is stored in: an IN's buffer's, a FILL's constant's, a PACK's."""
+  return x.src_without_body[0].dtype if tile_ins(x).op in (TTOps.IN, TTOps.FILL) else x.dtype
 
 def op_loops(x:UOp) -> tuple[UOp, ...]: return tuple(sorted((r for r in x.ranges if r.axis_type is AxisType.LOOP), key=lambda r:r.axis_id))
+def blocked(x:UOp) -> int:
+  """Tiles per block of op `x`: its block range's size, 1 if it runs once per block (or the kernel isn't blocked)."""
+  return next((int(r.vmax)+1 for r in op_loops(x) if is_block(r)), 1)
 
 def consumers(sink:UOp) -> dict[UOp, list[UOp]]:
   out: dict[UOp, list[UOp]] = {}
@@ -65,20 +74,26 @@ def allocate(sink:UOp) -> Resources:
   res = Resources()
   l1 = L1_DATA
   users = consumers(sink)
+  sfpu = False
   for x in sink.toposort():
     if (i:=tile_ins(x)) is None: continue
-    res.loops[x] = tuple(r for r in op_loops(x) if all(r in c.ranges for c in users.get(x, [])))
-    if i.op in (TTOps.READ, TTOps.PACK):
-      res.l1[x], res.slot[x] = l1, tile_bytes(x, cb_dtype(x))
+    if res.block is None: res.block = next((r for r in op_loops(x) if is_block(r)), None)
+    res.loops[x] = tuple(r for r in op_loops(x) if all(r in c.ranges for c in users.get(x, [])) and not is_block(r))
+    if i.op in (TTOps.IN, TTOps.FILL, TTOps.PACK):
+      # a block's tiles sit back to back in the slot, as the stream engine moves them (one chunk each)
+      if (B:=blocked(x)) > 1 and (prod(i.shape)*cb_dtype(x).itemsize) % 64: raise KernelOptError("TT block of tiles not 64-byte aligned")
+      if (pad:=unaligned_read(x)) and B > 1: raise KernelOptError("TT block of reads at a 64-byte phase")
+      res.l1[x], res.slot[x] = l1, B*tile_bytes(x, cb_dtype(x)) + GRANULE*pad
       l1 += CB_DEPTH*res.slot[x]
     elif i.op in (TTOps.FPU, TTOps.SFPU) or (i.op is TTOps.UNPACK and i.mode == "dst"):
       # whole 16-row faces: ZEROACC clears Dst a face at a time
       res.dst[x], res.dst_rows = res.dst_rows, res.dst_rows+round_up(tile_rows(x), 16)
-  gathers = [x for x in sink.toposort() if (i:=tile_ins(x)) is not None and i.op is TTOps.READ and i.mode == "gather"]
-  if gathers:
-    res.scratch, l1 = l1, l1 + max(gather_cover(n*cb_dtype(x).itemsize) for x in gathers for _,n in tile_ins(x).runs)
+      sfpu |= i.op is TTOps.SFPU
   if l1 > L1_END: raise KernelOptError(f"TT circular buffers need {l1-L1_DATA} bytes of L1, {L1_END-L1_DATA} available")
-  if res.dst_rows > DST_HALF_ROWS: raise KernelOptError(f"TT Dst values need {res.dst_rows} rows per half, {DST_HALF_ROWS} available")
+  # an SFPU program spills right after its tile's values (`sfpu_program`): each tile of a block keeps a face for it
+  B = 1 if res.block is None else int(res.block.vmax)+1
+  res.dst_stride = res.dst_rows + (16 if sfpu and B > 1 else 0)
+  if B*res.dst_stride > DST_HALF_ROWS: raise KernelOptError(f"TT Dst values need {B}x{res.dst_stride} rows per half, {DST_HALF_ROWS} available")
   channels = dict.fromkeys(c.channel for x in sink.toposort() if isinstance(c:=code(x), ChannelInstruction))
   for ch in channels:
     if ch.kind == "CB": res.counters[ch] = hw.CTRL_BASE + 64*len(res.counters)
@@ -136,7 +151,7 @@ def imm_word(factory, value:UOp, **fields) -> UOp: return immediate(ins(factory,
 class Step:
   """What an op's words may read: the chain, the open loops and the derived resources."""
   p: Chain
-  open_loops: list[tuple[UOp, UOp]]  # (original range, this program's range), outermost first
+  open_loops: list[tuple[UOp, UOp]]  # (original range, this program's loop variable), outermost first
   subs: dict        # original ranges -> this program's ranges and core coordinates
   res: Resources
   def iter(self, loops) -> UOp:
@@ -145,9 +160,18 @@ class Step:
     for o,n in self.open_loops:
       if o in loops: i = i*(int(o.vmax)+1) + n
     return i
-  def slot(self, x:UOp) -> UOp: return _cc(self.res.l1[x]) + (self.iter(self.res.loops[x]) & _cc(CB_DEPTH-1)) * self.res.slot[x]
-  def half(self, x:UOp) -> UOp: return (self.iter(self.res.loops[x]) & _cc(1)) * DST_HALF_ROWS
+  def tile(self, x:UOp) -> UOp:
+    """Which tile of its block op `x` is at (0 outside a block)."""
+    return self.subs[self.res.block] if blocked(x) > 1 else _cc(0)
+  def slot(self, x:UOp) -> UOp:
+    """L1 address of the tile `x` (an IN / FILL / PACK) holds at this step: its slot, then the tile within the block."""
+    return _cc(self.res.l1[x]) + (self.iter(self.res.loops[x]) % _cc(CB_DEPTH)) * self.res.slot[x] + self.tile(x) * tile_bytes(x, cb_dtype(x))
+  def dst_base(self, x:UOp) -> UOp:
+    """Dst row the values of `x`'s tile start at: its half (the buffer's step), then the tile within the block. The math thread's
+    Dst offset (SETC16) is read as an instruction leaves the thread (tt-isa SETC16.md), so it can change per tile."""
+    return (self.iter(self.res.loops[x]) & _cc(1)) * DST_HALF_ROWS + self.tile(x) * self.res.dst_stride
 
+# the units each TRISC issues to (ops.issuers)
 UNIT_STALL = {"trisc0":tensix.Stall.UNPACK|tensix.Stall.SYNC, "trisc1":tensix.Stall.MATH|tensix.Stall.SFPU|tensix.Stall.SYNC,
               "trisc2":tensix.Stall.PACK|tensix.Stall.SYNC}
 UNIT_WAIT = {"trisc0":tensix.Wait.UNPACK0|tensix.Wait.UNPACK1, "trisc1":tensix.Wait.MATH|tensix.Wait.SFPU, "trisc2":tensix.Wait.PACK0}
@@ -176,48 +200,45 @@ def select_event(s:Step, x:UOp, i:UOp):
   else:
     p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.SYNC, wait=UNIT_WAIT[e.role]), ins(tensix.SEMPOST if producer else tensix.SEMGET, sems=sems))
 
-GRANULE = 64  # NoC transfers move whole aligned 64-byte granules: a smaller read fetches the granule holding it
+GRANULE = 64  # the stream engine moves aligned 64-byte granules: a smaller read lands at its offset within one
 
-def small_read(x:UOp) -> bool:
-  return tile_ins(x).op is TTOps.READ and tile_ins(x).mode != "gather" and const_arg(x.src_without_body[0]) is None and prod(tile_ins(x).shape)*cb_dtype(x).itemsize < GRANULE
+def unaligned_read(x:UOp) -> bool:
+  """An IN whose byte offset isn't provably a multiple of 64: the engine lands its data at that 64-byte phase in the slot (a slice
+  at an element offset, a row vector smaller than a granule), so the slot has a granule to spare and the unpack reads at the phase."""
+  if tile_ins(x).op is not TTOps.IN: return False
+  phase = (x.src_without_body[1] % GRANULE).simplify()
+  return not (phase.op is Ops.CONST and phase.arg == 0)
 
 def select_fill(s:Step, x:UOp):
-  """A constant tile: the reader stores it into its slot."""
+  """A constant tile: trisc0, which unpacks it, stores it into its slot."""
   c, n, dt = const_arg(x.src_without_body[0]), prod(tile_ins(x).shape), cb_dtype(x)
   if dt.itemsize != 4: raise KernelOptError(f"TT constant tile of {dt}")
   word, base = _cc(struct.unpack("<I", struct.pack("<f", float(c)) if dtypes.is_float(dt) else struct.pack("<i", int(c)))[0]), s.slot(x)
   for k in range(n): s.p(UOp.ins(RVOps.SW, (base, word, _cc(4*k), *_dep(s.p.dep)), dtypes.void))
   s.p.fence()
 
-def gather_cover(nbytes:int) -> int: return round_up(nbytes, GRANULE) + GRANULE  # the aligned granules any run of nbytes touches
+def cb_data(s:Step, cb:UOp) -> tuple[UOp, UOp]:
+  """(16-byte aligned L1 address, first datum past it) of a CB slot's data. An unaligned read's datums sit at its 64-byte phase in
+  the slot; the unpacker's base address is in 16-byte units, so the rest of the phase is the X counter's start (FirstDatum adds
+  ADC X, tt-isa UNPACR_Regular.md)."""
+  if not unaligned_read(cb): return s.slot(cb), _cc(0)
+  a = s.slot(cb) + (cb.src_without_body[1].substitute(s.subs) & _cc(GRANULE-1))
+  return a & _cc(~15), (a & _cc(15)) // _cc(cb_dtype(cb).itemsize)
 
-def select_gather(s:Step, x:UOp):
-  """Each run's aligned granules land in scratch (the NoC moves aligned granules), then the reader copies its datums into the
-  slot."""
-  i, (buf, *offs) = tile_ins(x), x.src_without_body
-  sz = cb_dtype(x).itemsize
-  if sz != 4: raise KernelOptError(f"TT gather of {cb_dtype(x)}")
-  for (d, n), off in zip(i.runs, offs):
-    off = off.substitute(s.subs)
-    s.p.kapi(hw.KAPI_DMA, off & _cc(~(GRANULE-1)), UOp.ins(RVOps.ADDI, (S0, _cc(8*buf.arg.slot)), dtypes.int32), s.res.scratch,
-             gather_cover(n*sz), 0, 0, 1)
-    s.p.kapi(hw.KAPI_L1_COPY, s.slot(x) + _cc(d*sz), _cc(s.res.scratch) + (off & _cc(GRANULE-1)), n*sz, 1, 0)
+def set_x_range(p:Chain, counters, x0:UOp, n:int):
+  """The unpacker's X range: n datums from datum x0 of its base address."""
+  if x0.op is Ops.CONST and x0.arg == 0: p.word(ins(tensix.SETADCXX, counters=counters, x_end=n-1))
+  else: p.push(imm_word(tensix.SETADCXX, ((x0 + _cc(n-1)) << _cc(10)) | x0, counters=counters))
 
-def select_dma(s:Step, x:UOp):
-  if tile_ins(x).op is TTOps.READ and const_arg(x.src_without_body[0]) is not None: return select_fill(s, x)
-  if tile_ins(x).mode == "gather": return select_gather(s, x)
-  i, (buf, off, *_) = tile_ins(x), x.src_without_body
-  write = i.op is TTOps.WRITE
-  cb = tile_operands(x.src_without_body[3])[0] if write else x
-  off = off.substitute(s.subs)
-  if small_read(x): off = off & _cc(~(GRANULE-1))
-  s.p.kapi(hw.KAPI_DMA, off, UOp.ins(RVOps.ADDI, (S0, _cc(8*buf.arg.slot)), dtypes.int32), s.slot(cb),
-           s.res.slot[cb], 0, int(write), int(not write))
+def l1_tile_index(s:Step, cb:UOp) -> UOp|None:
+  """Which tile of CB `cb`'s ring this step's tile is (slot * B + tile in block), for an unpacker / packer that addresses L1 by
+  its W counter from a base set once: the tiles must sit back to back, whole 64-byte multiples (`allocate`). None for a small
+  read at its granule phase or a tile that isn't a 64-byte multiple: those set the address per tile (WRCFG)."""
+  n = prod(tile_ins(cb).shape)*cb_dtype(cb).itemsize
+  if n % GRANULE or unaligned_read(cb): return None
+  return (s.iter(s.res.loops[cb]) % _cc(CB_DEPTH)) * _cc(s.res.slot[cb] // n) + s.tile(cb)
 
-def cb_data(s:Step, cb:UOp) -> UOp:
-  """L1 address of a CB slot's data: a small read's datums sit at their offset within the granule it fetched."""
-  if small_read(cb): return s.slot(cb) + (cb.src_without_body[1].substitute(s.subs) & _cc(GRANULE-1))
-  return s.slot(cb)
+def l1_base(addr:int) -> int: return (addr >> 4) - 1   # an L1 address as the unpacker/packer base config takes it
 
 SRCB_COL_ROW = 16  # TRNSPSRCB transposes SrcB rows 16..31: a column-broadcast operand is unpacked there
 
@@ -255,27 +276,48 @@ def select_unpack(s:Step, x:UOp):
   if i.mode in ("srca", "srcb"):
     unit = int(i.mode == "srcb")
     p.words(*unpack_ab_config(unit, n, dt, SRCB_COL_ROW if i.bcast == "col" else 0, i.transpose))
-    p.l1_reg(cb_data(s, src), 4+unit)
     adc = (tensix.Adc.UNPACK0, tensix.Adc.UNPACK1)[unit]
-    p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.CFG, wait=tensix.Wait.THCON|tensix.Wait.UNPACK0|tensix.Wait.UNPACK1),
-            ins(tensix.WRCFG, gpr=4+unit, word=cfg.UNPACK[unit].base_addr[0].word), ins(tensix.NOP), ins(tensix.NOP),
-            ins(tensix.SETADCZW, counters=adc, mask=15))
-    if value.op is Ops.WHERE: return masked_unpack(s, x, value, n, dt)
-    p.words(ins(tensix.SETADCXX, counters=adc, x_end=n-1),
-            ins(tensix.STALLWAIT, stall=tensix.Stall.UNPACK, wait=tensix.Wait.TRISC_CFG),
+    if value.op is not Ops.WHERE and (w:=l1_tile_index(s, src)) is not None:
+      # the tile's L1 address is the CB's base (config, set once) + W tiles: the input address generator reads W * x_dim datums
+      unit_wait = (tensix.Wait.UNPACK0, tensix.Wait.UNPACK1)[unit]
+      p.words(config(cfg.UNPACK[unit].base_addr[0](l1_base(s.res.l1[src])), pre_stall=(tensix.Stall.SYNC, unit_wait)),
+              ins(tensix.SETADCZW, counters=adc, mask=15))
+      p.push(imm_word(tensix.SETADC, w, counters=adc, channel=0, dim=3))
+      x0 = _cc(0)
+    else:
+      addr, x0 = cb_data(s, src)
+      p.l1_reg(addr, 4+unit)
+      p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.CFG, wait=tensix.Wait.THCON|tensix.Wait.UNPACK0|tensix.Wait.UNPACK1),
+              ins(tensix.WRCFG, gpr=4+unit, word=cfg.UNPACK[unit].base_addr[0].word), ins(tensix.NOP), ins(tensix.NOP),
+              ins(tensix.SETADCZW, counters=adc, mask=15))
+    if value.op is Ops.WHERE:
+      if unaligned_read(src): raise KernelOptError("TT masked unpack of a read at a 64-byte phase")
+      return masked_unpack(s, x, value, n, dt)
+    set_x_range(p, adc, x0, n)
+    p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.UNPACK, wait=tensix.Wait.TRISC_CFG),
             ins(tensix.UNPACR, unpacker=unit, steps=1-unit, per_ctx=1, set_dvalid=1, last=1))
     return
   if value.op is Ops.WHERE: raise KernelOptError("TT masked unpack to Dst")
   # Unpacker 0 writes the tile straight into Dst rows (fp32 keeps every bit; SrcA would round it to TF32).
   dst_word = cfg.UNPACK[0].dst_addr[0].word
   p.words(config(*_unpack_sets(n, 0, dt, 0), pre_stall=(tensix.Stall.SYNC, tensix.Wait.UNPACK0)), config(cfg.THREAD.srca_override_addr(0)))
-  p.l1_reg(cb_data(s, src), 4)
-  p.dma_reg(_cc(64) + (s.half(x) + _cc(s.res.dst[x])) * 16, 6)
-  p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.CFG, wait=tensix.Wait.THCON|tensix.Wait.UNPACK0),
-          ins(tensix.WRCFG, gpr=4, word=cfg.UNPACK[0].base_addr[0].word), ins(tensix.WRCFG, gpr=6, word=dst_word),
-          ins(tensix.NOP), ins(tensix.NOP),
-          ins(tensix.SETADCXX, counters=tensix.Adc.UNPACK0, x_end=n-1), ins(tensix.SETADCZW, counters=tensix.Adc.UNPACK0, mask=15),
-          ins(tensix.STALLWAIT, stall=tensix.Stall.UNPACK, wait=tensix.Wait.TRISC_CFG),
+  if (w:=l1_tile_index(s, src)) is not None:
+    p.word(config(cfg.UNPACK[0].base_addr[0](l1_base(s.res.l1[src])), pre_stall=(tensix.Stall.SYNC, tensix.Wait.UNPACK0)))
+    p.dma_reg(_cc(64) + (s.dst_base(x) + _cc(s.res.dst[x])) * 16, 6)
+    p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.CFG, wait=tensix.Wait.THCON|tensix.Wait.UNPACK0),
+            ins(tensix.WRCFG, gpr=6, word=dst_word), ins(tensix.NOP), ins(tensix.NOP),
+            ins(tensix.SETADCXX, counters=tensix.Adc.UNPACK0, x_end=n-1), ins(tensix.SETADCZW, counters=tensix.Adc.UNPACK0, mask=15))
+    p.push(imm_word(tensix.SETADC, w, counters=tensix.Adc.UNPACK0, channel=0, dim=3))
+  else:
+    addr, x0 = cb_data(s, src)
+    p.l1_reg(addr, 4)
+    p.dma_reg(_cc(64) + (s.dst_base(x) + _cc(s.res.dst[x])) * 16, 6)
+    p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.CFG, wait=tensix.Wait.THCON|tensix.Wait.UNPACK0),
+            ins(tensix.WRCFG, gpr=4, word=cfg.UNPACK[0].base_addr[0].word), ins(tensix.WRCFG, gpr=6, word=dst_word),
+            ins(tensix.NOP), ins(tensix.NOP))
+    set_x_range(p, tensix.Adc.UNPACK0, x0, n)
+    p.word(ins(tensix.SETADCZW, counters=tensix.Adc.UNPACK0, mask=15))
+  p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.UNPACK, wait=tensix.Wait.TRISC_CFG),
           ins(tensix.UNPACR, unpacker=0, steps=0x11, per_ctx=1, last=1), ins(tensix.STALLWAIT, stall=tensix.Stall.SYNC, wait=tensix.Wait.UNPACK0))
 
 def masked_unpack(s:Step, x:UOp, value:UOp, n:int, dt):
@@ -291,11 +333,13 @@ def masked_unpack(s:Step, x:UOp, value:UOp, n:int, dt):
   m = mask.substitute(s.subs).simplify()
   nr = lane_prefix(m, row_lane) if row_lane is not None and row_lane in mask.ranges else _cc(rows)
   nc = lane_prefix(m, col_lane) if col_lane in mask.ranges else _cc(cols)
-  full = s.p.loop((nr.eq(rows) & nc.eq(cols)).cast(dtypes.int32))
+  # a whole face needs no fill; a smaller tile always does (the pool reads every row of the face)
+  whole = (nr.eq(rows) & nc.eq(cols)) if rows*cols == 256 else UOp.const(False, dtypes.bool)
+  full = s.p.loop(whole.cast(dtypes.int32))
   p.words(ins(tensix.SETADCXX, counters=tensix.Adc.UNPACK0, x_end=n-1), ins(tensix.STALLWAIT, stall=tensix.Stall.UNPACK, wait=tensix.Wait.TRISC_CFG),
           ins(tensix.UNPACR, unpacker=0, steps=1, per_ctx=1, set_dvalid=1, last=1))
   p.end(full)
-  part = s.p.loop((nr.ne(rows) | nc.ne(cols)).cast(dtypes.int32))
+  part = s.p.loop(whole.logical_not().cast(dtypes.int32))
   p.word(ins(tensix.UNPACR_NOP, unpacker=0, bank_clear=1, fill_neg_inf=int(fill == -math.inf), mode=1))
   if col_lane not in mask.ranges and not i.transpose:
     p.push(imm_word(tensix.SETADCXX, (nr*_cc(cols) - _cc(1)) << _cc(10), counters=tensix.Adc.UNPACK0))
@@ -341,7 +385,7 @@ def select_pool(s:Step, x:UOp):
   i, p, dst = tile_ins(x), s.p, s.res.dst[x]
   acc = [r for r in x.src_without_body if r.op is Ops.RANGE]
   p.words(MATH_CONFIG[0], POOL_CONFIG)
-  p.push(imm_word(tensix.SETC16, s.half(x), word=cfg.THREAD.dst_offset.word))
+  p.push(imm_word(tensix.SETC16, s.dst_base(x), word=cfg.THREAD.dst_offset.word))
   p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.MATH, wait=tensix.Wait.SRCA_VLD|tensix.Wait.SRCB_VLD))
   first = functools.reduce(operator.and_, [s.subs[r].eq(0) for r in acc], UOp.const(True, dtypes.bool)).simplify()
   g = p.loop(first.cast(dtypes.int32)) if const_arg(first) is None else None
@@ -354,10 +398,10 @@ def select_pool(s:Step, x:UOp):
 def select_movb2d(s:Step, x:UOp):
   """A broadcast SrcB operand copied into Dst: MOVB2D broadcasts SrcB's row 0 to 8 Dst rows (row, scalar), or moves 4 rows of a
   column-0 broadcast at a time (col: the row vector TRNSPSRCB turned into column 0 of rows 16..31). SrcB is then released."""
-  i, p, dst = tile_ins(x), s.p, s.res.dst[x]
+  p, dst = s.p, s.res.dst[x]
   bcast = tile_ins(tile_operands(x.src_without_body[0])[0]).bcast
   p.words(MATH_CONFIG[0], POOL_CONFIG)
-  p.push(imm_word(tensix.SETC16, s.half(x), word=cfg.THREAD.dst_offset.word))
+  p.push(imm_word(tensix.SETC16, s.dst_base(x), word=cfg.THREAD.dst_offset.word))
   p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.MATH, wait=tensix.Wait.SRCB_VLD))
   rows = tile_rows(x)
   if bcast == "col":
@@ -370,7 +414,7 @@ def select_mova2d(s:Step, x:UOp):
   """A (transposed) SrcA tile copied into Dst, 8 rows per MOVA2D; SrcA is then released."""
   p, dst = s.p, s.res.dst[x]
   p.words(MATH_CONFIG[0], POOL_CONFIG)
-  p.push(imm_word(tensix.SETC16, s.half(x), word=cfg.THREAD.dst_offset.word))
+  p.push(imm_word(tensix.SETC16, s.dst_base(x), word=cfg.THREAD.dst_offset.word))
   p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.MATH, wait=tensix.Wait.SRCA_VLD),
           *[ins(tensix.MOVA2D, src=r, addr_mod=4, rows=2, dst=dst+r) for r in range(0, tile_rows(x), 8)], ins(tensix.SETRWC, release=1, mask=0))
 
@@ -382,7 +426,7 @@ def select_fpu(s:Step, x:UOp):
   if i.mode not in ELW: raise NotImplementedError(f"TT FPU {i.mode}")
   bcast = tile_ins(tile_operands(x.src_without_body[1])[0]).bcast
   p.words(*math_config(0 if bcast in ("row", "scalar") else 8))
-  p.push(imm_word(tensix.SETC16, s.half(x), word=cfg.THREAD.dst_offset.word))
+  p.push(imm_word(tensix.SETC16, s.dst_base(x), word=cfg.THREAD.dst_offset.word))
   p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.MATH, wait=tensix.Wait.SRCA_VLD|tensix.Wait.SRCB_VLD))
   if bcast == "col":
     # the row vector sits in SrcB row 16: transpose it into column 0 of rows 16..31, and start SrcB (and its carriage return)
@@ -410,30 +454,37 @@ def select_lane_reduce(s:Step, x:UOp):
   _emit_lanes8(w, kind)
   w.append(ins(tensix.SFPSTORE, lreg=0, format=fmt, addr=s.res.dst[x]))
   p.words(*MATH_CONFIG)
-  p.push(imm_word(tensix.SETC16, s.half(x), word=cfg.THREAD.dst_offset.word))
+  p.push(imm_word(tensix.SETC16, s.dst_base(x), word=cfg.THREAD.dst_offset.word))
   p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.SFPU, wait=tensix.Wait.MATH), *fix_sfpu_hazards(w),
           ins(tensix.STALLWAIT, stall=tensix.Stall.SYNC, wait=tensix.Wait.MATH|tensix.Wait.SFPU))
 
-def select_sfpu(s:Step, x:UOp):
-  if x.src_without_body[0].op is Ops.REDUCE: return select_lane_reduce(s, x)
+def sfpu_program(x:UOp, leaf_row, out_row:int, spill_base_row:int) -> tuple[list[UOp], list[UOp], int, int]:
+  """The SFPU program of an SFPU tile op: (prologue, body run once per footprint, epilogue nops, footprints). `leaf_row` gives
+  the Dst row of each tile op the ALU DAG reads. Shared by isel and the cost model (which counts its words)."""
   from tinygrad.renderer.tt.sfpu import build_sfpu_program, compile_sfpu_dag, dst_load, dst_store, param_word, scalar_word
-  p, n = s.p, prod(tile_ins(x).shape)
+  n = prod(tile_ins(x).shape)
   def dst(row:int) -> UOp: return UOp.placeholder((round_up(n, 128),), dtypes.float, row, AddrSpace.REG, name="dst")
   value = x.src_without_body[0]
   # the leaves of the ALU DAG are the Dst tiles unpacked for it (each behind the AFTER of its synchronization)
   leaves = {u for u in value.toposort(gate=lambda u: u.op not in (Ops.AFTER, Ops.END) and tile_ins(u) is None)
             for u in (u, *u.src) if u.op in (Ops.AFTER, Ops.END) or tile_ins(u) is not None}
-  loads = {u:dst_load(dst(s.res.dst[tile_operands(u)[0]]), u.dtype) for u in leaves}
+  loads = {u:dst_load(dst(leaf_row(tile_operands(u)[0])), u.dtype) for u in leaves}
   value = value.substitute(loads, walk=True)
   if value.dtype in dtypes.weaks: value = value.ccast(x.dtype)
   value = graph_rewrite(graph_rewrite(value, pm_commit_weak, name="TT SFPU dtypes"), pm_lower_weak, name="TT SFPU weak dtypes")
   value = graph_rewrite(value, pm_sfpu_consts, name="TT SFPU consts")
-  dag = dst_store(value, dst(s.res.dst[x])).sink()
+  dag = dst_store(value, dst(out_row)).sink()
   nfp = 2*ceildiv(n, 64)
-  pre, body, nops = build_sfpu_program(compile_sfpu_dag(dag, spill_base_row=s.res.dst_rows, spill_rows=2), nfp)
+  pre, body, nops = build_sfpu_program(compile_sfpu_dag(dag, spill_base_row=spill_base_row, spill_rows=2), nfp)
   if any(param_word(w) is not None or scalar_word(w) is not None for w in pre+body): raise NotImplementedError("TT SFPU kernel scalars")
+  return pre, body, nops, nfp
+
+def select_sfpu(s:Step, x:UOp):
+  if x.src_without_body[0].op is Ops.REDUCE: return select_lane_reduce(s, x)
+  p = s.p
+  pre, body, nops, nfp = sfpu_program(x, s.res.dst.__getitem__, s.res.dst[x], s.res.dst_rows)
   p.words(*MATH_CONFIG)
-  p.push(imm_word(tensix.SETC16, s.half(x), word=cfg.THREAD.dst_offset.word))
+  p.push(imm_word(tensix.SETC16, s.dst_base(x), word=cfg.THREAD.dst_offset.word))
   # the FPU and the SFPU run concurrently: an SFPU program reading a Dst value the FPU wrote waits for it (boop-docs FPU.md,
   # FPU_TO_SFPLOAD_GAP: no interlock between them)
   p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.SFPU, wait=tensix.Wait.MATH), *pre)
@@ -446,16 +497,29 @@ def select_pack(s:Step, x:UOp):
   p, n = s.p, prod(tile_ins(x).shape)
   (src,) = tile_operands(x.src_without_body[0])
   p.words(*_pack_config(cb_dtype(x), dtypes.float))
-  row = s.half(src) + _cc(s.res.dst[src])
+  row = s.dst_base(src) + _cc(s.res.dst[src])
   p.push(imm_word(tensix.SETADC, row >> _cc(6), counters=tensix.Adc.PACK, dim=3))
   p.push(imm_word(tensix.SETADC, row & _cc(63), counters=tensix.Adc.PACK, dim=1))
-  p.l1_reg(s.slot(x), 6)
-  p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.CFG, wait=tensix.Wait.THCON|tensix.Wait.PACK0),
-          ins(tensix.WRCFG, gpr=6, word=cfg.PACK.ctx[0].l1_dest_addr.word), ins(tensix.NOP), ins(tensix.NOP),
-          ins(tensix.SETADCXX, counters=tensix.Adc.PACK, x_end=15), ins(tensix.SETADCXY, counters=tensix.Adc.PACK, mask=9),
-          ins(tensix.SETADCZW, counters=tensix.Adc.PACK, mask=5), ins(tensix.STALLWAIT, stall=tensix.Stall.CFG, wait=tensix.Wait.PACK0),
-          *[ins(tensix.PACR, addr_mod=0) for _ in range(ceildiv(n, 64)-1)], ins(tensix.PACR, addr_mod=1, last=1),
-          ins(tensix.STALLWAIT, stall=tensix.Stall.SYNC, wait=tensix.Wait.PACK0))
+  if (w:=l1_tile_index(s, x)) is not None:
+    # the L1 address is the CB's base (config, set once) + W * l1_w_stride bytes (boop-docs PIPE.md: no WRCFG and CFG stall per tile)
+    p.words(config(cfg.PACK.ctx[0].l1_dest_addr(l1_base(s.res.l1[x])), cfg.PACK.l1_y_stride(0), cfg.PACK.l1_z_stride(0),
+                   cfg.PACK.l1_w_stride(prod(tile_ins(x).shape)*cb_dtype(x).itemsize), pre_stall=(tensix.Stall.CFG, tensix.Wait.PACK0)))
+    p.push(imm_word(tensix.SETADC, w, counters=tensix.Adc.PACK, channel=1, dim=3))
+  else:
+    # a tile that isn't a 64-byte multiple: its address per tile, W stays 0
+    p.words(config(cfg.PACK.l1_w_stride(0), pre_stall=(tensix.Stall.CFG, tensix.Wait.PACK0)))
+    p.l1_reg(s.slot(x), 6)
+    p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.CFG, wait=tensix.Wait.THCON|tensix.Wait.PACK0),
+            ins(tensix.WRCFG, gpr=6, word=cfg.PACK.ctx[0].l1_dest_addr.word), ins(tensix.NOP), ins(tensix.NOP))
+  # exactly the tile's datums: a PACR reads 4 Dst rows of 16 unless its read mask says fewer, and a row packs the ADC X range,
+  # so a tile smaller than 64 datums never writes past its slot (tt-isa PACR.md: rows=0 is 0b1111)
+  rows = ceildiv(n, 16)
+  p.words(ins(tensix.SETADCXX, counters=tensix.Adc.PACK, x_end=min(n, 16)-1), ins(tensix.SETADCXY, counters=tensix.Adc.PACK, mask=9),
+          ins(tensix.SETADCZW, counters=tensix.Adc.PACK, mask=5),
+          *([] if w is not None else [ins(tensix.STALLWAIT, stall=tensix.Stall.CFG, wait=tensix.Wait.PACK0)]),
+          *[ins(tensix.PACR, addr_mod=0) for _ in range(ceildiv(rows, 4)-1)],
+          ins(tensix.PACR, addr_mod=1, last=1, rows=(1 << (rows - 4*(ceildiv(rows, 4)-1))) - 1))
+  # no drain here: the next pack's STALLWAIT(CFG, PACK0) guards its address, the channel signals drain before they post
 
 def commit_bare_consts(u:UOp):
   """A bare (weak) const beside a concrete operand takes its dtype: the SFPU loads it as that format."""
@@ -466,8 +530,7 @@ def commit_bare_consts(u:UOp):
 
 pm_sfpu_consts = PatternMatcher([(UPat(GroupOp.ALU, name="u"), commit_bare_consts)])
 
-SELECT = {TTOps.READ:select_dma, TTOps.WRITE:select_dma, TTOps.UNPACK:select_unpack, TTOps.FPU:select_fpu, TTOps.SFPU:select_sfpu,
-          TTOps.PACK:select_pack}
+SELECT = {TTOps.FILL:select_fill, TTOps.UNPACK:select_unpack, TTOps.FPU:select_fpu, TTOps.SFPU:select_sfpu, TTOps.PACK:select_pack}
 
 # ---- assembling the five programs ----
 
@@ -485,25 +548,46 @@ def core_coords(sink:UOp) -> tuple[dict[UOp, UOp], int]:
     stride *= int(r.vmax)+1
   return subs, cores
 
+def hoisted_config(program:list[UOp], res:Resources, cores:dict) -> list[UOp]:
+  """The config words a role's ops set, in program order, to set once before its loops: `dst.lower_config` then emits only what
+  an op changes, so an op whose config is already live re-emits nothing per tile (boop-docs PIPE.md: the 23-word unpack and
+  26-word pack configs per tile were most of their fixed cost)."""
+  from tinygrad.renderer.tt.dst import Configure
+  p = Chain(itertools.count(1 << 20))
+  for x in program:
+    if (i:=tile_ins(x)) is None or i.op is TTOps.FILL: continue
+    loops = op_loops(x)
+    SELECT[i.op](Step(p, [(r, _cc(0)) for r in loops], {**cores, **{r:r.const_like(0) for r in loops}}, res), x)
+  return [u for u in p.dep.toposort() if u.op is Ops.CALL and isinstance(u.body.arg.code, Configure)]
+
 def emit_role(role:str, program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes, UOp], res:Resources, cores:dict, uid) -> UOp|None:
   if not program: return None
   p = Chain(uid)
-  if role in ("brisc", "ncrisc"): p.kapi(hw.KAPI_NOC_INIT, int(role == "ncrisc"))
   for ch, sem in res.sems.items():  # the producer sizes its semaphore before its first post
     if any(isinstance(c:=code(x), ChannelInstruction) and c.channel == ch and c.op is TTOps.SIGNAL and not c.free for x in program):
-      p.word(ins(tensix.SEMINIT, max=CB_DEPTH, init=0, sems=1 << sem))
+      p.word(ins(tensix.SEMINIT, max=DST_DEPTH, init=0, sems=1 << sem))
+  p.words(*hoisted_config(program, res, cores))
+  # selection computes over a bounded variable per open loop, never the loop's RANGE itself: a RANGE's source is the whole word
+  # chain before it, so simplifying or substituting an address that held it would rewrite inside the chain and hash-cons a second
+  # RANGE with the same id (an END closes only one of them). The variables become the RANGEs once the program is complete.
   open_loops: list[tuple[UOp, UOp]] = []
+  loop_of: dict[UOp, UOp] = {}
+  def open_loop(r:UOp) -> tuple[UOp, UOp]:
+    rng = p.loop(int(r.vmax)+1)
+    loop_of[v:=UOp.variable(f"tt_loop{rng.arg[1]}", 0, int(r.vmax), dtypes.int32)] = rng
+    return r, v
   for x in program:
     op = owner.get(x, x)
     need = list(op_loops(op))
-    while open_loops and [o for o,_ in open_loops] != need[:len(open_loops)]: p.end(open_loops.pop()[1])
-    for r in need[len(open_loops):]: open_loops.append((r, p.loop(int(r.vmax)+1)))
+    while open_loops and [o for o,_ in open_loops] != need[:len(open_loops)]: p.end(loop_of[open_loops.pop()[1]])
+    for r in need[len(open_loops):]: open_loops.append(open_loop(r))
     subs = {**cores, **{o:n.cast(o.dtype) for o,n in open_loops}}
     gate = tile_gate(op).substitute(subs)
     s = Step(p, list(open_loops), subs, res)
     if isinstance(e:=code(x), ChannelInstruction):
       # a channel steps with its buffer: once per iteration of the loops the buffer is indexed by. An op that runs in more loops
-      # (an accumulator, or a consumer re-reading a loop-invariant tile) waits on its first iteration of them, signals on its last.
+      # (an accumulator, a consumer re-reading a loop-invariant tile, the tiles of a block) waits on its first iteration of them
+      # and signals on its last.
       buf = res.loops[ops[e.channel.producer]]
       edge = [(n, int(o.vmax)) for o,n in open_loops if o not in buf]
       at = (lambda n,_: n.eq(0)) if e.op is TTOps.WAIT else (lambda n,last: n.eq(last))
@@ -513,9 +597,8 @@ def emit_role(role:str, program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes,
     if isinstance(e, ChannelInstruction): select_event(s, x, s.iter(res.loops[ops[e.channel.producer]]))
     else: SELECT[tile_ins(x).op](s, x)
     if g is not None: p.end(g)
-  while open_loops: p.end(open_loops.pop()[1])
-  if role == "brisc": p.kapi(hw.KAPI_DMA_WAIT, 2, 2, 0)  # every write acknowledged before the kernel returns
-  return lower_scalar(p.dep.sink())
+  while open_loops: p.end(loop_of[open_loops.pop()[1]])
+  return lower_scalar(p.dep.sink().substitute(loop_of))
 
 def select_roles(sink:UOp) -> tuple[dict[str, UOp], int, int]:
   res = allocate(sink)

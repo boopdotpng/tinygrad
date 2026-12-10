@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, mmap, struct, time, errno, pathlib, gc
+import functools, os, mmap, struct, time, errno, pathlib, gc
 from dataclasses import replace
 from tinygrad.codegen.hcq2 import HWQueue, to_name, patch, pack_args, make_program, unwrap_view, get_time_ms
 from tinygrad.uop.ops import UOp, Ops, UPat, PatternMatcher, KernelInfo, uopfunc
@@ -17,8 +17,10 @@ from tinygrad.runtime.support.tt_counters import HOST_READS_WORKER, HOST_READS_D
 
 # the firmware is blackhole-py's tinybh/fw (the TT lowering calls its kernel API at KAPI_BASE, so kernels need exactly this build), one
 # image per DRAM bank count (7: p100a, 8: p150) and, for the workers, Tensix column count. hw.h there has the L1 layout of every core.
-# TT_FW is a URL or a local directory of the .bin files.
-FW = getenv("TT_FW", "https://github.com/boopdotpng/blackhole-py/releases/download/hcq3-v1")
+# By default the images are built from the blackhole-py checkout next to this repo (its tinybh/fw sources, cached by tinybh's own
+# build hash), so a firmware change there is what the next run uses. TT_FW overrides it with a blackhole-py checkout, a local
+# directory of .bin files, or a release URL (checked against FW_SHA256).
+FW = getenv("TT_FW", str(pathlib.Path(__file__).resolve().parents[3] / "blackhole-py"))
 FW_SHA256 = {"dma_brisc_b7": "603cb1e641da2fdeec2531c0bd932202797ac28c0864d93dc854dfa73356fb0f",
              "dma_ncrisc_b7": "d54e43caae471f0be31db29444310e97e0622260c668395cc15607a5cf1b01c2",
              "cp_b7": "a88014955abd37079bf29220b615177bc48057484dba3ee5785558f425ecc497",
@@ -30,7 +32,23 @@ FW_SHA256 = {"dma_brisc_b7": "603cb1e641da2fdeec2531c0bd932202797ac28c0864d93dc8
              "worker_c12_b8": "cc37537e970e7f07ac34ab64ef9c237e8b1329aed23c5059ddd9539759fe09ca",
              "worker_c14_b8": "06da5acbe85109a5fddc8083750a5fe910d9fad117bf7c37b89e1509bf1f6bc5"}
 
+@functools.cache
+def _fw_builder():
+  """blackhole-py's firmware build module (tinybh/fw), imported from the checkout at FW."""
+  import importlib.util
+  spec = importlib.util.spec_from_file_location("tinybh_fw", pathlib.Path(FW, "tinybh", "fw", "__init__.py"))
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  return mod
+
 def firmware(name:str) -> bytes:
+  if pathlib.Path(FW, "tinybh", "fw").is_dir():
+    fw, (kind, *rest) = _fw_builder(), name.split("_")
+    banks = int(rest[-1][1:])
+    if kind == "worker": return fw.worker_image(int(rest[0][1:]), banks)
+    if kind == "cp": return fw.cp_image(banks)
+    if kind == "dma": return fw.dma_images(banks)[("brisc", "ncrisc").index(rest[0])]
+    raise ValueError(f"unknown TT firmware image {name}")
   if not FW.startswith(("http://", "https://")): return pathlib.Path(FW, f"{name}.bin").read_bytes()
   return fetch(f"{FW}/{name}.bin", subdir="fw", sha256=FW_SHA256[name]).read_bytes()
 
@@ -43,7 +61,7 @@ BANKS = {"p100a": 7, "p150a": 8, "p150b": 8} # the dram banks of a card
 ARC, TELEMETRY_DATA, TELEMETRY_PTR, TAG_AICLK, TAG_TENSIX_COLS = (8, 0), 0x80030430, 0x80030434, 14, 34
 SOFT_RESET, RESET_ALL, RESET_BRISC, RESET_HOLD = 0xffb121b0, 0x47800, 1 << 11, 0x180bf
 # worker L1: its firmware from WORKER_FW_BASE behind a jump at 0 and the DRAM port table, the kernels' ring control from CTRL_BASE
-WORK_READY, WORKER_FW_BASE, DRAM_PORTS, CTRL_BASE = 0x34, 0x200, 0x1c8, 0x22000
+WORK_READY, WORKER_FW_BASE, DRAM_PORTS, CTRL_BASE = 0x34, 0x200, 0x1c8, 0x8000
 DRAM_PORT_COORDS = (913, 849, 785, 977, 1041, 1105, 1169, 1233, 1297, 1361, 1425, 1489, 914, 850, 786, 1106, 1042, 978, 1298, 1234, 1170, 1490,
                     1426, 1362)
 # queue core L1 (CP and DMA core): the state block the host zeroes (doorbell WPTR, RPTR after it, READY), the firmware, the ring
@@ -72,7 +90,7 @@ PMC_LAUNCHES:dict[bytes, tuple[int, int]] = {} # program key -> (workers, rows p
 DBG_BUS_CNTL, DBG_RD_DATA = 0xFFB12054, 0xFFB1205C
 RISC_PC_SIG = {"brisc": 5, "ncrisc": 12, "trisc0": 6, "trisc1": 7, "trisc2": 8} # daisy 7, rd_sel 1, signal 2k+1, 30 bits
 PCBUF_SIG = {"trisc0": 19, "trisc1": 21, "trisc2": 23} # daisy 7, rd_sel 1: SEMPOSTs [15:8] and SEMGETs [7:0] waiting in the PC buffer
-WORKER_FW_END, CODE_SLOT, CODE_SLOT_BYTES, PROG_HDR_BYTES, STEP_EPOCH, NCRISC_GO = 0x2000, 0x2000, 0x10000, 64, 0x38, 0x30
+WORKER_FW_END, CODE_SLOT, CODE_SLOT_BYTES, PROG_HDR_BYTES, STEP_EPOCH, NCRISC_GO = 0x4000, 0x4000, 0x2000, 64, 0x38, 0x30
 CP_WORK_DONE, RPTR = 0x40, 0x84
 
 def worker_rects(cols:int) -> list[tuple[int, int, int, int]]: # columns 8 and 9 aren't Tensix (a write to a rect passes over them),
@@ -310,8 +328,9 @@ def format_state(st:dict) -> str:
     lines.append("        pc " + "  ".join(f"{r} {where_pc(pc)}" for r, pc in w["pcs"].items()))
     if any(p or g for p, g in w["pcbuf"].values()):
       lines.append("        pc buffer waiting " + "  ".join(f"{r}: {p} SEMPOST {g} SEMGET" for r, (p, g) in w["pcbuf"].items() if p or g))
-    if any(ctrl): lines.append("        ctrl " + " ".join(f"ring{i // 8}.{['wr', 'rd'][i % 8]}={v:#x}" if i % 8 < 2 else f"+{4 * i:#x}={v:#x}"
-                                                      for i, v in enumerate(ctrl) if v))
+    # the CB counters (renderer/tt/isel.allocate): 16 words each, the full count at +0 and the freed count at +32 bytes
+    cb = lambda i, v: f"cb{i // 16}.{['full', 'freed'][i % 16 // 8]}={v:#x}" if i % 8 == 0 else f"+{4 * i:#x}={v:#x}"
+    if any(ctrl): lines.append("        ctrl " + " ".join(cb(i, v) for i, v in enumerate(ctrl) if v))
   return "\n".join(lines)
 
 class TTDevice(Compiled):

@@ -62,14 +62,116 @@ Operand reads: whole tile · transposed tile · row broadcast · column broadcas
    roughly 1:1. Tile addresses via `TileLayout.view_coords_to_phys` (tile base + lane offset). Isel decides nothing.
 
 ## Firmware and core identity
-- The firmware is blackhole-py's `tinybh/fw` (`ops_tt.py` downloads the release build, or `TT_FW=<dir>`); kernels call
-  its kernel API at `KAPI_BASE`. Read `blackhole-py/tinybh/fw/*.c` / `hw.h` for what each KAPI call and L1 slot does.
+- The firmware is blackhole-py's `tinybh/fw`, built from the checkout next to this repo (`ops_tt.firmware`; `TT_FW`
+  overrides it with another checkout, a directory of `.bin` files or a release URL); kernels call its kernel API at
+  `KAPI_BASE`. Every launch starts from the same device state: the firmware resets it (config, thread config, RWC/ADC,
+  Dst, SrcA/SrcB contents and dvalid, semaphores, CB counters). Codegen never compensates for state a previous kernel
+  left; a leak is a firmware bug (`worker.c reset_shared`). Read `blackhole-py/tinybh/fw/*.c` / `hw.h` for what each KAPI call and L1 slot does.
 - At boot, BRISC writes each core's identity to low L1, read-only for kernels and readable by all five RISCs:
   `CORE_X` 0x10, `CORE_Y` 0x14, `CORE_ID` 0x18 (= x·GRID_Y + y, dense 0..NUM_WORKERS-1), `CORE_NOC` 0x1C,
   `GRID_X`/`GRID_Y`/`NUM_WORKERS` 0x20–0x28 (`runtime/autogen/tt/hw.py`).
 - In the graph the core is an `Ops.SPECIAL` (`core.id`, or `core.x`/`core.y` for a 2-D grid), substituted for the
   `GLOBAL` ranges when the grid is fixed. Isel turns each one into a single `LW` of its L1 slot (`rv32._isel_special`);
-  nothing else in the lowering knows which core it is on. Every core runs the same role programs.
+  nothing else in the lowering knows which core it is on. Every core runs the same role programs. `gidx0`/`gidx1` are
+  accepted as aliases (CUDA-style launch dims).
+- **Position-dependent values in SFPU programs (open).** `tril` lowers to `where(16·core6 + lane3 < 16·core4 + lane2 + 1,
+  x, 0)`: in-tile lanes (a different value per datum, the same pattern in every tile) mixed with the tile's origin (one
+  value per tile, from the core index or a loop counter, known only to the RISC). Predication (`SFPSETCC`/`SFPENCC`)
+  already applies the result; what's missing is the operands. Rewrite the comparison so each side has one kind
+  (`lane3 − lane2 < 16·(core4 − core6) + 1`): the per-datum side is a constant pattern tile (a reuse CB unpacked to
+  Dst exactly, or `LReg.LANE_X2` for the column), the per-tile side is one scalar the RISC hands the SFPU per tile
+  (SFPLOADI with a run-time immediate, 2 words, as tt-llk passes runtime parameters). A tile the scalar fully decides
+  (wholly below / above the diagonal) can skip the pattern.
+
+## Data movement: the stream engine (brisc reads, ncrisc writes)
+BRISC and NCRISC do one thing: keep CBs full (reads) and drain them (writes), as fast as the NoC allows. That loop is
+the same for every kernel, so it lives in the firmware, not in codegen. A launch carries a **stream table** instead of
+BRISC/NCRISC code; codegen emits the table and the three TRISC programs. The cost model's assumption "the NoC keeps
+the CBs full" is the engine's contract.
+
+**Tile size and blocks.** The engine is size-agnostic: a tile is whatever the storage tile is (today 16×16 = 1 KiB fp32 /
+512 B bf16, one face; the native 32×32 is 4 KiB / 2 KiB), and requests merge consecutive tiles of a slot up to a 4 KiB page.
+A **block** is B tiles per CB slot (`lower.deal_runs`, `lower.block_range`): the stream engine moves a slot as one request
+(B = 4 fp32 tiles = 4 KiB), and the TRISCs wait / signal once per block and run their ops B times in between, so each
+handoff's fixed cost (CB poll and signal, the Dst semaphore, the pack drain) is paid once per B tiles. B is chosen by the
+cost model among 4, 2, 1 (`TTRenderer.lower_logical_sink`); a block that doesn't divide the tiles, would idle cores, or
+doesn't fit Dst (B × the tile's rows ≤ a half) is skipped. Measured (boop-docs `notes/PIPE.md`): relu 134 → 88 cycles per
+tile at B = 4, exp 524 → 517 (SFPU-bound already); B = 8 adds 2–13% and overflows a Dst half for exp. Only a kernel whose
+one parallel axis is all its loops blocks today: a reduce loop inside the block would need the slot to step along it.
+
+**What the engine moves: only whole, contiguous tiles.** No gathers, no partial-tile or sub-granule transfers. Every
+irregular access becomes a footprint on the read side or a mask on the write side (below), resolved on the core.
+
+**A stream** (one per CB):
+| field | meaning |
+|---|---|
+| buffer | kernel arg slot of the DRAM buffer |
+| CB | L1 base, slot bytes, depth (3), the full/free counters the TRISCs already use |
+| walk | tile address = base + Σ i_k·stride_k, up to 4 loops of (count, stride) |
+| run | this core's part: start c·q + min(c, r), length q + (c < r) (`lower.deal_runs`), c from `CORE_ID` |
+| kind | stream (a slot per step) or reuse (filled once, or once per outer iteration). L1 accumulators (`PACK` `+=`) are TRISC-only buffers, never streams; their final value leaves through an ordinary write stream |
+| mcast | optional: group rect, members, this core's position, credit counter (below) |
+
+**The loop** (brisc for reads on NoC0, ncrisc for writes on NoC1): round-robin over its streams; any stream with a free
+slot and work left issues, completes older requests, and signals full. Never blocks on one stream while another
+could move, so no ordering between CBs can deadlock. Inside: requests through the NIU request FIFO (boop-docs
+`noc.json` `niu-fifo-*`: 3–9 cycles per request instead of 41–89), consecutive tiles merged into requests of up to
+4 KiB split at page boundaries, 2–4 requests in flight per core, DRAM port rotation. Constant tiles (a reduction's
+ones vector) are not streams: the TRISCs fill them.
+
+**What codegen does (`streams.py`).** BRISC and NCRISC get no generated code. A kernel input is an `IN` (a CB the engine
+fills) and an output an `OUT` (a buffer the engine drains a CB to); each is its own role `brisc/<n>` / `ncrisc/<n>` that
+emits nothing, so the TRISCs only see an ordinary CB, already populated. `streams.derive` evaluates each one's byte offset
+at every (core, loop iteration) and fits the global sequence to the engine's walk (≤ 4 (count, stride) loops, a block of
+tiles per slot, dealt over `CORE_ID` exactly as `lower.deal_runs` deals the TRISCs' loops), *stream* (a slot per step) or
+*reuse* (its consumers re-read a slot over loops it doesn't run in). The BRISC/NCRISC programs are the 5-word stub +
+table (`streams.stub`; the disassembler labels every table field). Anything the engine can't walk is a named
+`KernelOptError` saying which firmware feature it needs ("Firmware asks" below), never generated data-movement code.
+
+### Firmware asks: what the engine can't walk yet
+Every kernel that doesn't fit the walk fails to lower today, with the reason. In the test kernels that is:
+1. ~~2-D core grids~~: not a firmware ask. The grid axes combine row-major into `CORE_ID` (`isel.core_coords`) and the engine
+   deals global slot numbers over `CORE_ID` before taking their mixed-radix digits, so with equal runs per core the grid axes
+   are just the walk's outer digits (`streams.core_sequences` evaluates every stream over the kernel's whole grid).
+2. **Gathers** (a tile whose datums come from several runs of its source: slices off the tile grid, flatten across tiles):
+   the footprint stream below; until it exists they raise in `lower.pack_store`.
+3. **Index gathers** (embedding rows, `gather`): the indirect stream below.
+
+### Gathers: stream the footprint, rearrange on the core
+tinygrad has no gather op: slice, pad, flip, reshape across tiles, permute, cat, pooling and interpolate are index
+expressions inside the consumer kernel. An output tile whose datums come from several source tiles (at an offset, in
+another order) is a **footprint**: the set of whole source tiles it touches. The engine streams the footprint (each
+source tile read about once: neighbouring output tiles share footprints through a reuse window); the rearrangement is
+a move in the placement graph, chosen by the cost model:
+| pattern | on-core move |
+|---|---|
+| transpose | unpack with transpose into SrcA (TF32 for fp32) |
+| row shift / slice / flip / selection | unpacker addressing: partial unpacks of rows from two tiles into consecutive Src/Dst rows (boop-docs `unpack-band`: windows from a staged band, 33 cycles per tile, bit-exact) |
+| column shift / slice | unpack a window at a datum offset: **probe first** (only column offsets 0 and 16 measured) |
+| broadcast / expand | SrcB broadcast + `MOVB2D` |
+| column flip, arbitrary permutation | no hardware path: L1 word copy on a TRISC, rare |
+| index tensor gather (embedding, `gather`) | indirect stream: the engine reads an index CB, then the rows it names (later) |
+Exact fp32 movement goes L1 → Dst (exact unpack) → pack; anything through SrcA/SrcB is TF32.
+
+### Scatters: whole destination tiles, one writer each
+The only scatter is setitem / assign into a view: tinygrad's kernel covers just the region (`s[45:50] = 5` today runs
+5 cores that each write 4 bytes into the same 64 B granule). TT widens it to the destination tiles the region touches:
+each is read, computed as `where(in_region, value, old)` and written whole by exactly one core. A tile-aligned region
+needs no mask. So no partial or byte-enable DRAM writes, and no two cores ever write one granule.
+
+### Multicast: a stream shared along a grid axis
+An operand whose tile address doesn't depend on a `GLOBAL` axis is shared by the cores along it (matmul A along N, B
+along M). Its stream gets the `mcast` field, and the engine runs the protocol of the old `matrix.py` (`git show
+1402df50f:tinygrad/renderer/tt/matrix.py`, data movers) and archive `examples/*/projection.ttrv`:
+1. The group is a core rect along the axis; slab s is led by member `s % members`, so every member reads DRAM for its
+   share (all DRAM banks busy, one read per byte per group).
+2. The leader waits until slot `s % depth` is free on every member (a credit count = members − 1, plus its own
+   consumer), reads the slab into its slot, multicasts it to the same L1 address on the rect (`KAPI_MCAST`), then
+   multicasts the slot's arrival flag on the same route and virtual channel, so the flag lands after the data.
+3. A receiver's "full" is that flag; when its trisc0 frees the slot, its engine sends one credit (`KAPI_ATOMIC`) to the
+   slot's next leader.
+4. A streams on NoC0 from BRISC, B on NoC1 from NCRISC; the rect excludes no one (the leader includes itself).
+The TRISCs see an ordinary CB either way. The engine needs only the `mcast` field and the credit counter.
 
 ## Placement (step 4): spaces, legality, cost
 Placement is instruction selection over typed locations, not a rule about which root op may use the FPU. It is three
@@ -104,11 +206,11 @@ passes, and the lowering after it must generate correct code for **every** legal
 
 | move | how | role | precision |
 |---|---|---|---|
-| DRAM → L1, L1 → DRAM | `READ` / `WRITE` | ncrisc / brisc | exact |
+| DRAM → L1, L1 → DRAM | `IN` / `OUT` | brisc / ncrisc (the stream engine, no code) | exact |
 | L1 → SrcA (optionally transposed) | unpacker 0 | trisc0 | TF32 for float32 |
 | L1 → SrcB (optionally row/col/scalar broadcast) | unpacker 1 | trisc0 | TF32 for float32 |
 | L1 → Dst | unpack to Dst | trisc0 | exact |
-| Dst → SrcA / SrcB | `MOVD2A` / `MOVD2B` | trisc1 (same thread: no channel) | TF32 |
+| Dst → SrcA / SrcB | `MOVD2A` / `MOVD2B` | trisc1 | TF32 |
 | SrcB → Dst (broadcast) | `MOVB2D` | trisc1 | as SrcB |
 | SrcB row vector → column | `TRNSPSRCB` | trisc1 | as SrcB |
 | Dst face → transposed Dst face | `MOVD2B` (rows 16–31) → `TRNSPSRCB` → `MOVB2D` (tt-llk `llk_math_transpose_dest.h`) | trisc1 | TF32 |
@@ -133,23 +235,29 @@ Hardware facts these tables encode:
 
 **Pipeline of step 4:**
 1. **Legal** (PM): tag each node with the engines it may use, from (op, dtype, fp32-only mark).
-2. **Choose** (one pure function `place(sink) → {node: engine}`, no search, no hardware): exact DP over the
+2. **Choose** (`placement.choose(sink) → Plan`, no hardware): every assignment of the candidate nodes is lowered and
+   priced by `cost.estimate`, cheapest wins (`TT_PLACE=cost|rules|sfpu|fpu|random:<seed>`; `extra/tt/cost_sweep.py` prints
+   every kernel's plans). Candidates today: ADD/SUB/MUL of two float tiles from memory that don't feed a transcendental
+   (`placement.candidates`); it was meant as an exact DP over the
    per-tile DAG. The DAG is tens of nodes with one to three choices each, so exact is cheap. The objective is the
    pipeline **bottleneck**: the roles run concurrently, so cost = max over resources of cycles per tile:
-   - DRAM/NoC (ncrisc, brisc);
+   - DRAM/NoC (brisc, ncrisc): outside the cost model, the stream engine keeps the CBs full at the hardware's rate;
    - unpacker (trisc0);
-   - math, FPU + SFPU (trisc1);
+   - FPU + SFPU (trisc1, in order: their cycles add);
    - packer (trisc2).
 
    Ties go to fewer moves and fewer channels (less code, less sync).
 3. **Materialize** (PM): insert the move `STAGE`s on every edge whose producer and consumer spaces differ. TT ops,
-   roles and sync (steps 5–7) follow as before: a move through L1 is a channel, and a move inside trisc1 needs only
+   roles and sync (steps 5–7) follow as before: a move through L1 is a channel, and a move inside one thread needs only
    the `Dst.md` hazard waits, which isel derives from the move's kind.
 
 What falls out:
-- **Inside one math stream, switching engines costs no sync.** trisc1 issues both FPU and SFPU instructions. The
-  expensive boundaries are the ones through L1.
-- **An L1 round trip may be free.** It loads trisc0/trisc2, which may be idle while trisc1 is the bottleneck.
+- **The FPU and the SFPU share trisc1; they don't overlap.** One unit group per thread: trisc0 unpacks, trisc1 runs the
+  FPU then the SFPU, trisc2 packs. Measured (boop-docs `notes/PIPE.md`, card 1): which units share a thread is all that
+  matters; FPU/SFPU on two threads gains ≤ 8% on ELW kernels (an ELWMUL HiFi4 tile is ~34 cycles against 77–515 for an
+  SFPU program and ~120 to unpack its two operands), and putting the SFPU beside the packer costs 21–43% at B = 1. So the
+  segregated layout is kept until a matmul with an SFPU epilogue shows the overlap is worth a second math thread.
+- **An L1 round trip may be free.** It loads trisc0/trisc2, which may be idle while the FPU or SFPU is the bottleneck.
 - **Most elementwise kernels are DRAM-bound.** There every assignment costs the same, and the tie-break picks the
   simplest.
 - **An SFPU value feeding a reduction or contraction moves `MOVD2A`/`MOVD2B`**, not pack → L1 → unpack.
@@ -184,9 +292,9 @@ computes one staged block (its `STAGE` axes); its address / tile index is an ord
 
 | op | src → dst | issued by | isel lowers to |
 |---|---|---|---|
-| `READ` | DRAM / remote L1 tile(s) → L1 CB slot | ncrisc | `KAPI_DMA` (row-granular for gathers) |
-| `MCAST` | L1 CB slot → same slot on a core rect (sender side; rect = `GLOBAL` axes the address doesn't use) | ncrisc | `KAPI_MCAST` / `KAPI_STREAM_FILL` |
-| `WRITE` | L1 CB slot → DRAM tile(s) | brisc | `KAPI_DMA` write |
+| `IN` | DRAM whole tile(s) → L1 CB slot (a multicast later: the stream's `mcast` field) | brisc/n (the engine, NoC 0) | a stream-table entry, no code |
+| `OUT` | L1 CB slot → DRAM whole tile(s) | ncrisc/n (the engine, NoC 1) | a stream-table entry, no code |
+| `FILL` | a constant → L1 CB slot (a reduction's ones row) | trisc0 | `SW`s |
 | `UNPACK` | L1 CB slot → SrcA \| SrcB \| Dst; arg: port, transpose (SrcA only), broadcast {none,row,col,scalar} | trisc0 | UNPACK cfg + `UNPACR` |
 | `FPU` | SrcA, SrcB → Dst rows; arg: `ELWADD`/`ELWSUB`/`ELWMUL`/`MVMUL`/`GMPOOL`/`MOVA2D`/`MOVB2D`/`MOVD2A`/`MOVD2B`/`TRNSPSRCB`, accumulate flag | trisc1 | MOP / replay of the instruction (+ `ZEROACC` when not accumulating) |
 | `SFPU` | Dst rows → Dst rows; src[0] is the ALU DAG over `dst_load`s | trisc1 | `compile_sfpu_dag` |
@@ -195,8 +303,9 @@ computes one staged block (its `STAGE` axes); its address / tile index is an ord
 | `SIGNAL` | add n to channel count | any | channel-specific (below) |
 
 That is all of it: 7 data ops + 2 sync ops. If a kernel seems to need a new op, the kernel contract or the
-storage rules are wrong, not the vocabulary. Data-movement kernels (im2col, pooling, embedding, flatten) are only
-`READ`/`WRITE` with index-mapped addresses; tile transpose is `UNPACK(transpose)` → `FPU(MOVA2D)` → `PACK`.
+storage rules are wrong, not the vocabulary. Data-movement kernels (im2col, pooling, flatten) are footprint
+`IN`s, an on-core rearrangement and `OUT`s (see the stream engine); tile transpose is `UNPACK(transpose)` → `FPU(MOVA2D)` → `PACK`.
+A copy is an `IN` stored by an `OUT`: the engine fills and drains one CB, and no TRISC runs.
 
 **L1 is a free accumulator.** `PACK(accumulate)` adds Dst into the L1 tile instead of overwriting it, at the same
 cost as a plain pack (boop-docs `notes/PACK.md`, `l1acc` cases). So an accumulator never has to live in Dst for the
@@ -206,23 +315,29 @@ large or multi-output reductions), and let the cost model trade Dst-resident vs 
 packer's accumulate is safe: the NoC's L1 accumulate (`NOC_CMD_L1_ACC_AT_EN`) has a hardware bug, never use it.
 
 ## Roles (step 6)
-Fixed by op, never by graph shape: `READ`/`MCAST` → ncrisc (NoC 0), `WRITE` → brisc (NoC 1), `UNPACK` → trisc0,
-`FPU`/`SFPU` → trisc1, `PACK` → trisc2. A role's program is the TT ops it owns plus the `RANGE`s they sit in, in the
-graph's topological order. Every role walks the same loop nest, so per-channel counts balance by construction.
+Fixed by op, never by graph shape (`ops.issuers`): `IN` → its own `brisc/<n>`, `OUT` → its own `ncrisc/<n>` (the engine walks
+each stream independently; no code), `FILL` and `UNPACK` → trisc0, `FPU` and `SFPU` → trisc1, `PACK` → trisc2. A role's program
+is the TT ops it owns plus the `RANGE`s they sit in, in the graph's topological order. Every role walks the same loop nest, so
+per-channel counts balance by construction. Each TRISC's config words are set once before its loops (`isel.hoisted_config`;
+`dst.lower_config` then emits only what an op changes), so a kernel whose ops share a config pays none of it per tile.
 
 ## Sync (step 7)
 A **channel** is a cross-role (or cross-core) edge: producer op → buffer → consumer op. One PM rule per edge kind
 wraps the producer in `WAIT(free, n)` … `SIGNAL(full, n)` and the consumer in `WAIT(full, n)` … `SIGNAL(free, n)`,
 where `n` = tiles in the edge's `STAGE` block and the ops land inside whichever loops already enclose each side.
-Buffer depth follows the performance rules below: ≥ 2 slots on every edge inside a `LOOP`, never 1.
+Depth: 3 slots on every L1 CB (`isel.CB_DEPTH`), 2 on Dst channels (the two halves, `DST_DEPTH`).
 
 | edge | channel | isel |
 |---|---|---|
-| ncrisc `READ` → trisc0 `UNPACK`, trisc2 `PACK` → brisc `WRITE` | L1 CB | overlay stream counters `CB_PUSHED` / `CB_POPPED` (archive `ttrv/hw.py`) |
+| engine `IN` → trisc0 `UNPACK`, trisc2 `PACK` → engine `OUT`, `IN` → `OUT` (a copy) | L1 CB | full/free counters in the control region; the TRISC side is `isel.select_event`, the engine's is `fw/streams.c` |
 | trisc0 `UNPACK` → trisc1 `FPU` (SrcA/SrcB) | none: hardware dvalid | no ops emitted |
-| trisc0 `UNPACK(Dst)` → trisc1 `SFPU` | Tensix semaphore `UNPACK_TO_DEST` | `SEMPOST`/`SEMWAIT` |
-| trisc1 → trisc2 (Dst) | Tensix semaphore `MATH_PACK` (Dst halves) | `SEMPOST`/`SEMWAIT` / `SEMGET` |
-| `MCAST` sender → receivers on other cores | L1 semaphore pair (ready / ack) | `KAPI_ATOMIC` + polled `LW` |
+| trisc0 `UNPACK(Dst)` → trisc1 `SFPU` | Tensix semaphore `UNPACK_TO_DEST` (Dst halves) | `SEMPOST`/`SEMWAIT` / `SEMGET` |
+| trisc1 `FPU` → trisc1 `SFPU` | none: same thread (`STALLWAIT(SFPU, MATH)` before the program) | no ops emitted |
+| trisc1 `FPU` / `SFPU` → trisc2 `PACK` (Dst) | Tensix semaphore `MATH_PACK` (Dst halves) | `SEMPOST`/`SEMWAIT` / `SEMGET` |
+
+A block's ops run in the block range, which no buffer is indexed by: their channels wait on its first tile and signal on its
+last (the same rule as an accumulator's), the slot holds the B tiles back to back and tile b's Dst values start b · stride
+rows into the half (`Step.slot`, `Step.dst_base`).
 
 ## Performance rules (what sank the previous backend; check these from step 1, not at the end)
 The old backend was correct but slow for three reasons. Each is a hard rule, checked in step 8 and by tests.
@@ -237,16 +352,16 @@ The old backend was correct but slow for three reasons. Each is a hard rule, che
      Several page-sized requests in flight to different banks is the ideal.
 
    How runs are made:
-   - **A CB slot holds a block of B tiles**, so one `READ` fills a slot.
-   - B is an opt (`SPLIT` of the tile loop into the stage), chosen by the cost model so a slot is 2–4 KiB: B = 2–4
-     fp32 tiles or 4–8 bf16 tiles.
-   - Step 5 derives the requests from the affine address: consecutive tiles with stride = tile bytes merge into one
-     request, split at 4 KiB page boundaries. Isel never sees one request per tile.
+   - **A CB slot holds a block of B tiles** ("Tile size and blocks"), so one stream step fills a slot with one request.
+   - B is dealt with the tiles (`lower.deal_runs`, the block range) and chosen by the cost model among 4, 2, 1: B = 4 is
+     4 KiB of fp32 (2 KiB of bf16; B = 8 for bf16 is the next lever).
+   - The engine derives the requests from the walk: consecutive tiles with stride = tile bytes merge into one request,
+     split at 4 KiB page boundaries. Nothing on the core sees one request per tile.
    - A slot that isn't one run (a gather, or tiles of a row from different storage rows) is filled by several
      requests **issued back to back, with one completion wait before the `SIGNAL(full)`**, never wait-per-request.
    - **Dealing tiles to cores must keep runs contiguous.** Round-robin dealing by single tiles (`t = core + P·i`)
-     gives every core a stride of P tiles and defeats coalescing. Deal blocks of B tiles round-robin
-     (block-cyclic: `t = (core + P·i)·B + j`). That keeps the load even to within one block and every block one run.
+     gives every core a stride of P tiles and defeats coalescing. Each core gets one contiguous run
+     (`lower.deal_runs`: `t = c·q + min(c, r) + i`), so its whole share is one walk the engine can merge.
    - Stagger the start addresses of concurrent streams: streams whose starts differ by multiples of 2 MiB conflict
      inside a bank (33 vs 18 cycles per request).
    - **Reads go on NoC0, writes on NoC1.** NoC1 reads climb the DRAM columns and contend: 88 cores get 163 B/cycle
@@ -273,13 +388,11 @@ The old backend was correct but slow for three reasons. Each is a hard rule, che
    Step 8 prints the core count per kernel; tests assert it for the big shapes.
    **Any tile count shards evenly, to within one tile per core.** Never pick "the largest divisor ≤ workers" (a prime
    tile count lands on one core). The work unit is the tile: the parallel (non-lane, non-reduce) tile axes are one
-   tile index `t ∈ [0, T)`, `PADTO` rounds `T` up to a multiple of the cores used (P = min(T, workers)), and
-   `SPLIT → GLOBAL` deals it out block-cyclically in blocks of B tiles (`t = (core + P·i)·B + j`, rule 1; B = 1 only
-   when nothing coalesces), or as contiguous ranges of ⌈T/P⌉ when neighbouring tiles share operand reads (the cost
-   model picks). The padded iterations are a whole-step
-   valid gate: every role skips that iteration (no `READ`, no math, no `WAIT`/`SIGNAL`), so channel counts still
-   balance, and per-core trip counts differ by at most one. This is ordinary `PADTO` + valid gating at the tile
-   level, never a masked partial-tile transfer and never a core-count special case.
+   tile index `t ∈ [0, T)` with T = q·P + r over P = min(T, workers) cores, and `lower.deal_runs` gives core c the
+   contiguous run `t = c·q + min(c, r) + i`, `i < q + (c < r)`. The loop has ⌈T/P⌉ steps; a core's step past its run
+   is a whole-step valid gate (applied as `PADTO` applies its gate): every role skips it (no `IN`, no math, no
+   `WAIT`/`SIGNAL`), so channel counts still balance and runs differ by at most one tile. Never a masked partial-tile
+   transfer and never a core-count special case.
 
 ## Matmul: port the old emitter's mechanics, not its structure
 **There is only one matmul: the cross-core efficient one** (grid split, multicast slabs, K slabs, L1 accumulation, the

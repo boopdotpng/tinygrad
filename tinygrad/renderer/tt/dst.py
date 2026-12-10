@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 from tinygrad.uop.ops import UOp, Ops
 from tinygrad.dtype import AddrSpace, DType, dtypes
-from tinygrad.renderer.tt.isa import ins
+from tinygrad.renderer.tt.isa import TensixInsn, ins
 from tinygrad.runtime.autogen.tt import cfg, tensix
 
 DST_HALF_SLOTS = 64
@@ -159,6 +159,9 @@ def lower_config(stream:list[UOp]) -> list[UOp]:
       state.loop_exit()
     elif u.op is Ops.IF: state.if_enter()
     elif u.op is Ops.ENDIF: state.if_exit()
+    if u.op is Ops.CALL and isinstance(op:=u.body.arg.code, TensixInsn) and op.op is tensix.TensixOp.WRCFG:
+      # a WRCFG writes a whole config word from a GPR: whatever the tracker knew of that word is gone
+      state.cfg = {f:v for f,v in state.cfg.items() if f.word != op.field("word")}
     if u.op is Ops.CALL and isinstance(op:=u.body.arg.code, Configure):
       if op.fields[0].field.space is cfg.Space.THREAD: state.set_thd(out, *op.fields)
       else:

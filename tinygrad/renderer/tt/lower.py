@@ -9,7 +9,7 @@ from tinygrad.codegen.simplify import merge_ranges, pm_flatten_range
 from tinygrad.codegen.tile import lower_tiled_params
 from tinygrad.renderer.tt.ops import const_arg, contiguous
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, StageOpts, UOp, UPat, graph_rewrite, identity_element
+from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, StageOpts, UOp, UPat, graph_rewrite, identity_element
 from tinygrad.uop.symbolic import sym
 
 def drop_lane_gates(ctx:tuple[set[int], set[UOp]], idx:UOp):
@@ -83,20 +83,64 @@ def tile_lanes(sink, ren) -> Scheduler:
   ast = graph_rewrite(sched.ast, pm_tile_storage, ctx=(tiled, sched.reduce_ranges), name="TT whole tiles")
   return Scheduler(graph_rewrite(ast, pm_merge_tiles, name="TT tile index"), ren)
 
-def schedule_tiles(sink, ren):
+def block_range(n:int, axis_id:int, dtype) -> UOp:
+  """The innermost loop over the B tiles of a block: one CB slot and one Dst half hold all of them, so a channel steps once per
+  block (`isel.allocate` leaves it out of a buffer's loops). Its RANGE arg carries a third field to tell it apart."""
+  return UOp.range(n, axis_id, AxisType.LOOP, dtype=dtype).replace(arg=(AxisType.LOOP, axis_id, "block"))
+
+def is_block(r:UOp) -> bool: return r.op is Ops.RANGE and len(r.arg) == 3 and r.arg[2] == "block"
+
+def deal_runs(sched:Scheduler, rng:UOp, P:int, B:int=1):
+  """Replace the tile range `rng` (T = nb*B tiles) by a GLOBAL core range and LOOP ranges: core c runs blocks c*q + min(c, r) + i
+  for i < q + (c < r), where nb = q*P + r, and with B > 1 the B tiles of each block in an inner `block_range`. Every core gets a
+  contiguous run, and runs differ by at most one block. The loop has ceil(nb/P) steps; a core's step past its run is a
+  tile-level gate every role skips (a whole block: the gate never depends on the block range), applied as PADTO applies its gate."""
+  T = int(rng.vmax)+1
+  assert T % B == 0, f"TT block of {B} doesn't divide {T} tiles"
+  q, r = divmod(T // B, P)
+  core = UOp.range(P, next(sched.opt_range), AxisType.GLOBAL, dtype=rng.dtype)
+  i = UOp.range(q + (r > 0), next(sched.opt_range), AxisType.LOOP, dtype=rng.dtype)
+  tile = core*q + i + (core.minimum(r) if r else 0)
+  if B > 1: tile = tile*B + block_range(B, next(sched.opt_range), rng.dtype)
+  replaces: dict[UOp, UOp] = {}
+  if r:
+    valid = i < (core < r).cast(rng.dtype) + q
+    def gate(b:UOp) -> UOp: return b.replace(src=(b.src[0], b.src[1].get_idx().valid(valid&b.src[1].get_valid())))
+    for b in sched.bufs:
+      if rng in b.src[1].ranges: replaces[b] = gate(b)
+    for u in sched.ast.backward_slice:
+      if u.op in GroupOp.Effect|{Ops.BACKEDGE} and rng in u.ranges:
+        if u.op is Ops.STORE and u.src[0].op is Ops.INDEX: replaces[u] = u.replace(src=(gate(u.src[0]),)+u.src[1:])
+        elif u.op is Ops.BACKEDGE: replaces[u] = u.replace(src=u.src[:2]+(valid&u.src[2],))
+        else: raise KernelOptError(f"TT cannot gate {u.op} in a dealt tile range")
+    for red in sched.reduceops:
+      if rng in red.src[1:]: raise KernelOptError("TT dealing a reduce range over cores")
+    sched.ast = sched.ast.substitute(replaces, name="TT gate dealt runs")
+  sched.ast = sched.ast.substitute({rng:tile}, extra_pm=pm_flatten_range, name=f"TT deal {T} tiles over {P} cores")
+
+def block_size(T:int, P:int, block:int) -> int:
+  """The tiles per block for T tiles on P cores: the largest of `block`, its halves, that divides T and leaves every core a block."""
+  B = block
+  while B > 1 and (T % B or T // B < P): B //= 2
+  return B
+
+def schedule_tiles(sink, ren, block:int=1):
+  """`block`: the most tiles per block (`deal_runs`); a kernel only blocks when its one parallel axis is all its loops (no reduce
+  loop inside the block) and the tiles divide."""
   sched = tile_lanes(sink, ren)
   if sched.ast.arg.opts_to_apply is not None:
     for opt in sched.ast.arg.opts_to_apply: sched.apply_opt(opt)
   else:
-    # Deal the T tiles of each parallel axis round-robin over P = min(T, cores left) cores: t = core + P*i. PADTO makes T a
-    # multiple of P, and the padded iterations are a tile-level gate every role skips. The axes split until the grid is
-    # full; the core index is their row-major combination (`grid_axes`).
+    # Deal the T tiles of each parallel axis to P = min(T, cores left) cores as balanced contiguous runs (`deal_runs`), so a
+    # core's consecutive tiles are neighbours in storage and the stream engine merges them into one request per slot. The axes
+    # split until the grid is full; the core index is their row-major combination (`grid_axes`).
     workers = ren.target.get("workers", 1)
-    for rng in sorted((sched.rngs[i] for i in sched.axes_of(AxisType.WEAK, reduce=False)), key=lambda r:-int(r.vmax)):
+    parallel = sorted((sched.rngs[i] for i in sched.axes_of(AxisType.WEAK, reduce=False)), key=lambda r:-int(r.vmax))
+    alone = len([r for r in sched.rngs if r.axis_type is AxisType.WEAK]) == 1
+    for rng in parallel:
       T, P = int(rng.vmax)+1, min(int(rng.vmax)+1, workers)
       if P < 2: break
-      if T % P: rng = sched.apply_opt(Opt(OptOps.PADTO, sched.rngs.index(rng), P))
-      sched.apply_opt(Opt(OptOps.SPLIT, sched.rngs.index(rng), (P, AxisType.GLOBAL)))
+      deal_runs(sched, rng, P, block_size(T, P, block) if alone else 1)
       workers //= P
     for rng in [r for r in sched.rngs if r.axis_type is AxisType.WEAK]:
       sched.apply_opt(Opt(OptOps.SPLIT, sched.rngs.index(rng), (0, AxisType.LOOP)))
@@ -171,16 +215,24 @@ def broadcast_mode(v:UOp, axes) -> str|None:
   try: return read_mode(v, axes)
   except KernelOptError: return None
 
-def place_elw(x:UOp) -> UOp|None:
-  """An FPU ELW op: ADD/SUB/MUL of two float tiles read from memory. The operand with every lane goes to SrcA; the other
-  is read by SrcB, broadcast if it has fewer lanes (SrcB is the only port that broadcasts: a - b with a broadcast is
-  -(b - a), the negation an SFPU epilogue on the Dst result)."""
+def elw_operands(x:UOp):
+  """(a, b, swap, axes, mode) if `x` may run as an FPU ELW op: ADD/SUB/MUL of two float tiles read from memory. The operand with
+  every lane goes to SrcA; the other is read by SrcB, broadcast if it has fewer lanes (SrcB is the only port that broadcasts: a - b
+  with a broadcast is -(b - a), the negation an SFPU epilogue on the Dst result). None if it can't."""
   if x.op not in (Ops.ADD, Ops.SUB, Ops.MUL) or x.dtype not in FLOATS: return None
   a, b = x.src
   if not (is_read(a) and is_read(b)): return None
-  if (swap:=len(layout(a)) < len(layout(b))): a, b = b, a
-  axes = layout(a)
-  if (mode:=read_mode(b, axes)) is None: return None
+  try:
+    if (swap:=len(layout(a)) < len(layout(b))): a, b = b, a
+    axes = layout(a)
+    if (mode:=read_mode(b, axes)) is None: return None
+  except KernelOptError: return None
+  return a, b, swap, axes, mode
+
+def place_elw(x:UOp) -> UOp|None:
+  """`x` as an FPU ELW op (see `elw_operands`), or None."""
+  if (ops:=elw_operands(x)) is None: return None
+  a, b, swap, axes, mode = ops
   out = stage(x.replace(src=(source(a,"srca",axes,x.key),source(b,"srcb",layout(b),x.key,mode))), "elw", axes)
   return -out if swap and x.op is Ops.SUB else out
 
@@ -205,20 +257,29 @@ def value_lanes(v:UOp) -> tuple[UOp, ...]:
   reads = [x for x in leaves(v) if x.op is Ops.INDEX]
   return max((layout(x) for x in reads), key=len, default=())
 
-def place(v:UOp, axes:tuple[UOp, ...]) -> UOp:
-  """Place a value that ends in Dst with lanes `axes`. A binary op on two memory tiles feeding a store or a reduction is an FPU
-  ELW op; everything else is one fused SFPU program over fp32 Dst values (its leaves: tiles unpacked to Dst and FPU reductions).
-  So an add or mul that feeds an SFPU op (a decomposed transcendental's polynomial, an epilogue) stays in that SFPU program,
-  never rounded to TF32 on the FPU."""
-  if (elw:=place_elw(v)) is not None: return elw if is_stage(elw) else stage(elw, "sfpu", axes)
-  # a broadcast operand reaches Dst through SrcB: MOVB2D broadcasts a row to 8 rows and/or column 0 across a row
-  if v.op is Ops.REDUCE: return place_reduce(v)
+DST_ENGINES = ("elw", "pool", "movb2d", "mova2d", "sfpu", "dst")
+
+def in_dst(x:UOp) -> bool: return is_stage(x) and x.src[0].arg.engine in DST_ENGINES
+
+def place(v:UOp, axes:tuple[UOp, ...], plan) -> UOp:
+  """Place a value that ends in Dst with lanes `axes`, as `plan` (`placement.Plan`) says: each node of `plan.fpu` is an FPU ELW op,
+  everything else one fused SFPU program over fp32 Dst values. Its leaves: tiles unpacked to Dst, FPU results (ELW ops,
+  reductions, broadcasts moved into Dst) the SFPU reads after them on trisc1."""
+  if v in plan.fpu and (elw:=place_elw(v)) is not None: return elw if is_stage(elw) else stage(elw, "sfpu", axes)
+  if v.op is Ops.REDUCE: return place_reduce(v, plan)
+  # FPU nodes inside the program: their Dst results are leaves of the SFPU program
+  inner = {u:e for u in v.toposort(gate=lambda n:n.op not in (Ops.INDEX, Ops.REDUCE)) if u is not v and u in plan.fpu and (e:=place_elw(u)) is not None}
+  if inner: v = replace_leaves(v, inner)
   subs = {}
   for x in leaves(v):
+    if in_dst(x):
+      if x.src[1:] != axes: raise KernelOptError("TT SFPU operand needs a Dst broadcast")
+      subs[x] = x
+      continue
     if x.op is Ops.REDUCE:
       # a reduction with fewer lanes than the program (softmax's x - max) is broadcast like a tile read: its Dst row goes to L1
       # and comes back through SrcB
-      subs[x] = r if layout(r:=place_reduce(x)) == axes or (mode:=read_mode(r, axes)) is None else \
+      subs[x] = r if layout(r:=place_reduce(x, plan)) == axes or (mode:=read_mode(r, axes)) is None else \
         stage(source(r, "srcb", layout(r), x.key, mode), "movb2d", axes)
     elif layout(x) == axes: subs[x] = source(x, "dst", axes)
     elif x.dtype in FLOATS and (mode:=read_mode(x, axes)): subs[x] = stage(source(x, "srcb", layout(x), x.key, mode), "movb2d", axes)
@@ -240,7 +301,7 @@ def is_contraction(v:UOp, rngs:tuple[UOp, ...]) -> bool:
       if ra & red and rb & red and (ra - red) != (rb - red): return True
   return False
 
-def place_reduce(red:UOp) -> UOp:
+def place_reduce(red:UOp, plan) -> UOp:
   """A row or column reduction of a tile on the FPU: GAPOOL (sum) / GMPOOL (max) of SrcA by a ones row in SrcB, accumulated in
   Dst across the reduce loops. Reducing the tile's columns (its stride-1 lane) reads it transposed, so both leave a row in Dst.
   Padded lanes are the reduction's identity, filled by the unpacker (a masked unpack)."""
@@ -255,7 +316,7 @@ def place_reduce(red:UOp) -> UOp:
     # the FPU reduces the loops and the tile's rows, leaving one Dst row; the SFPU reduces that row's lanes
     col = (layout(v) if is_read(v) else value_lanes(v))[-1]
     if col not in lane: raise KernelOptError("TT reduction over lanes its operand doesn't have")
-    rows = place_reduce(red.replace(src=(red.src[0], *(r for r in rngs if r is not col))))
+    rows = place_reduce(red.replace(src=(red.src[0], *(r for r in rngs if r is not col))), plan)
     return stage(red.replace(src=(rows, col)), "sfpu", ())
   if len(lane) > 2: raise KernelOptError("TT reduction over more than two tile lanes")
   if is_read(v):
@@ -263,11 +324,16 @@ def place_reduce(red:UOp) -> UOp:
     mem = stage(read_whole_tiles(v), "read", axes)
   else:
     axes = value_lanes(v)
-    mem = stage(place(replace_leaves(v, {x:read_whole_tiles(x) for x in leaves(v) if is_read(x)}), axes), "pack", axes)
+    whole = {x:read_whole_tiles(x) for x in leaves(v) if is_read(x)}
+    mem = stage(place(replace_leaves(v, whole), axes, plan.substitute(whole, replace_leaves)), "pack", axes)
   if not lane or lane[0] not in axes: raise KernelOptError("TT reduction over a lane its operand doesn't have")
   rl = lane[0]
   out = tuple(a for a in axes if a is not rl)
-  a = stage(mem if mask is None else mask.where(mem, mem.const_like(ident)), "srca", axes, red.key, transpose=rl is axes[-1])
+  # GAPOOL/GMPOOL read all 16 rows of a SrcA face: a tile smaller than a face is unpacked into a bank filled with the
+  # identity first (the masked unpack, with an always-true mask), never onto whatever the bank held before
+  if mask is None and prod(int(r.vmax)+1 for r in axes) < 256: mask = UOp.const(True, dtypes.bool)
+  a = stage(mem if mask is None else UOp(Ops.WHERE, (mask, mem, mem.const_like(ident))), "srca", axes, red.key,
+            transpose=rl is axes[-1])
   ones = stage(stage(red.const_like(1.0), "read", (rl,)), "srcb", (rl,), red.key)
   return stage(red.replace(src=(a*ones, *rngs)), "pool", out)
 
@@ -277,23 +343,36 @@ def read_whole_tiles(idx:UOp) -> UOp:
   keep = [c for c in off.get_valid().split_uop(Ops.AND) if not any(r.axis_type is AxisType.UPCAST for r in c.ranges)]
   return idx.replace(src=(idx.src[0], off.get_idx().valid(functools.reduce(operator.and_, keep)) if keep else off.get_idx(), *idx.src[2:]))
 
-def pack_store(idx,v):
+def same_phase(a:UOp, b:UOp, axes) -> bool:
+  """Whether two tile transfers start at the same offset within a 64-byte granule, at every tile."""
+  def off(x): return x.src[1].get_idx().substitute({r:r.const_like(0) for r in axes}) * x.dtype.itemsize
+  d = ((off(a) - off(b)) % 64).simplify()
+  return d.op is Ops.CONST and d.arg == 0
+
+def pack_store(ctx, idx, v):
+  plan = ctx
   axes = storage_lanes(idx)
   if v.dtype in dtypes.weaks: v = v.ccast(idx.dtype)
   # data movement: a tile read in the output's lane order is written back from its L1 slot, no compute; any other read of the
   # same datum size is gathered into the slot run by run
   if is_read(v) and v.dtype.itemsize == idx.dtype.itemsize:
-    if contiguous(v, axes): return idx.store(stage(v, "read", axes))
-    # a broadcast (expand) goes through SrcB like any broadcast operand, a transpose through SrcA; anything else is gathered
-    if not (v.dtype in FLOATS and (set(v.ranges) & set(axes) != set(axes) and broadcast_mode(v, axes) or transposed(v, axes))):
-      return idx.store(v.stage(*axes, arg=TileStage(None, AddrSpace.LOCAL, engine="read", bcast="gather")).index(*axes))
-  v = place(v, axes)
+    # the engine writes a slot from where its read landed: the read's 64-byte phase must be the write's. Otherwise the TRISCs copy
+    # the tile, unpacking it at its phase (a slice at an element offset)
+    if contiguous(v, axes) and same_phase(v, idx, axes): return idx.store(stage(v, "read", axes))
+    # a broadcast (expand) goes through SrcB like any broadcast operand, a transpose through SrcA; anything else is a gather, which
+    # the stream engine can't walk yet (DESIGN.md "Gathers")
+    if not (contiguous(v, axes) or v.dtype in FLOATS and (set(v.ranges) & set(axes) != set(axes) and broadcast_mode(v, axes) or transposed(v, axes))):
+      raise KernelOptError("TT gather: tile datums from more than one contiguous run need a gather stream (firmware)")
+  v = place(v, axes, plan)
   # a staged block is row-major over its lanes: the stored tile must be too (a row in Dst can't be packed as a column)
   if v.src[1:] != axes or any(lane_stride(idx, r) != lane_stride(v, r) for r in axes): raise KernelOptError("TT pack needs tile transpose")
   return idx.store(stage(v,"pack",axes))
 
 pm_output = PatternMatcher([(UPat(Ops.INDEX, name="idx").store(UPat.var("v")), pack_store)])
 
-def stage_tiles(sink):
+def stage_tiles(sink, plan=None):
+  """Step 4: place every value (`placement.choose` picks the plan by cost unless one is given) and stage the moves between spaces."""
+  from tinygrad.renderer.tt.placement import choose
   sink = graph_rewrite(sink, pm_sub, name="TT subtract")
-  return graph_rewrite(sink, pm_output, walk=True, name="TT engine placement")
+  if plan is None: plan = choose(sink)
+  return graph_rewrite(sink, pm_output, ctx=plan, walk=True, name="TT engine placement")

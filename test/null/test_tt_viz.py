@@ -1,27 +1,15 @@
-import unittest, struct, io, contextlib, sys, pathlib
+import unittest, struct, io, contextlib, pathlib, re
 from types import SimpleNamespace
-from tinygrad.uop.ops import UOp, Ops, AxisType, KernelInfo
-from tinygrad.dtype import dtypes
-from tinygrad.helpers import Target, Context, ansistrip
+from tinygrad.helpers import Target, ansistrip
 from tinygrad.device import ProfileProgramEvent
 from tinygrad.renderer.tt import TTRenderer, TTCompiler, pack_program, PROG_HDR
 from tinygrad.renderer.tt import disasm
 from tinygrad.runtime.autogen.tt import rv32, tensix, cfg, hw
 from tinygrad.runtime.support import tt_counters as ttc
 
-# a lowered `(x + 1).exp2()` elementwise program (256 f32), assembled by the TT lowering before its rewrite: the disassembler
+# a lowered `(x + 1).exp2()` elementwise program (256x256 f32: 256 tiles on 138 cores), stream stubs and TRISC code: the disassembler
 # and viz tests only need a real program, not the lowering that produced it
 TT_PROGRAM = (pathlib.Path(__file__).parent / "fixtures" / "tt_elementwise_exp2.bin").read_bytes()
-NEEDS_LOWERING = "TT kernel lowering removed pending rewrite"
-
-def compile_tt(sink:UOp) -> bytes:
-  ren = TTRenderer(Target("TT"))
-  return ren.asm(UOp(Ops.PROGRAM), UOp(Ops.LINEAR, src=tuple(ren.linearize(sink))))
-
-def elementwise(fxn, dtype=dtypes.float32, n=256, nin=1):
-  r = UOp.range(n, 0, AxisType.UPCAST, dtype=dtypes.int32)
-  out, *ins = (UOp.param(i, dtype, n) for i in range(1 + nin))
-  return out.index(r).store(fxn(*[x.index(r).load() for x in ins])).end(r).sink()
 
 class TestTTDisasm(unittest.TestCase):
   @classmethod
@@ -34,11 +22,6 @@ class TestTTDisasm(unittest.TestCase):
     with contextlib.redirect_stdout(out:=io.StringIO()): TTCompiler().disassemble(self.lib)
     self.assertEqual(out.getvalue().strip(), self.text)
 
-  @unittest.skip(NEEDS_LOWERING)
-  def test_debug5_prints(self):
-    with Context(DEBUG=5), contextlib.redirect_stdout(out:=io.StringIO()): compile_tt(elementwise(lambda x: x + x))
-    self.assertIn("# TT program:", out.getvalue())
-
   def test_header_and_roles(self):
     p = disasm.decode_program(self.lib)
     self.assertEqual(list(p.roles), list(disasm.ROLES))
@@ -49,30 +32,34 @@ class TestTTDisasm(unittest.TestCase):
     for role in disasm.ROLES: self.assertIn(f"\n{role}:  # offset", self.text)
     # each role ends with the firmware return, without the padding after it
     for v in p.insns.values(): self.assertEqual(tuple(i.word for i in v[-3:]), disasm.RET_WORDS)
-    self.assertEqual(self.text.count("# RET\n") + self.text.endswith("# RET"), 5)
+    # and a stream stub returns before its table too
+    self.assertEqual(self.text.count("# RET\n") + self.text.endswith("# RET"), 7)
 
   def test_abi_names(self):
-    for reg in ("gp", "tp", "s0", "a0", "zero", "s1"): self.assertRegex(self.text, rf"\b{reg}\b")
+    for reg in ("gp", "tp", "a0", "a1", "s1"): self.assertRegex(self.text, rf"\b{reg}\b")
     self.assertNotRegex(self.text, r"\bx\d+\b")
     self.assertIn("gp = CTRL_BASE+0x800", self.text)
     self.assertIn("= 0xffe40000 (INSTRN_BUF)", self.text)
 
   def test_kapi(self):
-    for name in ("KAPI_NOC_INIT", "KAPI_DMA", "KAPI_DMA_WAIT"): self.assertRegex(self.text, rf"call {getattr(hw, name):#x} +# {name}\b")
+    # BRISC / NCRISC are a stub calling the stream engine, then the table it walks
+    self.assertEqual(len(re.findall(rf"call {hw.KAPI_STREAMS:#x} +# KAPI_STREAMS\b", self.text)), 2)
+    self.assertRegex(self.text, r"\.word 0x\w+ +# stream 0 S_FLAGS \(read, arg 1\)")
+    self.assertRegex(self.text, r"\.word 0x\w+ +# stream 1 S_FLAGS \(write, arg 0\)")
+    self.assertRegex(self.text, r"# stream 0 S_COUNT\[3\]")
 
   def test_ctrl_rings_and_mmio(self):
-    self.assertRegex(self.text, r"lw \w+, -0x7fc\(gp\) +# ctrl\+0x4 \(ring0\.rd_ptr\)")
-    self.assertRegex(self.text, r"sw \w+, -0x800\(gp\) +# ctrl\+0x0 \(ring0\.wr_ptr\)")
+    self.assertRegex(self.text, r"lw \w+, -0x800\(gp\) +# ctrl\+0x0 \(cb0\.full\)")
+    self.assertRegex(self.text, r"sw \w+, -0x7e0\(gp\) +# ctrl\+0x20 \(cb0\.freed\)")
     self.assertIn("PC_BUF+4 (drain)", self.text)
-    self.assertRegex(self.text, r"# MOP_CFG\[7\] = PACR addr_mod=1, last=1")
     self.assertRegex(self.text, r"sw \w+, 0\(tp\) +# push INSTRN_BUF: SETDMAREG half_reg=8 \| runtime fields from \w+")
 
   def test_tensix_inline(self):
     p = disasm.decode_program(self.lib)
     self.assertFalse(any(i.kind == "tensix" for r in ("brisc", "ncrisc") for i in p.insns[r]))
     for r in ("trisc0", "trisc1", "trisc2"): self.assertTrue(any(i.kind == "tensix" for i in p.insns[r]))
-    self.assertRegex(self.text, r"SEMWAIT stall=SYNC\|UNPACK, sems=SEM_UNP_FREE, cond=STALL_ON_MAX +# stall SYNC\|UNPACK while SEM_UNP_FREE is full")
-    self.assertIn("SEMPOST sems=SEM_MATH_PACK", self.text)
+    self.assertRegex(self.text, r"SEMWAIT stall=SYNC\|UNPACK, sems=sem0, cond=STALL_ON_MAX +# stall SYNC\|UNPACK while sem0 is full")
+    self.assertIn("SEMPOST sems=sem1", self.text)
     self.assertRegex(self.text, r"STALLWAIT stall=\w+, wait=\w+ +# stall \w+ until \w+")
     self.assertRegex(self.text, r"SFPLOAD (lreg=(L\d), )?format=(\w+)(, addr=(0x\w+|\d))? +# (L\d) <- Dst\[0x\w+\] as \3")
     self.assertRegex(self.text, r"SFPSTORE .*# Dst\[0x\w+\] as INT32 <- L\d")
@@ -169,20 +156,6 @@ class TestTTVizAsm(unittest.TestCase):
     self.assertEqual(tok[0], {"st": "call", "keys": ["call"], "kind": 0})
     self.assertTrue(tok[-1]["st"].startswith("# KAPI_"))
 
-  @unittest.skip(NEEDS_LOWERING)
-  def test_viz_render_asm_from_trace(self):
-    sys.path.insert(0, str(pathlib.Path(__file__).parent))
-    from test_viz import save_viz
-    from tinygrad.codegen import do_to_program
-    from tinygrad.viz.serve import get_render
-    with save_viz() as viz:
-      prg = do_to_program(elementwise(lambda x: (x + 1).exp2(), n=64).replace(arg=KernelInfo("tt_viz_exp2")), TTRenderer(Target("TT")))
-    kern = next(c for c in viz.list_items() if ansistrip(c["name"]) == "tt_viz_exp2")
-    step = next(s for s in kern["steps"] if s["name"] == "View Disassembly")
-    ret = get_render(viz.data, step["query"])
-    self.assertEqual(ret["src"], disasm.viz_asm(prg.src[3].arg)["src"])
-    self.assertIn("blocks", ret["data"])
-    self.assertTrue(any(m["label"] == "ctrl_bytes" for g in ret["metadata"] for m in g))
 
 def synthetic_pmc(n_cores=3, kern=7, us=10.0, name="E_4_16") -> ttc.ProfileTTPMCEvent:
   cores = tuple(ttc.launch_cores(n_cores, 10))
@@ -287,7 +260,7 @@ class TestTTDiagnostics(unittest.TestCase):
            (cp, CP_RING + 4 * 8 * 4 + 8): 192}
     for w in (w0, w1, w2): mem[(w, STEP_EPOCH)] = 0x6
     mem[(w0, CTRL_BASE)], mem[(w0, CTRL_BASE + 4)] = 0x400, 0x200
-    mem[(w0, "dbg", 2 * RISC_PC_SIG["trisc1"] + 1)] = 0x2000 + 0x254 - 64
+    mem[(w0, "dbg", 2 * RISC_PC_SIG["trisc1"] + 1)] = 0x4000 + 0x254 - 64
     mem[(w0, "dbg", PCBUF_SIG["trisc2"])] = 0x0100
     for w in (w0, w1, w2): mem[(w, "dbg", 2 * RISC_PC_SIG["brisc"] + 1)] = 0x470
     card = FakeCard(mem)
@@ -300,15 +273,15 @@ class TestTTDiagnostics(unittest.TestCase):
     self.assertEqual((q["wptr"], q["rptr"], q["entry"]), (5, 3, (0x10000000_00000c80, 192)))
     self.assertIsNone(self.state["queues"]["DMA"]["entry"])
     w = self.state["workers"][(1, 2)]
-    self.assertEqual(w["pcs"]["trisc1"], 0x2214)
+    self.assertEqual(w["pcs"]["trisc1"], 0x4214)
     self.assertEqual(w["pcbuf"]["trisc2"], (1, 0))
     self.assertEqual(w["ctrl"][:2], [0x400, 0x200])
 
   def test_format(self):
     from tinygrad.runtime.ops_tt import format_state, where_pc
     self.assertEqual(where_pc(0x470), "fw+0x470")
-    self.assertEqual(where_pc(0x2214), "slot0 prog+0x0254") # the offset DEBUG=5 and VIZ print
-    self.assertEqual(where_pc(0x12000), "slot1 prog+0x0040")
+    self.assertEqual(where_pc(0x4214), "slot0 prog+0x0254") # the offset DEBUG=5 and VIZ print
+    self.assertEqual(where_pc(0x6000), "slot1 prog+0x0040")
     text = format_state(self.state)
     self.assertIn("CP  core (16, 10): wptr 5 rptr 3 ready 1 work_done 0  2 command buffers pending, on cmdbuf 0x1000000000000c80 (192 bytes)", text)
     self.assertIn("DMA core (16, 11): wptr 0 rptr 0 ready 1  idle", text)
@@ -317,7 +290,7 @@ class TestTTDiagnostics(unittest.TestCase):
     self.assertRegex(text, r"2 x \[\(1, 3\), \(2, 2\)\]")
     self.assertIn("trisc1 slot0 prog+0x0254", text)
     self.assertIn("pc buffer waiting trisc2: 1 SEMPOST 0 SEMGET", text)
-    self.assertIn("ctrl ring0.wr=0x400 ring0.rd=0x200", text)
+    self.assertIn("ctrl cb0.full=0x400 +0x4=0x200", text)
 
   def test_hang_report(self):
     from tinygrad.runtime.ops_tt import TTDevice, KMDIface, format_state

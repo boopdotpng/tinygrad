@@ -113,12 +113,10 @@ def _load_consts(x:UOp) -> UOp|None:
   nsrc = tuple(s if (i not in real or i in keep) else _mov_imm(s) for i, s in enumerate(all_srcs))
   return x.replace(src=(x.body,) + nsrc) if nsrc != all_srcs else None
 
-def _isel_special(grid_2d:bool, s:UOp) -> UOp:
-  # the core's identity, written to low L1 at boot (hw.h): one LW of its slot
-  if s.arg in ("core.id", "core.x", "core.y"): addr = {"core.id":hw.CORE_ID, "core.x":hw.CORE_X, "core.y":hw.CORE_Y}[s.arg]
-  elif s.arg == "gidx0": addr = hw.CORE_X if grid_2d else hw.CORE_ID
-  elif s.arg == "gidx1": addr = hw.CORE_Y
-  else: raise NotImplementedError(f"unsupported TT SPECIAL {s.arg}")
+def _isel_special(s:UOp) -> UOp:
+  # the core's identity, written to low L1 at boot (hw.h): one LW of its slot. gidx0 / gidx1 alias them (CUDA-style launch dims)
+  addr = {"core.id":hw.CORE_ID, "core.x":hw.CORE_X, "core.y":hw.CORE_Y, "gidx0":hw.CORE_ID, "gidx1":hw.CORE_Y}.get(s.arg)
+  if addr is None: raise NotImplementedError(f"unsupported TT SPECIAL {s.arg}")
   return UOp.ins(RVOps.LW_ABS, (_cc(addr),), dtypes.int32)
 
 _INTS = dtypes.ints + (dtypes.weakint,)
@@ -136,7 +134,7 @@ def _dt(a:UOp) -> DType: return dtypes.int32 if a.dtype in dtypes.weaks else a.d
 _RV32_ISEL = PatternMatcher([
   (UPat(Ops.GETADDR, src=(UPat(Ops.BUFFER, name="buf"),)), lambda buf: UOp.ins(RVOps.LI, (_cc(buf.arg.slot),), dtypes.int32)
    if buf.addrspace is AddrSpace.LOCAL else None),
-  (UPat(Ops.SPECIAL, name="s"), lambda ctx, s: _isel_special(ctx, s)),
+  (UPat(Ops.SPECIAL, name="s"), _isel_special),
   # runtime scalar (Variable) args: kernargs[slot] is a little-endian u64 at s0 + 8*slot, the low word holds the 32-bit value
   (UPat(Ops.PARAM, name="p"), lambda p: UOp.ins(RVOps.LW, (S0, _cc(8 * p.arg.slot)), _dt(p))
    if p.addrspace is AddrSpace.ALU and p.dtype.itemsize <= 4 else None),
@@ -304,8 +302,8 @@ class RV32Renderer(ISARenderer):
     # x0 always holds 0: define its register at entry for the allocator (branches lowered later compare against it; no code is emitted)
     return [ZERO] + lower_config(lst)
 
-  def lower_role(self, sink:UOp, grid_2d:bool) -> list[UOp]:
-    selected = graph_rewrite(sink, self.isel_matcher, ctx=grid_2d, name="rv32 isel", bottom_up=True)
+  def lower_role(self, sink:UOp) -> list[UOp]:
+    selected = graph_rewrite(sink, self.isel_matcher, name="rv32 isel", bottom_up=True)
     return [u for u in self.linearize(selected) if u.op is Ops.CALL]
 
   def encode_uops(self, uops:list[UOp]) -> list[int]:
@@ -377,7 +375,7 @@ class RV32Renderer(ISARenderer):
         else: words.append(int(fn(rs1=rs1, rs2=rs2, imm=off)))
     return words
 
-def compile_rv32(sink:UOp, grid_2d:bool=False) -> list[int]:
+def compile_rv32(sink:UOp) -> list[int]:
   """Lower one role's UOp sink through isel -> linearize -> LinearScanRegallocContext -> RV32+Tensix machine words."""
   ren = RV32Renderer(Target("TT"))
-  return ren.encode_uops(ren.lower_role(sink, grid_2d))
+  return ren.encode_uops(ren.lower_role(sink))

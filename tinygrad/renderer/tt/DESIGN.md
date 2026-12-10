@@ -58,9 +58,9 @@ Operand reads: whole tile · transposed tile · row broadcast · column broadcas
 7. **Sync.** A PM over cross-role edges inserts `WAIT`/`SIGNAL` (below). No lifetime tables, no hand ordering.
 8. **Verify.** Compile-time checks are invariants only: L1 / Dst / semaphores fit, and SrcA/SrcB unpacks have one FPU reader each, in
    the FPU's order (`ops.verify_src_fifos`); `KernelOptError` otherwise. Values, sync and deadlock are checked by running the
-   kernel, on a card or in ttsim (bit-exact with silicon, and it stops at undefined behaviour such as a missing stall), as tinygrad
-   checks AMD code on hardware and MOCKGPU. No third model of the machine: the roles are fixed programs on single-producer,
-   single-consumer channels, so a kernel that deadlocks does so on every run, and one run of each loop shape finds it.
+   kernel on a card (a hang is detected and recovered, `TT_TIMEOUT_MS`). No model of the machine: the roles are fixed programs on
+   single-producer, single-consumer channels, so a kernel that deadlocks does so on every run, and one run of each loop shape
+   finds it. Timing hazards (a missing stall) show as intermittent wrong values: rerun before trusting a removed stall.
 9. **Isel.** Per-role PatternMatchers, TT op → RV32 / Tensix (`rv32.py`, `sfpu.py`, `dst.py`, `isa.py`, `tiles.py`),
    roughly 1:1. Tile addresses via `TileLayout.view_coords_to_phys` (tile base + lane offset). Isel decides nothing.
 
@@ -450,7 +450,7 @@ simplest kernel, then widen coverage; never finish one step for every op before 
   opts; each core runs the same role programs with its core id substituted for those ranges, and multicast falls out
   of step 3 (an address that doesn't use a `GLOBAL` axis). Single core is merely the grid of size 1. Every kernel
   goes through the multi-core path from the first commit.
-- Rough order of coverage (each one in ttsim or on hardware): elementwise FPU and SFPU maps on the full
+- Rough order of coverage (each one on hardware): elementwise FPU and SFPU maps on the full
   grid → row/col reductions incl. split reductions (softmax, RMSNorm, partial tiles) → matmul via `OptOps.TC`,
   transposed B, prologue/epilogue, K slabs with ≥ 2-deep CBs → data movement (gather, pad, flatten, im2col/col2im,
   convs) and tile transpose → the rest of `test_ops`. Then cost model + BEAM on hardware for speed.

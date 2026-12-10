@@ -277,7 +277,7 @@ def insert_sync(sink):
 def verify_src_fifos(sink):
   """SrcA/SrcB are FIFOs the FPU drains (DESIGN.md "Hardware facts"): each SrcA/SrcB unpack has exactly one FPU reader, and trisc0
   unpacks each port in the order trisc1's FPU consumes it. Either broken is a hang on the card (`x**3`), so it is a compile error
-  here. Deadlock and channel balance are checked by running the kernel, on a card or in ttsim: the roles are fixed programs on
+  here. Deadlock and channel balance are checked by running the kernel on a card: the roles are fixed programs on
   single-producer, single-consumer channels, so a kernel that deadlocks does so on every run."""
   readers = Counter(p for x in sink.toposort() if (i:=tile_ins(x)) is not None and i.op is TTOps.FPU
                     for arg in x.src_without_body for p in tile_operands(arg))

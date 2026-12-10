@@ -41,7 +41,7 @@ None in test_ops. A hang fails in 2 s and the cores reboot; `smi.py -r` if a car
 
 ## Deviations from DESIGN.md still open
 - CB depth fixed at 2; one NoC request per tile (no coalescing).
-- No ttsim path yet: sync, deadlock and values are only checked on a card.
+- Sync, deadlock and values are checked only on a card (no simulator, by choice).
 - Reductions over a small output run on few cores (no split-K / split_reduceop tuning).
 
 ## Next steps
@@ -49,4 +49,4 @@ None in test_ops. A hang fails in 2 s and the cores reboot; `smi.py -r` if a car
 2. Masked gathers (padding: fill the gated datums), per-datum gathers past 64 runs (pooling, flip, diagonal).
 3. Integer reductions and broadcasts on the SFPU path; prod reductions; reductions split across cores.
 4. Exact fp32 data movement for expand/transpose (gather or unpack-to-Dst instead of Src registers).
-5. A ttsim path (like MOCKGPU); CB depth from the cost model; NoC coalescing across tiles.
+5. CB depth from the cost model; NoC coalescing across tiles.

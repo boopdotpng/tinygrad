@@ -1,5 +1,5 @@
 """Select tile instructions from staged UOps and assign their issuing RISCs."""
-import functools, operator
+import functools, itertools, operator
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from tinygrad.codegen.opt import KernelOptError
@@ -20,6 +20,7 @@ class TileInstruction:
   consumer: bytes = b""   # a SrcA/SrcB UNPACK feeds exactly one FPU op (`TileStage.consumer`)
   bcast: str = ""         # a SrcB UNPACK's broadcast: "", "row", "col" (a row vector transposed into column 0), "scalar"
   transpose: bool = False # a SrcA UNPACK transposes the tile
+  runs: tuple[tuple[int, int], ...] = ()  # a gather READ: (first datum in the slot, datums) of each contiguous source run
 
 issuers = {TTOps.READ:"ncrisc", TTOps.MCAST:"ncrisc", TTOps.WRITE:"brisc", TTOps.UNPACK:"trisc0",
            TTOps.FPU:"trisc1", TTOps.SFPU:"trisc1", TTOps.PACK:"trisc2"}
@@ -32,13 +33,32 @@ def tile_address(idx, axes):
   clauses = tuple(offset.get_valid().split_uop(Ops.AND)) if offset.op is Ops.WHERE else ()
   if any(r in axes for c in clauses for r in c.ranges): raise KernelOptError("TT masked partial-tile transfer")
   gate = functools.reduce(operator.and_, clauses) if clauses else UOp.const(True, dtypes.bool)
+  if not contiguous(idx, axes): raise KernelOptError("TT transfer needs contiguous tile lanes")
   base = offset.get_idx().substitute({r:r.const_like(0) for r in axes}).simplify()
+  return idx.src[0], (base*idx.dtype.itemsize).simplify(), gate
+
+def contiguous(idx, axes) -> bool:
+  """Whether the tile `idx` reads over `axes` (row-major) is one contiguous run of its buffer."""
+  off = idx.src[1].get_idx()
+  base = off.substitute({r:r.const_like(0) for r in axes}).simplify()
   lane = base.const_like(0)
   for r in axes: lane = lane * (int(r.vmax)+1) + r
-  linear = (base+lane).simplify()
-  if Counter(linear.split_uop(Ops.ADD)) != Counter(offset.get_idx().simplify().split_uop(Ops.ADD)):
-    raise KernelOptError("TT transfer needs contiguous tile lanes")
-  return idx.src[0], (base*idx.dtype.itemsize).simplify(), gate
+  return Counter((base+lane).simplify().split_uop(Ops.ADD)) == Counter(off.simplify().split_uop(Ops.ADD))
+
+GATHER_MAX_RUNS = 64  # a tile gathered from more runs than this is a transpose, not data movement: a named error
+
+def gather_runs(idx, axes) -> tuple[tuple[tuple[int, int], ...], tuple[UOp, ...]]:
+  """A tile whose datums aren't one contiguous run of its source (a slice off the tile grid, a flatten across tiles): the source
+  offset of every datum, in the slot's row-major order, split into runs of consecutive datums. One transfer per run."""
+  off = idx.src[1].get_idx()
+  coords = list(itertools.product(*(range(int(r.vmax)+1) for r in axes)))
+  addrs = [off.substitute({r:r.const_like(c) for r,c in zip(axes, cs)}).simplify() for cs in coords]
+  runs: list[list] = []
+  for i,a in enumerate(addrs):
+    if runs and (d:=(a - runs[-1][2]).simplify()).op is Ops.CONST and d.arg == runs[-1][1]: runs[-1][1] += 1
+    else: runs.append([i, 1, a])
+  if len(runs) > GATHER_MAX_RUNS: raise KernelOptError(f"TT gather of {len(runs)} runs per tile")
+  return tuple((d,n) for d,n,_ in runs), tuple((a*idx.dtype.itemsize).simplify() for *_,a in runs)
 
 def const_arg(u:UOp):
   """The value of a constant (a concrete-dtype constant is a CAST of a weak CONST), else None."""
@@ -51,6 +71,11 @@ def select_stage(idx, st):
   shape = tuple(int(r.vmax)+1 for r in axes)
   mode, end = st.arg.engine, ()
   if mode == "read" and const_arg(value) is not None: op, args = TTOps.READ, (value,)   # a constant tile: the reader fills its slot
+  elif mode == "read" and st.arg.bcast == "gather":
+    if value.src[0].op is not Ops.PARAM: raise KernelOptError("TT tile address needs PARAM")
+    if value.src[1].op is Ops.WHERE: raise KernelOptError("TT masked gather")
+    runs, offs = gather_runs(value, axes)
+    return UOp.ins(TileInstruction(TTOps.READ, shape, "gather", runs=runs), (value.src[0], *offs), idx.dtype)
   elif mode == "read": op, args = TTOps.READ, tile_address(value, axes)
   elif mode in ("srca","srcb","dst"): op, args = TTOps.UNPACK, (value, *axes)   # its lanes, row-major: a masked unpack reads them
   elif mode == "elw":
@@ -128,7 +153,8 @@ def code(x):
 def tile_gate(x) -> UOp:
   """The tile-level valid of the step a tile op belongs to: READ/WRITE carry it, the rest inherit it from their operands."""
   ins = tile_ins(x)
-  if ins.op is TTOps.READ: return x.src_without_body[2] if len(x.src_without_body) > 2 else UOp.const(True, dtypes.bool)  # a fill has no gate
+  if ins.op is TTOps.READ and ins.mode == "read": return x.src_without_body[2] if len(x.src_without_body) > 2 else UOp.const(True, dtypes.bool)
+  if ins.op is TTOps.READ: return UOp.const(True, dtypes.bool)  # a fill or a gather (no tile-level gate) runs every step
   if ins.op is TTOps.WRITE: return x.src_without_body[2]
   gates = dedup(tile_gate(p) for arg in x.src_without_body for p in tile_operands(arg))
   return functools.reduce(operator.and_, gates) if gates else UOp.const(True, dtypes.bool)

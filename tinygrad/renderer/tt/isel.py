@@ -42,6 +42,7 @@ class Resources:
   loops: dict[UOp, tuple[UOp, ...]] = field(default_factory=dict)
   dst_rows: int = 0
   ctrl_bytes: int = 0
+  scratch: int = 0          # L1 the gathers stage their source granules in
 
 def tile_bytes(x:UOp, dtype) -> int: return round_up(prod(tile_ins(x).shape)*dtype.itemsize, 64)
 def tile_rows(x:UOp) -> int: return round_up(ceildiv(prod(tile_ins(x).shape), 16), 8)
@@ -73,6 +74,9 @@ def allocate(sink:UOp) -> Resources:
     elif i.op in (TTOps.FPU, TTOps.SFPU) or (i.op is TTOps.UNPACK and i.mode == "dst"):
       # whole 16-row faces: ZEROACC clears Dst a face at a time
       res.dst[x], res.dst_rows = res.dst_rows, res.dst_rows+round_up(tile_rows(x), 16)
+  gathers = [x for x in sink.toposort() if (i:=tile_ins(x)) is not None and i.op is TTOps.READ and i.mode == "gather"]
+  if gathers:
+    res.scratch, l1 = l1, l1 + max(gather_cover(n*cb_dtype(x).itemsize) for x in gathers for _,n in tile_ins(x).runs)
   if l1 > L1_END: raise KernelOptError(f"TT circular buffers need {l1-L1_DATA} bytes of L1, {L1_END-L1_DATA} available")
   if res.dst_rows > DST_HALF_ROWS: raise KernelOptError(f"TT Dst values need {res.dst_rows} rows per half, {DST_HALF_ROWS} available")
   channels = dict.fromkeys(c.channel for x in sink.toposort() if isinstance(c:=code(x), ChannelInstruction))
@@ -175,7 +179,7 @@ def select_event(s:Step, x:UOp, i:UOp):
 GRANULE = 64  # NoC transfers move whole aligned 64-byte granules: a smaller read fetches the granule holding it
 
 def small_read(x:UOp) -> bool:
-  return tile_ins(x).op is TTOps.READ and const_arg(x.src_without_body[0]) is None and prod(tile_ins(x).shape)*cb_dtype(x).itemsize < GRANULE
+  return tile_ins(x).op is TTOps.READ and tile_ins(x).mode != "gather" and const_arg(x.src_without_body[0]) is None and prod(tile_ins(x).shape)*cb_dtype(x).itemsize < GRANULE
 
 def select_fill(s:Step, x:UOp):
   """A constant tile: the reader stores it into its slot."""
@@ -185,8 +189,23 @@ def select_fill(s:Step, x:UOp):
   for k in range(n): s.p(UOp.ins(RVOps.SW, (base, word, _cc(4*k), *_dep(s.p.dep)), dtypes.void))
   s.p.fence()
 
+def gather_cover(nbytes:int) -> int: return round_up(nbytes, GRANULE) + GRANULE  # the aligned granules any run of nbytes touches
+
+def select_gather(s:Step, x:UOp):
+  """Each run's aligned granules land in scratch (the NoC moves aligned granules), then the reader copies its datums into the
+  slot."""
+  i, (buf, *offs) = tile_ins(x), x.src_without_body
+  sz = cb_dtype(x).itemsize
+  if sz != 4: raise KernelOptError(f"TT gather of {cb_dtype(x)}")
+  for (d, n), off in zip(i.runs, offs):
+    off = off.substitute(s.subs)
+    s.p.kapi(hw.KAPI_DMA, off & _cc(~(GRANULE-1)), UOp.ins(RVOps.ADDI, (S0, _cc(8*buf.arg.slot)), dtypes.int32), s.res.scratch,
+             gather_cover(n*sz), 0, 0, 1)
+    s.p.kapi(hw.KAPI_L1_COPY, s.slot(x) + _cc(d*sz), _cc(s.res.scratch) + (off & _cc(GRANULE-1)), n*sz, 1, 0)
+
 def select_dma(s:Step, x:UOp):
   if tile_ins(x).op is TTOps.READ and const_arg(x.src_without_body[0]) is not None: return select_fill(s, x)
+  if tile_ins(x).mode == "gather": return select_gather(s, x)
   i, (buf, off, *_) = tile_ins(x), x.src_without_body
   write = i.op is TTOps.WRITE
   cb = tile_operands(x.src_without_body[3])[0] if write else x

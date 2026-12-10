@@ -7,7 +7,7 @@ from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
 from tinygrad.codegen.opt.postrange import Scheduler
 from tinygrad.codegen.simplify import merge_ranges, pm_flatten_range
 from tinygrad.codegen.tile import lower_tiled_params
-from tinygrad.renderer.tt.ops import const_arg
+from tinygrad.renderer.tt.ops import const_arg, contiguous
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, StageOpts, UOp, UPat, graph_rewrite, identity_element
 from tinygrad.uop.symbolic import sym
@@ -161,6 +161,10 @@ FLOATS = (dtypes.float, dtypes.half, dtypes.bfloat16)  # the formats SrcA/SrcB h
 
 def is_read(v): return v.op is Ops.INDEX and v.src[0].op is Ops.PARAM
 
+def broadcast_mode(v:UOp, axes) -> str|None:
+  try: return read_mode(v, axes)
+  except KernelOptError: return None
+
 def place_elw(x:UOp) -> UOp|None:
   """An FPU ELW op: ADD/SUB/MUL of two float tiles read from memory. The operand with every lane goes to SrcA; the other
   is read by SrcB, broadcast if it has fewer lanes (SrcB is the only port that broadcasts: a - b with a broadcast is
@@ -214,7 +218,8 @@ def place(v:UOp, axes:tuple[UOp, ...]) -> UOp:
     elif x.dtype in FLOATS and (mode:=read_mode(x, axes)): subs[x] = stage(source(x, "srcb", layout(x), x.key, mode), "movb2d", axes)
     else: raise KernelOptError(f"TT SFPU operand needs a tile {'transpose' if x.dtype in FLOATS else f'broadcast of {x.dtype}'}")
     if subs[x].src[1:] != axes: raise KernelOptError("TT SFPU operand needs a tile broadcast or transpose")
-  return stage(replace_leaves(v, subs), "sfpu", axes)
+  # a value that is one leaf (a broadcast, a reduction) is already in Dst: no SFPU program
+  return out if is_stage(out:=replace_leaves(v, subs)) else stage(out, "sfpu", axes)
 
 def is_contraction(v:UOp, rngs:tuple[UOp, ...]) -> bool:
   """A reduction of a product of two tiles that both read the reduced ranges, one of them broadcast along a range the other
@@ -266,8 +271,13 @@ def read_whole_tiles(idx:UOp) -> UOp:
 def pack_store(idx,v):
   axes = storage_lanes(idx)
   if v.dtype in dtypes.weaks: v = v.ccast(idx.dtype)
-  # data movement: a tile read in the output's lane order is written back from its L1 slot, no compute
-  if is_read(v) and storage_lanes(v) == axes: return idx.store(stage(v, "read", axes))
+  # data movement: a tile read in the output's lane order is written back from its L1 slot, no compute; any other read of the
+  # same datum size is gathered into the slot run by run
+  if is_read(v) and v.dtype.itemsize == idx.dtype.itemsize:
+    if contiguous(v, axes): return idx.store(stage(v, "read", axes))
+    # a broadcast (expand) goes through SrcB like any broadcast operand; anything else is gathered
+    if not (v.dtype in FLOATS and set(v.ranges) & set(axes) != set(axes) and broadcast_mode(v, axes)):
+      return idx.store(v.stage(*axes, arg=TileStage(None, AddrSpace.LOCAL, engine="read", bcast="gather")).index(*axes))
   v = place(v, axes)
   # a staged block is row-major over its lanes: the stored tile must be too (a row in Dst can't be packed as a column)
   if v.src[1:] != axes or any(lane_stride(idx, r) != lane_stride(v, r) for r in axes): raise KernelOptError("TT pack needs tile transpose")

@@ -227,6 +227,32 @@ simplest kernel, then widen coverage; never finish one step for every op before 
 - Known leftovers: decode GQA (heads share tile rows, different K tiles → one-row matmuls per head); pooling / col2im
   backward are correct but slow generic gathers (tag pools + explicit col2im when CNN training speed matters).
 
+## Hardware facts the pipeline depends on (learned on the cards; each cost a hang or a wrong result)
+- **SrcA/SrcB are FIFOs.** The FPU takes Src banks in the order trisc0 unpacked them, not by identity, and an FPU op clears
+  their dvalid. So an `UNPACK(srca|srcb)` belongs to exactly one FPU op (`TileStage.consumer` keeps hash-consing from merging
+  two), and trisc0's unpacks per port must be in trisc1's FPU order: role programs order such an unpack as its FPU op, and
+  `verify_channels` checks both. (The `x**3` hang: two FPU ops shared one hash-consed SrcB unpack.)
+- **Register values live one iteration.** Dst alternates halves every iteration of its buffer's loops, and Src banks are
+  consumed: anything a trisc1 op reads from a register (unpacks, the ones row, a MOVB2D broadcast, an ELW/SFPU value) is
+  produced in that op's loops (`pm_operand_loops`), even when it is loop-invariant. Only an accumulator outlives its loops.
+- **Channel iteration = the buffer's loops.** A buffer (CB slot, Dst half) is indexed by its producer's loops that every
+  consumer also runs in. A side running in more loops (an accumulating producer, a consumer re-reading a hoisted tile) waits
+  on its first iteration of them and signals on its last.
+- **Role programs are a priority topological order** (fewest enclosing loops first, an op's WAITs/SIGNALs issued right
+  around it): loop-invariant producers (a constant fill) then come before the loops that read them; plain DFS order deadlocks.
+- **ELWMUL / GAPOOL / MVMUL accumulate into Dst** (every fidelity phase adds): clear the faces (`ZEROACC`, 16-row mode per
+  face, so Dst values sit on 16-row faces) or seed the row first. Only ELWADD/ELWSUB without `AddDst` overwrite.
+- **FPU arithmetic** (tt-isa `MatrixUnitArithmetic.md`): a zero operand gives an exact zero product that doesn't affect
+  alignment, so `0 × NaN = 0`; SrcA's mantissa bit 0 never reaches a multiplier (HiFi4 still uses 9 of TF32's 10 bits), and a
+  lane sums 8 products aligned to their max with 10 fractional bits. GAPOOL sums are therefore TF32-accurate relative to the
+  largest term, not to the result: a cancelling sum (`x.sum()` of ±2 values) can miss the output-relative tolerance.
+- **Broadcasts**: only SrcB broadcasts (ELW `BroadcastSrcBRow`/`Col0`, MOVB2D row-to-8 / col0); a row vector read per output
+  row goes to SrcB row 16 (`UNP1 ADDR_BASE_REG_1_Base`) and `TRNSPSRCB` turns it into column 0. Ints don't go through SrcB.
+- **Reductions**: a row reduce reads its tile transposed (unpacker 0) so GAPOOL/GMPOOL's column result is a row; padded lanes
+  are the identity, filled by `UNPACR_NOP` (zero or −inf) before a partial unpack; GMPOOL's Dst seed is MOVA2D of SrcA row 0
+  (a zeroed Dst row competes as +0); the SFPU finishes the 16 lanes of the Dst row (even + odd column loads, SFPSHFT2).
+- Small reads (< 64 B: scalars, bf16 rows) fetch their aligned 64-byte granule; the unpack adds the offset.
+
 ## Testing
 - `TEST_TIMEOUT=20 DEV=TT python -m pytest -q test/runtime/test_ops.py -p no:cacheprovider --tb=no` runs the whole suite in
   ~40 s. A kernel that makes no progress for `TT_TIMEOUT_MS` (2000) is a hang: `TTDevice.recover` reboots every core and

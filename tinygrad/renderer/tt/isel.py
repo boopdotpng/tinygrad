@@ -586,34 +586,49 @@ def hoisted_config(program:list[UOp], res:Resources, cores:dict) -> list[UOp]:
     SELECT[i.op](Step(p, [(r, _cc(0)) for r in loops], {**cores, **{r:r.const_like(0) for r in loops}}, res), x)
   return [u for u in p.dep.toposort() if u.op is Ops.CALL and isinstance(u.body.arg.code, Configure)]
 
-def place_events(program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes, UOp], by_key:dict[bytes, UOp],
-                 res:Resources) -> list[tuple[UOp, list[UOp]]]:
+def place_events(program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes, UOp], res:Resources) -> list[tuple[UOp, list[UOp]]]:
   """Each item of a role program with the loops it runs in. A channel steps once per iteration of its buffer's loops, so an event of
   an op in more loops (the tiles of a block, an accumulator, a re-read loop-invariant tile) happens on their first (WAIT) or last
-  (SIGNAL) iteration: when those loops are innermost, the event runs outside them, before they open or after they end, rather than
-  gated inside. Within a run of ops in one loop nest the moved WAITs come first and SIGNALs last. That is only moved on a CB whose
-  other end is the stream engine (an IN's consumer, a PACK feeding an OUT): the engine serves every stream independently, so
-  waiting for its slot earlier or freeing ours later never stalls it. Every other event keeps its place and its gate."""
-  def engine_end(e:ChannelInstruction) -> bool:
-    if e.channel.kind != "CB": return False
-    if tile_ins(ops[e.channel.producer]).op is TTOps.IN: return True
-    return (c:=by_key.get(e.channel.consumer)) is not None and tile_ins(c).op is TTOps.OUT
+  (SIGNAL) iteration. When those loops are innermost the event runs outside them instead, before they open or after they end: within
+  a run of items in one loop nest the moved WAITs come first and the moved SIGNALs last. Relative to its gated place a moved WAIT
+  runs before the run's earlier items of the first iteration, a moved SIGNAL after its later items of the last one (DESIGN.md
+  "Events outside loops" argues each case):
+  - a free WAIT (a producer waiting for a slot) waits for a slot its own earlier signals filled: never stalled by what it skips;
+  - a SIGNAL, full or free, only comes later: on a forward channel (stream engine -> trisc0 -> trisc1 -> trisc2 -> stream engine)
+    the other end never waits for the rest of this role's iteration;
+  - a full WAIT (a consumer waiting for data) skips earlier items of the iteration. On a CB the stream engine fills that never
+    matters (the engine waits for nothing but free slots). On a TRISC's channel it stays in place, gated, when one of them is a
+    SIGNAL or an FPU op reading SrcA/SrcB: trisc0 unpacks those and signals its Dst only after its whole block, and the two Src
+    banks must drain meanwhile. Its producer is otherwise upstream and doesn't need them.
+  PACK -> UNPACK CBs (trisc2 back to trisc0) are a cycle through the TRISCs: their events keep their place and their gate."""
+  consumer = {code(e).channel:o for e,o in owner.items() if code(e).free != (code(e).op is TTOps.WAIT)}
+  def forward(ch:Channel) -> bool:
+    return not (ch.kind == "CB" and tile_ins(ops[ch.producer]).op is TTOps.PACK and tile_ins(consumer[ch]).op is TTOps.UNPACK)
   items: list[tuple[UOp, list[UOp], list[UOp]]] = []   # (item, its op's loops, the loops it runs in)
   for x in program:
     op = owner.get(x, x)
     need = list(op_loops(op))
     place = need
-    if isinstance(e:=code(x), ChannelInstruction) and engine_end(e):
+    if isinstance(e:=code(x), ChannelInstruction) and forward(e.channel):
       buf = res.loops[ops[e.channel.producer]]
       k = next((j for j,r in enumerate(need) if r not in buf), len(need))
       if all(r not in buf for r in need[k:]) and not any(r in tile_gate(op).ranges for r in need[k:]): place = need[:k]
     items.append((x, need, place))
+  def reads_src(x:UOp) -> bool:
+    return (i:=tile_ins(x)) is not None and i.op is TTOps.FPU and any((u:=tile_ins(p)).op is TTOps.UNPACK and u.mode in ("srca", "srcb")
+                                                                    for a in x.src_without_body for p in tile_operands(a))
   out: list[tuple[UOp, list[UOp]]] = []
   i = 0
   while i < len(items):
     j = i
     while j < len(items) and items[j][1] == items[i][1]: j += 1
     run = items[i:j]
+    for n, (x, need, place) in enumerate(run):
+      e = code(x)
+      full_wait = isinstance(e, ChannelInstruction) and e.op is TTOps.WAIT and not e.free and tile_ins(ops[e.channel.producer]).op is not TTOps.IN
+      def skips(y:UOp) -> bool: return reads_src(y) or (isinstance(c:=code(y), ChannelInstruction) and c.op is TTOps.SIGNAL)
+      if place != need and full_wait and any(skips(y) for y,_,_ in run[:n]):
+        run[n] = (x, need, need)
     moved_wait = sorted([t for t in run if t[2] != t[1] and code(t[0]).op is TTOps.WAIT], key=lambda t:len(t[2]))
     moved_signal = sorted([t for t in run if t[2] != t[1] and code(t[0]).op is TTOps.SIGNAL], key=lambda t:-len(t[2]))
     out += [(x, place) for x,_,place in (*moved_wait, *(t for t in run if t[2] == t[1]), *moved_signal)]
@@ -628,8 +643,7 @@ class Issue:
   open_loops: tuple[tuple[UOp, UOp], ...]
   subs: tuple[tuple[UOp, UOp], ...]
 
-def role_graph(program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes, UOp], by_key:dict[bytes, UOp], res:Resources, cores:dict,
-               uid) -> UOp:
+def role_graph(program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes, UOp], res:Resources, cores:dict, uid) -> UOp:
   """A role's program as a graph, before selection: its items in order on the role's token, inside fresh RANGEs for the loops they
   run in and the gates they run under. Nothing here emits words but the program's prologue."""
   p = Chain(uid)
@@ -639,7 +653,7 @@ def role_graph(program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes, UOp], by
   p.words(*hoisted_config(program, res, cores))
   # each opening of a graph loop is a fresh RANGE of this program (a role may run one loop twice, after sibling loops)
   open_loops: list[tuple[UOp, UOp]] = []
-  for x, need in place_events(program, owner, ops, by_key, res):
+  for x, need in place_events(program, owner, ops, res):
     op = owner.get(x, x)
     while open_loops and [o for o,_ in open_loops] != need[:len(open_loops)]: p.end(open_loops.pop()[1])
     for r in need[len(open_loops):]: open_loops.append((r, p.loop(loop_bound(r, cores))))
@@ -687,11 +701,10 @@ def select_roles(sink:UOp) -> tuple[dict[str, UOp], int, int]:
   owner, programs, uid = event_owner(sink), role_programs(sink), itertools.count(9000)
   # each channel's producer: the op that waits for a free slot and signals a full one
   ops = {e.channel.producer:owner[x] for x in owner if isinstance(e:=code(x), ChannelInstruction) and e.free == (e.op is TTOps.WAIT)}
-  by_key = {x.key:x for x in sink.toposort() if tile_ins(x) is not None}
   progs = {}
   for role in ROLES:
     if not (program:=programs.get(role)): continue
-    graph = role_graph(program, owner, ops, by_key, res, cores, uid)
+    graph = role_graph(program, owner, ops, res, cores, uid)
     selected = graph_rewrite(graph, pm_isel, ctx=IselContext(res, ops, uid), name=f"TT isel {role}")
     progs[role] = lower_scalar(control_flow(selected))
   return progs, res.ctrl_bytes, ncores

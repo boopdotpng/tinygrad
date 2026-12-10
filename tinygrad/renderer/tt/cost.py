@@ -100,17 +100,17 @@ class Estimate:
 
 def _expand(program:list[UOp], owner:dict, ops:dict, res) -> list[tuple]:
   """The steps a role runs, in order, with every loop unrolled: ("op", x, cycles) / ("wait"|"signal", channel instr, count).
-  Loops, gating and channel iterations follow `isel.emit_role`: a channel steps once per iteration of its buffer's loops, and
-  an op running in more loops than its buffer (an accumulator, the tiles of a block) waits on the first iteration of the extra
-  loops and signals on the last."""
-  from tinygrad.renderer.tt.isel import op_loops
+  Loops and channel iterations follow `isel.role_graph`: each item runs in the loops `isel.place_events` places it in, a channel
+  steps once per iteration of its buffer's loops, and an event left inside loops its buffer isn't indexed by waits on their first
+  iteration and signals on their last."""
+  from tinygrad.renderer.tt.isel import place_events
+  placed = place_events(program, owner, ops, res)
   n = lambda r: int(r.vmax)+1
   steps: list[tuple] = []
   def walk(i:int, env:dict):
-    # run program[i:] at the current loop nest; returns at the end of the program or when a loop of env closes
-    while i < len(program):
-      x = program[i]
-      need = op_loops(owner.get(x, x))
+    # run placed[i:] at the current loop nest; returns at the end of the program or when a loop of env closes
+    while i < len(placed):
+      x, need = placed[i]
       if any(r not in need for r in env): return i
       if (new:=[r for r in need if r not in env]):
         r = new[0]

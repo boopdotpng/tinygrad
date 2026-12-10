@@ -342,11 +342,21 @@ A block's ops run in the block range, which no buffer is indexed by: their chann
 last (the same rule as an accumulator's), the slot holds the B tiles back to back and tile b's Dst values start b · stride
 rows into the half (`Step.slot`, `Step.dst_base`).
 
-Where an event goes (`isel.place_events`): an event of an op in more loops than its buffer is indexed by runs on their first (WAIT) or
-last (SIGNAL) iteration. When those loops are innermost and the CB's other end is the stream engine (an IN's consumer, a PACK feeding
-an OUT), the event runs outside them instead, WAITs before the loops open and SIGNALs after they end, with no gate: the engine serves
-every stream independently, so waiting earlier or freeing later never stalls it. Other events (Dst semaphores, PACK → UNPACK CBs)
-keep their place inside, under a gate.
+Where an event goes (`isel.place_events`), **events outside loops**: an event of an op in more loops than its buffer is indexed by
+runs on their first (WAIT) or last (SIGNAL) iteration. When those loops are innermost the event runs outside them instead, WAITs
+before the loops open and SIGNALs after they end, with no gate. Relative to its gated place a moved WAIT then runs before the
+iteration's earlier items, a moved SIGNAL after its later ones. Why each move can't deadlock (the channels run forward: stream
+engine → trisc0 → trisc1 → trisc2 → stream engine, the engine waiting for nothing but free slots):
+- **free WAIT** (a producer waiting for a slot): the slot was filled by its own signals `depth` iterations earlier, all before the
+  loop; its consumer frees it without needing anything the producer does later.
+- **SIGNAL, full or free**: it only comes later, at the end of the role's iteration; the other end of a forward channel never
+  waits for the rest of this role's iteration.
+- **full WAIT** (a consumer waiting for data) skips the iteration's earlier items: always fine on a CB the stream engine fills. On a
+  TRISC's channel it stays in place, gated, when it would skip a SIGNAL or an FPU op reading SrcA/SrcB: trisc0 fills the Src
+  banks too and signals its Dst only after its whole block, so the FPU must drain the two banks while trisc0 works through it.
+- **PACK → UNPACK CBs** (trisc2 back to trisc0) close a cycle through the TRISCs: their events keep their place and their gate.
+The cost model's unrolled walk (`cost._expand`) uses the same placement. As everywhere, a move is confirmed by running on a card:
+a placement that deadlocks hangs on every run.
 
 Role programs are tinygrad graphs. `isel.role_graph` puts a role's items in order on one token, inside fresh RANGEs for their
 loops and gates, each item an `Issue` placeholder; `pm_isel` (a PatternMatcher, step 9) rewrites every `Issue` into its op's words

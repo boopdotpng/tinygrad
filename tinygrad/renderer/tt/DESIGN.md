@@ -49,8 +49,10 @@ Operand reads: whole tile · transposed tile · row broadcast · column broadcas
    unit-tested. A TT `hand_coded_optimizations` enumerates opt lists and picks the cheapest; BEAM corrects it on hardware.
 3. **Derive mechanics, don't choose them.** Multicast: an operand whose tile address doesn't depend on a `GLOBAL` axis
    is shared along it. L1 = sum of `STAGE` sizes, Dst = accumulator blocks; overflow raises `KernelOptError` at opt time.
-4. **Stage + engine placement.** `STAGE(AddrSpace.LOCAL)` = L1 circular buffer, `STAGE(AddrSpace.REG)` = SrcA / SrcB /
-   Dst. A PM tags every compute node with its engine (rules below). Still a plain UOp graph, still `eval_uop_sink`-able.
+4. **Placement: legal → choose → materialize** (section below). A PM tags each compute node with the engines that
+   may run it; one pure function over the SINK picks the cheapest assignment; a PM inserts a move (`STAGE`) on every
+   edge whose producer and consumer spaces differ. `STAGE(AddrSpace.LOCAL)` = L1 circular buffer,
+   `STAGE(AddrSpace.REG)` = SrcA / SrcB / Dst. Still a plain UOp graph, still `eval_uop_sink`-able.
 5. **TT ops.** A PM replaces each staged node by one TT op (vocabulary below). Loops stay `RANGE`/`END`.
 6. **Roles.** A PM assigns every TT op to the one RISC that issues it (fixed by op, table below). Still one graph.
 7. **Sync.** A PM over cross-role edges inserts `WAIT`/`SIGNAL` (below). No lifetime tables, no hand ordering.
@@ -69,28 +71,100 @@ Operand reads: whole tile · transposed tile · row broadcast · column broadcas
   `GLOBAL` ranges when the grid is fixed. Isel turns each one into a single `LW` of its L1 slot (`rv32._isel_special`);
   nothing else in the lowering knows which core it is on. Every core runs the same role programs.
 
-## Engine placement (step 4)
-The FPU is the default for tile math; the SFPU only does what the FPU cannot.
-- **FPU:** `ADD`/`SUB`/`MUL` of two float tiles → `ELWADD`/`ELWSUB`/`ELWMUL`; a contraction's lane triple → `MVMUL`;
-  row/col sum and max → `GAPOOL`/`GMPOOL` (or `MVMUL` by a ones/scaler tile); copy → `MOVA2D` / unpack-to-Dst.
-  Row / column / scalar broadcast and transpose operands are unpacker modes, so they stay on the FPU.
-- **Only unpacker 0 transposes, and it only writes SrcA** (`REG2_Haloize_mode`; unpacker 1 → SrcB silently ignores it,
-  and unpack-to-Dst with transpose is unsupported; tt-isa-documentation `UNPACR_Regular.md`). `MVMUL` is
-  `Dst += SrcB @ SrcA`, so a matmul's right-hand operand (B, the N side) goes to SrcA and `A @ B.T` is free. A
-  transposed operand that must land in SrcB costs `TRNSPSRCB` (FPU, one 16×16 face); in Dst it costs a tile-transpose
-  kernel. Placement picks the port by this rule; for elementwise ops the transposed operand is the SrcA one.
-- **SFPU:** transcendentals, `DIV`/reciprocal, compares / `WHERE`, casts, integer and bitwise ALU, and any op whose
-  operands live in Dst already (e.g. an epilogue after `MVMUL`). One SFPU node = one fused ALU DAG over Dst tiles.
-- **Transcendentals run entirely in fp32 on the SFPU.** A decomposed transcendental (exp, log, sin, atan, acosh, pow...
-  and the add/mul/where chains of their polynomials) is one fused SFPU program on fp32 values in Dst, full precision.
-  Its intermediate adds/muls never bounce to the FPU (pack → unpack → TF32). TF32 applies only to FPU ops on values
-  read from memory; a transcendental test failing on precision is a placement bug, not a "known limit".
-- **Reductions split between the FPU and the SFPU.** The FPU does the bulk: `GAPOOL`/`GMPOOL` (or `MVMUL` by a ones
-  tile) reduce a tile down to one column. The SFPU finishes the rest (the lanes left in that column, the identity
-  for padded lanes, max/min/integer/bool cases). A reduction done entirely on the SFPU is too slow. Check how
-  the archive and the old backend (`1402df50f`) feed the ones/scaler operand.
-- Anything matching neither (unsupported operand read, dtype) is a named `KernelOptError`, never a silent fallback.
-- **float32 on the FPU is TF32, and that's accepted.** SrcA/SrcB hold 19-bit values (TF32), so FPU math on float32
+## Placement (step 4): spaces, legality, cost
+Placement is instruction selection over typed locations, not a rule about which root op may use the FPU. It is three
+passes, and the lowering after it must generate correct code for **every** legal assignment, not just the chosen one.
+
+**Spaces.** Every value lives in a space = (location, layout, precision):
+- location: DRAM · L1 (CB slot) · SrcA · SrcB · Dst. (LRegs are internal to one SFPU program.)
+- layout: whole tile · row broadcast · column broadcast · scalar · transposed.
+- precision: exact (fp32 / the dtype) or TF32 (anything that passed through SrcA/SrcB as float32).
+
+**Engine ops** (each one a fixed signature over spaces; this table is the legality PM):
+
+| engine | op | reads → writes | dtypes |
+|---|---|---|---|
+| FPU | `ELWADD`/`ELWSUB` | SrcA, SrcB → Dst | float |
+| FPU | `ELWMUL` | Dst += SrcA·SrcB (seed Dst with `c` → `a*b + c` in one op) | float |
+| FPU | `GAPOOL`/`GMPOOL` | Dst += pool(SrcA by a ones row in SrcB): a tile → one row | float |
+| FPU | `MVMUL` | Dst += SrcB @ SrcA | float |
+| SFPU | any ALU DAG | Dst → Dst, fp32 / int32 | all |
+
+The SFPU is the only engine for transcendentals, `DIV`/reciprocal, compares / `WHERE`, casts, and integer / bitwise ops.
+
+**Moves** (edges between spaces; each has an issuing role, a cost and a precision effect):
+
+| move | how | role | precision |
+|---|---|---|---|
+| DRAM → L1, L1 → DRAM | `READ` / `WRITE` | ncrisc / brisc | exact |
+| L1 → SrcA (optionally transposed) | unpacker 0 | trisc0 | TF32 for float32 |
+| L1 → SrcB (optionally row/col/scalar broadcast) | unpacker 1 | trisc0 | TF32 for float32 |
+| L1 → Dst | unpack to Dst | trisc0 | exact |
+| Dst → SrcA / SrcB | `MOVD2A` / `MOVD2B` | trisc1 (same thread: no channel) | TF32 |
+| SrcB → Dst (broadcast) | `MOVB2D` | trisc1 | as SrcB |
+| SrcB row vector → column | `TRNSPSRCB` | trisc1 | as SrcB |
+| Dst → L1 (optionally `+=`) | pack | trisc2 | exact / the L1 dtype |
+
+Hardware facts these tables encode:
+- **Only unpacker 0 transposes, and it only writes SrcA** (`REG2_Haloize_mode`; unpacker 1 → SrcB silently ignores
+  it, unpack-to-Dst with transpose is unsupported; tt-isa-documentation `UNPACR_Regular.md`).
+- **Only SrcB broadcasts.** So `a - b` with `b` broadcast is `-(b - a)`.
+- **`MVMUL` is `Dst += SrcB @ SrcA`.** So a matmul's B (the N side) goes to SrcA, and `A @ B.T` is free.
+- **SrcA/SrcB are consumed once.** The FPU op that reads a bank clears its dvalid, so a value with two FPU readers
+  needs two moves into Src, and the banks are FIFOs taken in unpack order.
+
+**Constraints** (make an assignment illegal; they are not costs):
+- **fp32-only values never enter SrcA/SrcB.** Every node inside a decomposed transcendental (exp, log, sin, atan,
+  acosh, pow..., including the add/mul/where chains of its polynomial) is marked fp32-only where it is decomposed. So
+  a transcendental is one SFPU program in full fp32, by rule rather than by accident. A transcendental test failing on
+  precision is a placement bug, never a "known limit".
+- **Capacity:** Dst rows per half, L1 bytes, two banks each of SrcA/SrcB. Over capacity → illegal, or a cheaper
+  spill (pack `+=` to L1, see "L1 is a free accumulator").
+- No legal assignment → named `KernelOptError`, never a silent fallback.
+
+**Pipeline of step 4:**
+1. **Legal** (PM): tag each node with the engines it may use, from (op, dtype, fp32-only mark).
+2. **Choose** (one pure function `place(sink) → {node: engine}`, no search, no hardware): exact DP over the
+   per-tile DAG. The DAG is tens of nodes with one to three choices each, so exact is cheap. The objective is the
+   pipeline **bottleneck**: the roles run concurrently, so cost = max over resources of cycles per tile:
+   - DRAM/NoC (ncrisc, brisc);
+   - unpacker (trisc0);
+   - math, FPU + SFPU (trisc1);
+   - packer (trisc2).
+
+   Ties go to fewer moves and fewer channels (less code, less sync).
+3. **Materialize** (PM): insert the move `STAGE`s on every edge whose producer and consumer spaces differ. TT ops,
+   roles and sync (steps 5–7) follow as before: a move through L1 is a channel, and a move inside trisc1 needs only
+   the `Dst.md` hazard waits, which isel derives from the move's kind.
+
+What falls out:
+- **Inside one math stream, switching engines costs no sync.** trisc1 issues both FPU and SFPU instructions. The
+  expensive boundaries are the ones through L1.
+- **An L1 round trip may be free.** It loads trisc0/trisc2, which may be idle while trisc1 is the bottleneck.
+- **Most elementwise kernels are DRAM-bound.** There every assignment costs the same, and the tie-break picks the
+  simplest.
+- **An SFPU value feeding a reduction or contraction moves `MOVD2A`/`MOVD2B`**, not pack → L1 → unpack.
+- **Reductions split between the FPU and the SFPU**: `GAPOOL`/`GMPOOL` (or `MVMUL` by a ones tile) reduce a tile to
+  one row, and the SFPU finishes that row's lanes and the min/integer/bool cases. A reduction done entirely on the
+  SFPU is too slow; the cost model must show it.
+- **Matmul prologues and epilogues are the same problem.** `MVMUL` is one more engine op with a fixed signature,
+  so the matmul session plugs into this pass rather than adding special cases.
+
+**Cost numbers.** These live in one table in code with the note each came from (boop-docs `FPU.md`, `SFPU.md`,
+`UNPACK.md`, `PACK.md`, `noc_findings.md`) and are unit-tested. Examples:
+- FPU ELW / pool / `MVMUL`: about 1 cycle per 8×16 block per fidelity phase.
+- `MOVD2A`/`MOVB2D`: about 1 cycle per op, plus about 3 cycles before a dependent op.
+- Pack: about 18 (bf16) or 35 (fp32) cycles per 1024 datums.
+- Unpack to SrcA: about 73–91 cycles per tile through the full lowering.
+
+The same function costs a schedule (step 2's cost model calls it per candidate opt list). With `TT_PMC`, print the
+predicted bottleneck next to the measured per-role cycles, so the model is checked on every profiled run.
+
+**Testing compositionality.** `TT_PLACE=cost` (default), `sfpu` (everything legal on the SFPU), `fpu` (everything
+legal on the FPU), or `random:<seed>` (any legal assignment). test_ops passes under every mode. That is what makes
+"the lowering handles every legal assignment" true rather than hoped for. The cost model only picks among them.
+
+**float32 on the FPU is TF32, and that's accepted.** SrcA/SrcB hold 19-bit values (TF32), so FPU math on float32
   rounds its operands; Dst accumulates in fp32. Don't route float32 to the SFPU to get exact fp32, and don't split
   operands into hi/lo halves. Tests compare TT float32 results at TF32 tolerance, like `ALLOW_TF32` on CUDA.
 

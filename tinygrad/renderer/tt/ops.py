@@ -87,6 +87,7 @@ def select_stage(idx, st):
     op, args = TTOps.FPU, (*value.src[0].src, *(r for r in end if r.axis_type is not AxisType.UPCAST))
     mode = {Ops.ADD:"GAPOOL", Ops.MAX:"GMPOOL"}[value.arg[0]]
   elif mode == "movb2d": op, args, mode = TTOps.FPU, (value,), "MOVB2D"
+  elif mode == "mova2d": op, args, mode = TTOps.FPU, (value,), "MOVA2D"
   elif mode == "sfpu": op, args = TTOps.SFPU, (value,)
   elif mode == "pack": op, args = TTOps.PACK, (value,)
   else: raise KernelOptError(f"TT unknown stage engine {mode}")

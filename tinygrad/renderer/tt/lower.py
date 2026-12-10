@@ -118,8 +118,10 @@ def lanes(u:UOp):
 def storage_lanes(idx):
   off = idx.src[1].get_idx()
   def stride(r):
-    delta = (off.substitute({r:r.const_like(1)})-off.substitute({r:r.const_like(0)})).simplify()
-    if delta.vmin != delta.vmax: raise KernelOptError("TT non-affine in-tile coordinate")
+    at = lambda v: off.substitute({r:r.const_like(v)})
+    delta, span = (at(1)-at(0)).simplify(), (at(int(r.vmax))-at(0)).simplify()
+    if delta.vmin != delta.vmax or span.vmin != span.vmax or span.vmin != delta.vmin*int(r.vmax):
+      raise KernelOptError("TT non-affine in-tile coordinate")
     return int(delta.vmin)
   return tuple(sorted(lanes(idx), key=stride, reverse=True))
 
@@ -160,6 +162,10 @@ def read_mode(v, axes) -> str|None:
 FLOATS = (dtypes.float, dtypes.half, dtypes.bfloat16)  # the formats SrcA/SrcB hold
 
 def is_read(v): return v.op is Ops.INDEX and v.src[0].op is Ops.PARAM
+
+def transposed(v:UOp, axes) -> bool:
+  try: return len(axes) == 2 and layout(v) == axes[::-1]
+  except KernelOptError: return False
 
 def broadcast_mode(v:UOp, axes) -> str|None:
   try: return read_mode(v, axes)
@@ -216,6 +222,9 @@ def place(v:UOp, axes:tuple[UOp, ...]) -> UOp:
         stage(source(r, "srcb", layout(r), x.key, mode), "movb2d", axes)
     elif layout(x) == axes: subs[x] = source(x, "dst", axes)
     elif x.dtype in FLOATS and (mode:=read_mode(x, axes)): subs[x] = stage(source(x, "srcb", layout(x), x.key, mode), "movb2d", axes)
+    elif x.dtype in FLOATS and len(axes) == 2 and layout(x) == axes[::-1]:
+      # a transposed tile: unpacker 0 transposes it into SrcA, MOVA2D copies it to Dst
+      subs[x] = stage(stage(stage(x, "read", layout(x)), "srca", axes, x.key, transpose=True), "mova2d", axes)
     else: raise KernelOptError(f"TT SFPU operand needs a tile {'transpose' if x.dtype in FLOATS else f'broadcast of {x.dtype}'}")
     if subs[x].src[1:] != axes: raise KernelOptError("TT SFPU operand needs a tile broadcast or transpose")
   # a value that is one leaf (a broadcast, a reduction) is already in Dst: no SFPU program
@@ -275,8 +284,8 @@ def pack_store(idx,v):
   # same datum size is gathered into the slot run by run
   if is_read(v) and v.dtype.itemsize == idx.dtype.itemsize:
     if contiguous(v, axes): return idx.store(stage(v, "read", axes))
-    # a broadcast (expand) goes through SrcB like any broadcast operand; anything else is gathered
-    if not (v.dtype in FLOATS and set(v.ranges) & set(axes) != set(axes) and broadcast_mode(v, axes)):
+    # a broadcast (expand) goes through SrcB like any broadcast operand, a transpose through SrcA; anything else is gathered
+    if not (v.dtype in FLOATS and (set(v.ranges) & set(axes) != set(axes) and broadcast_mode(v, axes) or transposed(v, axes))):
       return idx.store(v.stage(*axes, arg=TileStage(None, AddrSpace.LOCAL, engine="read", bcast="gather")).index(*axes))
   v = place(v, axes)
   # a staged block is row-major over its lanes: the stored tile must be too (a row in Dst can't be packed as a column)

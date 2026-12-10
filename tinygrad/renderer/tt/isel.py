@@ -366,10 +366,19 @@ def select_movb2d(s:Step, x:UOp):
   else: p.words(*[ins(tensix.MOVB2D, src=0, addr_mod=4, mode=0b010|int(bcast == "scalar"), dst=dst+r) for r in range(0, rows, 8)])
   p.word(ins(tensix.SETRWC, release=2, mask=0))
 
+def select_mova2d(s:Step, x:UOp):
+  """A (transposed) SrcA tile copied into Dst, 8 rows per MOVA2D; SrcA is then released."""
+  p, dst = s.p, s.res.dst[x]
+  p.words(MATH_CONFIG[0], POOL_CONFIG)
+  p.push(imm_word(tensix.SETC16, s.half(x), word=cfg.THREAD.dst_offset.word))
+  p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.MATH, wait=tensix.Wait.SRCA_VLD),
+          *[ins(tensix.MOVA2D, src=r, addr_mod=4, rows=2, dst=dst+r) for r in range(0, tile_rows(x), 8)], ins(tensix.SETRWC, release=1, mask=0))
+
 def select_fpu(s:Step, x:UOp):
   i, p = tile_ins(x), s.p
   if i.mode in ("GAPOOL", "GMPOOL"): return select_pool(s, x)
   if i.mode == "MOVB2D": return select_movb2d(s, x)
+  if i.mode == "MOVA2D": return select_mova2d(s, x)
   if i.mode not in ELW: raise NotImplementedError(f"TT FPU {i.mode}")
   bcast = tile_ins(tile_operands(x.src_without_body[1])[0]).bcast
   p.words(*math_config(0 if bcast in ("row", "scalar") else 8))

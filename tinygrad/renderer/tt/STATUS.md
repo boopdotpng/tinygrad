@@ -1,6 +1,6 @@
 # TT backend status (test/runtime/test_ops.py on card 0)
 
-**128 passed, 245 failed, 3 skipped**, ~30 s, no hangs (was 114 / 259 with two hanging tests at the start of this session).
+**137 passed, 236 failed, 3 skipped**, ~40 s, no hangs (was 114 / 259 with two hanging tests at the start of this session).
 
 ## Pipeline steps
 1. Schedule (`lower.schedule_tiles`): PADTO/SPLIT→UPCAST lanes, merged tile index, round-robin SPLIT→GLOBAL over 138 cores.
@@ -10,22 +10,28 @@
 4. Placement (`lower.place`, top-down from the store): FPU ELW only for a binary op on two memory tiles feeding a store/reduce
    (SrcB row/col/scalar broadcast); everything else one fused fp32 SFPU program (leaves: Dst unpacks, MOVB2D broadcasts,
    reductions). Reductions: GAPOOL/GMPOOL by an L1 ones row, transposed SrcA for row reduces, masked unpacks for padding,
-   SFPU lane finish for two-lane reduces. Contractions raise `NotImplementedError("TT matmul: dedicated session")`.
-5. TT ops (`ops.select_stage`): READ (incl. constant fill), WRITE, UNPACK, FPU (ELW*, GAPOOL, GMPOOL, MOVB2D), SFPU, PACK.
+   SFPU lane finish for two-lane reduces; per-row results stored as row vectors and broadcast back through SrcB (softmax).
+   Data movement: contiguous tile copy, gather READ (runs staged through scratch, exact), expand via SrcB/MOVB2D and
+   transpose via SrcA/MOVA2D (both TF32-rounded). Contractions raise `NotImplementedError("TT matmul: dedicated session")`.
+5. TT ops (`ops.select_stage`): READ (tile, gather, constant fill), WRITE, UNPACK, FPU (ELW*, GAPOOL, GMPOOL, MOVB2D,
+   MOVA2D), SFPU, PACK.
 6. Roles: fixed by op. Role programs = priority topological order (`ops.role_programs`).
 7. Sync (`ops.insert_sync`, PMs): CB / UNPACK_TO_DEST / MATH_PACK channels; buffer-loop iteration, first/last gating.
 8. Verify: channel-count sim (no loop modelling yet), SrcA/SrcB FIFO order and single-consumer checks.
 9. Isel: still a Python walk (`isel.emit_role` + `select_*`), not ISARenderer matchers.
 
 ## Failure buckets (count: message)
-- 37 transfer needs contiguous tile lanes, 28 non-affine in-tile coordinate: data movement (expand/flatten/slice/pad/
-  pool/gather) — next big item (READ/WRITE with index-mapped addresses).
-- 28 reduction over a lane its operand doesn't have (cumsum, pooling, reduce of broadcast/expanded values).
-- 25 matmul (by design, dedicated session).
-- 21 + 7 SFPU operand needs a tile transpose / broadcast (transposed operands, reduce results read with fewer lanes).
-- 20 + 3 bool/u8 packs from fp32 Dst (comparison results, where), 12 int broadcasts/int reductions (SrcB is float-only).
-- 7 integer MOD/`unallocated SFPU operand` (sfpu.py int lowering gaps), 6 MUL reductions (prod), wrong values: clip,
-  double_slice, masked_fill, meshgrid, relu6/hardswish/cast/div_int (shape (N,) int paths), cancelling `x.sum()` (GAPOOL).
+- 35 matmul/conv (by design, dedicated session).
+- 29 reduction over a lane its operand doesn't have: segmented reductions inside a merged lane ((3,4,5,6) stores (5,6) as
+  one 30-wide lane), cumsum/pooling windows, scatter. Needs storage or gather-based staging of the reduced axis.
+- 25 non-affine in-tile coordinate + 23 transfer needs contiguous lanes: pooling/interpolate/flip/diagonal gathers with
+  in-tile gates (padding) or > 64 runs per tile (masked gathers and per-datum gathers not done).
+- 20 + 3 bool/u8 packs from fp32 Dst (comparisons, where), 9 int broadcasts, 11 int ADD / 4 int MAX / bool reductions
+  (SrcA/SrcB are float-only: integer reductions and broadcasts need SFPU paths).
+- 12 pack needs tile transpose (outer-product results like (1,65)/(45,1) stored transposed, interpolate).
+- 7 integer MOD (`unallocated SFPU operand`), 6 MUL reductions (prod).
+- wrong values: clip, double_slice, masked_fill, pow (int paths), cast/div_int/hardswish (shape (N,)), cancelling sums
+  (GAPOOL rounds relative to the largest term; the test tolerance scales with the output).
 
 ## Known hangs
 None in test_ops. A hang fails in 2 s and the cores reboot; `smi.py -r` if a card won't boot.
@@ -36,7 +42,8 @@ None in test_ops. A hang fails in 2 s and the cores reboot; `smi.py -r` if a car
 - Reductions over a small output run on few cores (no split-K / split_reduceop tuning).
 
 ## Next steps
-1. Data movement: READ/WRITE of index-mapped tiles (expand, flatten, slicing, pad, transpose via UNPACK transpose).
-2. Bool/narrow outputs from fp32 Dst (pack comparisons), int SrcB-free broadcasts (unpack-to-Dst per row).
-3. Reduce lanes the operand lacks (n × value), prod reductions (SFPU), reductions split across cores.
-4. Loop-aware channel sim; isel as matchers; CB depth from the cost model.
+1. Bool/narrow outputs from fp32 Dst (pack comparisons): byte pairs in a 16-bit Dst section, or a packer format that works.
+2. Masked gathers (padding: fill the gated datums), per-datum gathers past 64 runs (pooling, flip, diagonal).
+3. Integer reductions and broadcasts on the SFPU path; prod reductions; reductions split across cores.
+4. Exact fp32 data movement for expand/transpose (gather or unpack-to-Dst instead of Src registers).
+5. Loop-aware channel sim; isel as matchers; CB depth from the cost model; NoC coalescing across tiles.

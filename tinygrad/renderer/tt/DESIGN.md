@@ -407,10 +407,10 @@ The old backend was correct but slow for three reasons. Each is a hard rule, che
    **Any tile count shards evenly, to within one tile per core.** Never pick "the largest divisor ≤ workers" (a prime
    tile count lands on one core). The work unit is the tile: the parallel (non-lane, non-reduce) tile axes are one
    tile index `t ∈ [0, T)` with T = q·P + r over P = min(T, workers) cores, and `lower.deal_runs` gives core c the
-   contiguous run `t = c·q + min(c, r) + i`, `i < q + (c < r)`. The loop has ⌈T/P⌉ steps; a core's step past its run
-   is a whole-step valid gate (applied as `PADTO` applies its gate): every role skips it (no `IN`, no math, no
-   `WAIT`/`SIGNAL`), so channel counts still balance and runs differ by at most one tile. Never a masked partial-tile
-   transfer and never a core-count special case.
+   contiguous run `t = c·q + min(c, r) + i`, `i < q + (c < r)`: that is the loop's bound, a function of the core (`lower.trips`
+   reads it; the RANGE's vmax is q, ⌈T/P⌉ steps on the cores with one more). No step is past a core's run, so no op is gated
+   and every role's channels step once per iteration on each core, as the stream engine deals its slots. Runs differ by at
+   most one tile. Never a masked partial-tile transfer and never a core-count special case.
 
 ## Matmul: port the old emitter's mechanics, not its structure
 **There is only one matmul: the cross-core efficient one** (grid split, multicast slabs, K slabs, L1 accumulation, the

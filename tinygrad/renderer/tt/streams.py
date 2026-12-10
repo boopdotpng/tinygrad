@@ -105,7 +105,11 @@ def core_sequences(x:UOp, offset:UOp, gate:UOp, axes:tuple[UOp, ...]) -> list[np
   env = {r: np.arange(n, dtype=np.int64).reshape([n if i == k else 1 for i in range(len(rngs))]) for k, (r, n) in enumerate(zip(rngs, shape))}
   if (stray:=[r for r in offset.sink(gate).ranges if r not in env]): raise NotStreamable(f"address uses ranges outside its loops: {stray}")
   off = np.broadcast_to(evaluate(offset, env), shape).reshape(prod(shape[:len(axes)]), -1)
-  on = np.broadcast_to(evaluate(gate, env).astype(bool), shape).reshape(off.shape)
+  # a dealt loop runs as many steps as its core's run (`lower.deal_runs`): its bound is a function of the grid axes
+  on = evaluate(gate, env).astype(bool)
+  for r in loops:
+    if r.src[0].op is not Ops.CONST: on = on & (env[r] < evaluate(r.src[0], env))
+  on = np.broadcast_to(on, shape).reshape(off.shape)
   return [o[m] for o, m in zip(off, on)]
 
 def fit_walk(seq:np.ndarray) -> tuple[int, tuple[tuple[int, int], ...]]:

@@ -14,7 +14,7 @@ from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import ceildiv, round_up
 from tinygrad.renderer.tt.dst import config
 from tinygrad.renderer.tt.isa import ins, immediate, modify
-from tinygrad.renderer.tt.lower import is_block
+from tinygrad.renderer.tt.lower import is_block, trips
 from tinygrad.renderer.tt.ops import (Channel, ChannelInstruction, TTOps, code, const_arg, event_owner, role_programs, tile_gate, tile_ins,
                                       tile_operands)
 from tinygrad.renderer.tt.rv32 import GATE, RVOps, _cc
@@ -155,6 +155,10 @@ class Chain:
     self.push(((value & _cc(0xFFFF)) << _cc(8)) | immediate(ins(tensix.SETDMAREG, half_reg=2*gpr)))
     self.push((((value >> _cc(16)) & _cc(0xFFFF)) << _cc(8)) | immediate(ins(tensix.SETDMAREG, half_reg=2*gpr+1)))
 
+def loop_bound(r:UOp, subs:dict) -> UOp:
+  """A graph loop's trip count on this core (`lower.trips`), as the int32 a program loop counts to."""
+  return _cc(int(t.arg)) if (t:=trips(r, subs)).op is Ops.CONST else t.cast(dtypes.int32)
+
 def imm_word(factory, value:UOp, **fields) -> UOp: return immediate(ins(factory, **fields)) | value
 
 # ---- per-op selection ----
@@ -170,8 +174,9 @@ class Step:
     """The flat iteration of `loops` (a subset of the open loops), in nest order."""
     i = _cc(0)
     for o,n in self.open_loops:
-      if o in loops: i = i*(int(o.vmax)+1) + n
+      if o in loops: i = i*self.trips(o) + n
     return i
+  def trips(self, o:UOp) -> UOp: return loop_bound(o, self.subs)
   def tile(self, x:UOp) -> UOp:
     """Which tile of its block op `x` is at (0 outside a block)."""
     return self.subs[self.res.block] if blocked(x) > 1 else _cc(0)
@@ -637,13 +642,13 @@ def role_graph(program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes, UOp], by
   for x, need in place_events(program, owner, ops, by_key, res):
     op = owner.get(x, x)
     while open_loops and [o for o,_ in open_loops] != need[:len(open_loops)]: p.end(open_loops.pop()[1])
-    for r in need[len(open_loops):]: open_loops.append((r, p.loop(int(r.vmax)+1)))
+    for r in need[len(open_loops):]: open_loops.append((r, p.loop(loop_bound(r, cores))))
     subs = {**cores, **{o:n.cast(o.dtype) for o,n in open_loops}}
     gate = tile_gate(op).substitute(subs)
     if isinstance(e:=code(x), ChannelInstruction):
       # an event left inside loops its buffer isn't indexed by (`place_events`) runs on their first (WAIT) or last (SIGNAL) iteration
       buf = res.loops[ops[e.channel.producer]]
-      edge = [(n, int(o.vmax)) for o,n in open_loops if o not in buf]
+      edge = [(n, loop_bound(o, subs) - _cc(1)) for o,n in open_loops if o not in buf]
       at = (lambda n,_: n.eq(0)) if e.op is TTOps.WAIT else (lambda n,last: n.eq(last))
       gate = functools.reduce(operator.and_, [at(n, last) for n,last in edge], gate)
     g = p.gate(gate.simplify())

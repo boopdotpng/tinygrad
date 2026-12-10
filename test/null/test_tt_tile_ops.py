@@ -5,8 +5,8 @@ from tinygrad import Device, Tensor
 from tinygrad.codegen import preprocess_logical_sink
 from tinygrad.helpers import Context, Target
 from tinygrad.renderer.tt import TTRenderer
-from tinygrad.renderer.tt.lower import schedule_tiles, stage_tiles
-from tinygrad.renderer.tt.ops import ChannelInstruction, TTOps, insert_sync, lower_tile_ops, tile_ins, verify_src_fifos
+from tinygrad.renderer.tt.lower import schedule_tiles, stage_tiles, trips
+from tinygrad.renderer.tt.ops import ChannelInstruction, TTOps, const_arg, insert_sync, lower_tile_ops, tile_ins, verify_src_fifos
 from tinygrad.renderer.tt.isel import select_roles
 from tinygrad.renderer.tt.streams import derive
 from tinygrad.uop.ops import AxisType, Ops
@@ -40,7 +40,7 @@ class TestTTTileOps(unittest.TestCase):
         self.assertEqual(set(progs), {"trisc0", "trisc1", "trisc2"})
 
   def test_prime_tile_count_fills_grid(self):
-    # 139 and 2209 tiles: the grid stays full, every core gets ceil or floor of T/138 tiles, padded steps are gated
+    # 139 and 2209 tiles: the grid stays full, every core gets ceil or floor of T/138 tiles as its loop's bound, and no step is gated
     for tiles in (139, 2209):
       with self.subTest(tiles=tiles):
         synced = lower(kernel(lambda a,b: a+b, (tiles*16,16), (tiles*16,16)))
@@ -51,10 +51,8 @@ class TestTTTileOps(unittest.TestCase):
         (loop,) = [r for r in synced.toposort() if r.op is Ops.RANGE and r.axis_type is AxisType.LOOP]
         (core,) = [r for r in synced.toposort() if r.op is Ops.RANGE and r.axis_type is AxisType.GLOBAL]
         reads = [x for x in synced.toposort() if (i:=tile_ins(x)) and i.op is TTOps.IN]
-        gate = reads[0].src_without_body[2]
-        for c in range(138):
-          for i in range(loops[0]):
-            per_core[c] += int(gate.substitute({core:core.const_like(c), loop:loop.const_like(i)}).simplify().arg)
+        self.assertTrue(all(const_arg(x.src_without_body[2]) is True for x in reads))
+        for c in range(138): per_core[c] = int(trips(loop, {core:core.const_like(c)}).arg)
         self.assertEqual(sum(per_core), tiles)
         self.assertLessEqual(max(per_core)-min(per_core), 1)
         verify_src_fifos(synced)

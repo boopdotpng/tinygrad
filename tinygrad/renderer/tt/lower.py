@@ -9,7 +9,7 @@ from tinygrad.codegen.simplify import merge_ranges, pm_flatten_range
 from tinygrad.codegen.tile import lower_tiled_params
 from tinygrad.renderer.tt.ops import const_arg, contiguous
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, StageOpts, UOp, UPat, graph_rewrite, identity_element
+from tinygrad.uop.ops import AxisType, Ops, PatternMatcher, StageOpts, UOp, UPat, graph_rewrite, identity_element
 from tinygrad.uop.symbolic import sym
 
 def drop_lane_gates(ctx:tuple[set[int], set[UOp]], idx:UOp):
@@ -93,30 +93,23 @@ def is_block(r:UOp) -> bool: return r.op is Ops.RANGE and len(r.arg) == 3 and r.
 def deal_runs(sched:Scheduler, rng:UOp, P:int, B:int=1):
   """Replace the tile range `rng` (T = nb*B tiles) by a GLOBAL core range and LOOP ranges: core c runs blocks c*q + min(c, r) + i
   for i < q + (c < r), where nb = q*P + r, and with B > 1 the B tiles of each block in an inner `block_range`. Every core gets a
-  contiguous run, and runs differ by at most one block. The loop has ceil(nb/P) steps; a core's step past its run is a
-  tile-level gate every role skips (a whole block: the gate never depends on the block range), applied as PADTO applies its gate."""
+  contiguous run, and runs differ by at most one block. The loop's bound is the core's run, q + (core < r) (a RANGE over the
+  GLOBAL core range, vmax q): no step is past it, so nothing is gated. `trips` reads it back."""
   T = int(rng.vmax)+1
   assert T % B == 0, f"TT block of {B} doesn't divide {T} tiles"
   q, r = divmod(T // B, P)
+  for red in sched.reduceops:
+    if rng in red.src[1:]: raise KernelOptError("TT dealing a reduce range over cores")
   core = UOp.range(P, next(sched.opt_range), AxisType.GLOBAL, dtype=rng.dtype)
-  i = UOp.range(q + (r > 0), next(sched.opt_range), AxisType.LOOP, dtype=rng.dtype)
+  i = UOp.range((core < r).where(q+1, q) if r else q, next(sched.opt_range), AxisType.LOOP, dtype=rng.dtype)
   tile = core*q + i + (core.minimum(r) if r else 0)
   if B > 1: tile = tile*B + block_range(B, next(sched.opt_range), rng.dtype)
-  replaces: dict[UOp, UOp] = {}
-  if r:
-    valid = i < (core < r).cast(rng.dtype) + q
-    def gate(b:UOp) -> UOp: return b.replace(src=(b.src[0], b.src[1].get_idx().valid(valid&b.src[1].get_valid())))
-    for b in sched.bufs:
-      if rng in b.src[1].ranges: replaces[b] = gate(b)
-    for u in sched.ast.backward_slice:
-      if u.op in GroupOp.Effect|{Ops.BACKEDGE} and rng in u.ranges:
-        if u.op is Ops.STORE and u.src[0].op is Ops.INDEX: replaces[u] = u.replace(src=(gate(u.src[0]),)+u.src[1:])
-        elif u.op is Ops.BACKEDGE: replaces[u] = u.replace(src=u.src[:2]+(valid&u.src[2],))
-        else: raise KernelOptError(f"TT cannot gate {u.op} in a dealt tile range")
-    for red in sched.reduceops:
-      if rng in red.src[1:]: raise KernelOptError("TT dealing a reduce range over cores")
-    sched.ast = sched.ast.substitute(replaces, name="TT gate dealt runs")
   sched.ast = sched.ast.substitute({rng:tile}, extra_pm=pm_flatten_range, name=f"TT deal {T} tiles over {P} cores")
+
+def trips(r:UOp, subs:dict[UOp, UOp]) -> UOp:
+  """How many times loop `r` runs on a core, with `subs` mapping the grid ranges to the core's coordinates: its bound (a dealt
+  run's depends on the core, `deal_runs`)."""
+  return r.src[0].substitute(subs).simplify() if r.src[0].op is not Ops.CONST else r.src[0].const_like(int(r.vmax)+1)
 
 def block_size(T:int, P:int, block:int) -> int:
   """The tiles per block for T tiles on P cores: the largest of `block`, its halves, that divides T and leaves every core a block."""

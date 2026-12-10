@@ -345,10 +345,14 @@ an OUT), the event runs outside them instead, WAITs before the loops open and SI
 every stream independently, so waiting earlier or freeing later never stalls it. Other events (Dst semaphores, PACK → UNPACK CBs)
 keep their place inside, under a gate.
 
-Role programs are tinygrad graphs (`isel.Chain`): side effects are ordered by one token per role, a loop's RANGE is pure while the
-program is built (addresses over it simplify and substitute safely) and is ordered after its token at the end, as
-`add_control_flow` does. A gate is a 0/1-trip RANGE tagged `rv32.GATE`, so the linearizer scopes values inside it like any loop's;
-RV32 renders it as one branch around its body and the config tracker treats it as an IF.
+Role programs are tinygrad graphs. `isel.role_graph` puts a role's items in order on one token, inside fresh RANGEs for their
+loops and gates, each item an `Issue` placeholder; `pm_isel` (a PatternMatcher, step 9) rewrites every `Issue` into its op's words
+on that token; `control_flow` then orders each RANGE after the token it was opened at, as `add_control_flow` does. RANGEs stay pure
+until then, so selection simplifies and substitutes addresses over them safely. A gate is a 0/1-trip RANGE tagged `rv32.GATE`, so
+the linearizer scopes values inside it like any loop's; RV32 renders it as one branch around its body and the config tracker
+(`dst.lower_config`, on the linearized program) treats it as an IF. Side effects stay token-ordered `UOp.ins` instructions (Tensix
+words, `TT_PUSH_REG`, `SW_ABS`/`LW_ABS` on CB counters), not STORE/LOAD on params: the instruction buffer and the counters are MMIO,
+which tinygrad's memory rewrites (store-to-load forwarding, merging) must never touch.
 
 ## Performance rules (what sank the previous backend; check these from step 1, not at the end)
 The old backend was correct but slow for three reasons. Each is a hard rule, checked in step 8 and by tests.

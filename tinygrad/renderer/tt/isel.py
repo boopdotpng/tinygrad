@@ -110,13 +110,10 @@ def _dep(dep:UOp) -> tuple[UOp, ...]: return (UOp(Ops.NOOP, src=(dep,)),)
 class Chain:
   """One role's program: each side effect (a Tensix word, a store, a spin) depends on the one before it, the role's ordering token.
   A loop's RANGE stays pure (its source is only its bound) while the program is built, so selection may simplify and substitute
-  addresses over it freely; the body's first word depends on the token and the RANGE, and its END closes it. `control_flow` then
-  orders each RANGE after the token it was opened at, the way tinygrad's `add_control_flow` does, as the last step."""
-  def __init__(self, uid:itertools.count):
-    self.dep, self.uid = UOp(Ops.NOOP), uid
-    self.opened: dict[UOp, UOp] = {}   # RANGE -> the token it was opened at
+  addresses over it freely; the body's first token is NOOP(token, RANGE) and its END closes it. `control_flow` then orders each
+  RANGE after the token it was opened at, the way tinygrad's `add_control_flow` does, as the last step."""
+  def __init__(self, uid:itertools.count): self.dep, self.uid = UOp(Ops.NOOP), uid
   def open(self, rng:UOp) -> UOp:
-    self.opened[rng] = self.dep
     self.dep = UOp(Ops.NOOP, src=(self.dep, rng))
     return rng
   def __call__(self, u:UOp) -> UOp:
@@ -148,9 +145,6 @@ class Chain:
     if (c:=const_arg(cond)) is not None and c: return None
     r = UOp.range(cond.cast(dtypes.int32), next(self.uid), dtype=dtypes.int32)
     return self.open(r.replace(arg=(*r.arg, GATE)))
-  def control_flow(self, sink:UOp) -> UOp:
-    """Each RANGE after the token it was opened at (its bound wrapped in AFTER, as `add_control_flow` orders sibling loops)."""
-    return sink.substitute({r:r.replace(src=(r.src[0].after(dep),)) for r,dep in self.opened.items()}, name="tt role control flow")
   def end(self, r:UOp|None):
     if r is not None: self(self.dep.end(r))
   def l1_reg(self, addr:UOp, gpr:int):
@@ -621,9 +615,18 @@ def place_events(program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes, UOp], 
     i = j
   return out
 
-def emit_role(role:str, program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes, UOp], by_key:dict[bytes, UOp], res:Resources, cores:dict,
-              uid) -> UOp|None:
-  if not program: return None
+@dataclass(frozen=True)
+class Issue:
+  """A role graph's placeholder for one tile op or channel event: what it is, and the loops open around it (graph range -> this
+  program's RANGE) with the substitutions its addresses take. `pm_isel` selects it to words."""
+  x: UOp
+  open_loops: tuple[tuple[UOp, UOp], ...]
+  subs: tuple[tuple[UOp, UOp], ...]
+
+def role_graph(program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes, UOp], by_key:dict[bytes, UOp], res:Resources, cores:dict,
+               uid) -> UOp:
+  """A role's program as a graph, before selection: its items in order on the role's token, inside fresh RANGEs for the loops they
+  run in and the gates they run under. Nothing here emits words but the program's prologue."""
   p = Chain(uid)
   for ch, sem in res.sems.items():  # the producer sizes its semaphore before its first post
     if any(isinstance(c:=code(x), ChannelInstruction) and c.channel == ch and c.op is TTOps.SIGNAL and not c.free for x in program):
@@ -631,27 +634,47 @@ def emit_role(role:str, program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes,
   p.words(*hoisted_config(program, res, cores))
   # each opening of a graph loop is a fresh RANGE of this program (a role may run one loop twice, after sibling loops)
   open_loops: list[tuple[UOp, UOp]] = []
-  def open_loop(r:UOp) -> tuple[UOp, UOp]: return r, p.loop(int(r.vmax)+1)
   for x, need in place_events(program, owner, ops, by_key, res):
     op = owner.get(x, x)
     while open_loops and [o for o,_ in open_loops] != need[:len(open_loops)]: p.end(open_loops.pop()[1])
-    for r in need[len(open_loops):]: open_loops.append(open_loop(r))
+    for r in need[len(open_loops):]: open_loops.append((r, p.loop(int(r.vmax)+1)))
     subs = {**cores, **{o:n.cast(o.dtype) for o,n in open_loops}}
     gate = tile_gate(op).substitute(subs)
-    s = Step(p, list(open_loops), subs, res)
     if isinstance(e:=code(x), ChannelInstruction):
       # an event left inside loops its buffer isn't indexed by (`place_events`) runs on their first (WAIT) or last (SIGNAL) iteration
       buf = res.loops[ops[e.channel.producer]]
       edge = [(n, int(o.vmax)) for o,n in open_loops if o not in buf]
       at = (lambda n,_: n.eq(0)) if e.op is TTOps.WAIT else (lambda n,last: n.eq(last))
       gate = functools.reduce(operator.and_, [at(n, last) for n,last in edge], gate)
-    gate = gate.simplify()
-    g = p.gate(gate)
-    if isinstance(e, ChannelInstruction): select_event(s, x, s.iter(res.loops[ops[e.channel.producer]]))
-    else: SELECT[tile_ins(x).op](s, x)
+    g = p.gate(gate.simplify())
+    p(UOp.ins(Issue(x, tuple(open_loops), tuple(subs.items())), (p.dep,), dtypes.void))
     p.end(g)
   while open_loops: p.end(open_loops.pop()[1])
-  return lower_scalar(p.control_flow(p.dep.sink()))
+  return p.dep.sink()
+
+@dataclass
+class IselContext:
+  res: Resources
+  ops: dict[bytes, UOp]   # channel producer key -> its op
+  uid: itertools.count    # ids of the RANGEs selection opens (spins, an SFPU program's footprints)
+
+def select_issue(ctx:IselContext, u:UOp) -> UOp|None:
+  """Step 9 as a rewrite: an `Issue` becomes its op's words, on the token it was issued on."""
+  if not isinstance(iss:=u.body.arg.code, Issue): return None
+  p = Chain(ctx.uid)
+  p.dep = u.src_without_body[0]
+  s = Step(p, list(iss.open_loops), dict(iss.subs), ctx.res)
+  if isinstance(e:=code(iss.x), ChannelInstruction): select_event(s, iss.x, s.iter(ctx.res.loops[ctx.ops[e.channel.producer]]))
+  else: SELECT[tile_ins(iss.x).op](s, iss.x)
+  return p.dep
+
+pm_isel = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.NATIVE),), allow_any_len=True, name="u"), select_issue)])
+
+def control_flow(sink:UOp) -> UOp:
+  """Each RANGE after the token it was opened at (`Chain.open` made the body's token NOOP(token, RANGE)): its bound wrapped in AFTER,
+  as `add_control_flow` orders sibling loops. Read off the finished graph, so it holds whatever selection rewrote."""
+  opened = {u.src[1]:u.src[0] for u in sink.toposort() if u.op is Ops.NOOP and len(u.src) == 2 and u.src[1].op is Ops.RANGE}
+  return sink.substitute({r:r.replace(src=(r.src[0].after(t),)) for r,t in opened.items()}, name="tt role control flow")
 
 def select_roles(sink:UOp) -> tuple[dict[str, UOp], int, int]:
   res = allocate(sink)
@@ -660,7 +683,12 @@ def select_roles(sink:UOp) -> tuple[dict[str, UOp], int, int]:
   # each channel's producer: the op that waits for a free slot and signals a full one
   ops = {e.channel.producer:owner[x] for x in owner if isinstance(e:=code(x), ChannelInstruction) and e.free == (e.op is TTOps.WAIT)}
   by_key = {x.key:x for x in sink.toposort() if tile_ins(x) is not None}
-  progs = {role:prog for role in ROLES if (prog:=emit_role(role, programs.get(role, []), owner, ops, by_key, res, cores, uid)) is not None}
+  progs = {}
+  for role in ROLES:
+    if not (program:=programs.get(role)): continue
+    graph = role_graph(program, owner, ops, by_key, res, cores, uid)
+    selected = graph_rewrite(graph, pm_isel, ctx=IselContext(res, ops, uid), name=f"TT isel {role}")
+    progs[role] = lower_scalar(control_flow(selected))
   return progs, res.ctrl_bytes, ncores
 
 def lower_scalar(prog:UOp) -> UOp:

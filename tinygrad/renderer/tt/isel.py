@@ -290,7 +290,9 @@ def masked_unpack(s:Step, x:UOp, value:UOp, n:int, dt):
     r = p.loop(nr - _cc(1))
     p.word(ins(tensix.UNPACR, unpacker=0, steps=0x44, per_ctx=1, last=1))
     p.end(r)
-    p.words(ins(tensix.UNPACR, unpacker=0, steps=0x44, per_ctx=1, set_dvalid=1, last=1), ins(tensix.SETADCXY, counters=tensix.Adc.UNPACK0, mask=15))
+    p.words(ins(tensix.UNPACR, unpacker=0, steps=0x44, per_ctx=1, set_dvalid=1, last=1), ins(tensix.SETADCXY, counters=tensix.Adc.UNPACK0, mask=15),
+            # both branches leave the unpacker configured alike (the config tracker emits only changes)
+            config(cfg.UNPACK[0].x_dim(n), cfg.UNPACK[0].tile_x_dim[0](n), pre_stall=(tensix.Stall.SYNC, tensix.Wait.UNPACK0)))
   p.end(part)
 
 _AM = cfg.ADDR_MOD

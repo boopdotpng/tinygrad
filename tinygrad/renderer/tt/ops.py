@@ -86,22 +86,25 @@ def assign_role(x):
 
 pm_roles = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.NATIVE),), allow_any_len=True, name="x"), assign_role)])
 
-def unpack_in_consumer_loops(x):
-  """A SrcA/SrcB unpack runs once per FPU op that consumes it, so it runs in that op's loops (a constant ones row, or an
-  operand that doesn't depend on a reduce loop, is still unpacked every iteration)."""
-  if (i:=tile_ins(x)) is None or i.op is not TTOps.FPU: return None
+def operands_in_consumer_loops(x):
+  """A register value (SrcA/SrcB, or Dst, which alternates halves every iteration) lives for one iteration of the op that reads
+  it, so its producer runs in that op's loops: a constant ones row, an operand a loop doesn't index, or a broadcast moved into
+  Dst is produced again every iteration. A reduction's accumulator is the exception: its reader runs in fewer loops."""
+  if (i:=tile_ins(x)) is None or i.op not in (TTOps.FPU, TTOps.SFPU): return None
   loops = [r for r in x.ranges if r.axis_type is not AxisType.UPCAST]
-  def widen(u):
-    if (ui:=tile_ins(u)) is None or ui.op is not TTOps.UNPACK or not (missing:=[r for r in loops if r not in u.ranges]): return u
-    return UOp.ins(ui, (*u.src_without_body, *missing), u.dtype)
-  srcs = tuple(widen(u) for u in x.src_without_body)
-  return None if srcs == x.src_without_body else UOp.ins(i, srcs, x.dtype)
+  def register(u):
+    if (ui:=tile_ins(u)) is None: return False
+    return ui.op in (TTOps.UNPACK, TTOps.SFPU) or (ui.op is TTOps.FPU and ui.mode not in ("GAPOOL", "GMPOOL"))
+  widened = {u:UOp.ins(tile_ins(u), (*u.src_without_body, *missing), u.dtype) for a in x.src_without_body for u in tile_operands(a)
+             if register(u) and (missing:=[r for r in loops if r not in u.ranges])}
+  if not widened: return None
+  return UOp.ins(i, tuple(a.substitute(widened) for a in x.src_without_body), x.dtype)
 
-pm_unpack_loops = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.NATIVE),), allow_any_len=True, name="x"), unpack_in_consumer_loops)])
+pm_operand_loops = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.NATIVE),), allow_any_len=True, name="x"), operands_in_consumer_loops)])
 
 def lower_tile_ops(sink):
   sink = graph_rewrite(sink, pm_tile_ops, name="TT tile ops")
-  return graph_rewrite(graph_rewrite(sink, pm_unpack_loops, name="TT unpack loops"), pm_roles, name="TT issuing roles")
+  return graph_rewrite(graph_rewrite(sink, pm_operand_loops, name="TT register operands in their reader's loops"), pm_roles, name="TT issuing roles")
 
 @dataclass(frozen=True)
 class Channel:
@@ -148,26 +151,32 @@ def role_programs(sink) -> dict[str, list[UOp]]:
   waits: dict[UOp, list[UOp]] = defaultdict(list)
   signals: dict[UOp, list[UOp]] = defaultdict(list)
   for e,o in owner.items(): (waits if code(e).op is TTOps.WAIT else signals)[o].append(e)
-  def loops(x): return tuple(sorted(r.arg for r in x.ranges if r.op is Ops.RANGE and r.axis_type is AxisType.LOOP))
   order = {x:i for i,x in enumerate(topo)}
+  # SrcA and SrcB are FIFOs: the FPU takes their banks in the order trisc0 unpacked them, so an unpack into them is ordered as
+  # the FPU op that consumes it
+  fpu_of = {u:x for x in topo if (i:=tile_ins(x)) is not None and i.op is TTOps.FPU for a in x.src_without_body for u in tile_operands(a)
+            if (ui:=tile_ins(u)) is not None and ui.op is TTOps.UNPACK and ui.mode in ("srca", "srcb")}
+  def key(x):
+    y = fpu_of.get(x, x)
+    loops = tuple(sorted(r.arg for r in y.ranges if r.op is Ops.RANGE and r.axis_type is AxisType.LOOP))
+    return (len(loops), loops, order[y], order[x])
   users: dict[UOp, list[UOp]] = defaultdict(list)
   for x in topo:
     for s in dict.fromkeys(x.src): users[s].append(x)
   # a CALL's body is not a node of the graph; an op's WAITs are issued with it, not before it
   deps = {x:len({s for s in x.src if s in order and s not in owner}) for x in topo}
-  ready = [(loops(x), order[x], x) for x in topo if deps[x] == 0 and x not in owner]
+  ready = [(key(x), x) for x in topo if deps[x] == 0 and x not in owner]
   heapq.heapify(ready)
   programs: dict[str, list[UOp]] = defaultdict(list)
   while ready:
-    *_, x = heapq.heappop(ready)
+    _, x = heapq.heappop(ready)
     issued = (*sorted(waits[x], key=order.get), x, *sorted(signals[x], key=order.get))
     for y in issued:
       if isinstance(ins:=code(y), (TileInstruction, ChannelInstruction)): programs[ins.role].append(y)
-    for y in (x, *signals[x]):
-      for u in users[y]:
-        if u in owner: continue
-        deps[u] -= 1
-        if deps[u] == 0: heapq.heappush(ready, (loops(u), order[u], u))
+    for u in users[x]:
+      if u in owner: continue   # events are not counted: they issue with their op
+      deps[u] -= 1
+      if deps[u] == 0: heapq.heappush(ready, (key(u), u))
   if sum(map(len, programs.values())) != sum(isinstance(code(x), (TileInstruction, ChannelInstruction)) for x in topo):
     raise RuntimeError("TT role programs lost an op")
   return programs
@@ -224,6 +233,13 @@ def verify_channels(sink, iterations:int, depth:int, seed:int=0):
   for x in sink.toposort():
     if (i:=tile_ins(x)) is not None and i.op is TTOps.UNPACK and i.mode in ("srca","srcb") and readers[x] != 1:
       raise KernelOptError(f"TT {i.mode} unpack read by {readers[x]} FPU ops, the FPU consumes it once")
+  # and in the order trisc0 unpacked them
+  programs = role_programs(sink)
+  for port in ("srca", "srcb"):
+    unpacked = [x for x in programs.get("trisc0", []) if (i:=tile_ins(x)) is not None and i.mode == port]
+    consumed = [u for x in programs.get("trisc1", []) if (i:=tile_ins(x)) is not None and i.op is TTOps.FPU
+                for a in x.src_without_body for u in tile_operands(a) if (ui:=tile_ins(u)) is not None and ui.mode == port]
+    if unpacked != consumed: raise KernelOptError(f"TT {port} unpacks out of the FPU's order")
   initial = {}
   for node in sink.toposort():
     if isinstance(ins:=code(node), ChannelInstruction):

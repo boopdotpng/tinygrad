@@ -149,6 +149,7 @@ class TileStage(StageOpts):
   bcast: str = ""
   transpose: bool = False   # a SrcA unpack transposes the tile (unpacker 0 only)
   relu: bool = False        # a pack zeroes datums <= 0 on their way to L1 (`packer_relu`)
+  lanes: str = ""           # an SFPU lane reduction: per operand lane (row-major) 'r' reduced or 'k' kept
 
 def lanes(u:UOp):
   return tuple(sorted((r for r in u.ranges if r.axis_type is AxisType.UPCAST), key=lambda r:r.axis_id))
@@ -163,9 +164,10 @@ def storage_lanes(idx):
     return int(delta.vmin)
   return tuple(sorted(lanes(idx), key=stride, reverse=True))
 
-def stage(v, engine, axes, consumer=b"", bcast="", transpose=False, relu=False):
+def stage(v, engine, axes, consumer=b"", bcast="", transpose=False, relu=False, lanes=""):
   space = AddrSpace.LOCAL if engine in ("read", "pack") else AddrSpace.REG
-  return v.stage(*axes, arg=TileStage(None,space,engine=engine,consumer=consumer,bcast=bcast,transpose=transpose,relu=relu)).index(*axes)
+  arg = TileStage(None,space,engine=engine,consumer=consumer,bcast=bcast,transpose=transpose,relu=relu,lanes=lanes)
+  return v.stage(*axes, arg=arg).index(*axes)
 
 def is_stage(x): return x.op is Ops.INDEX and x.src[0].op is Ops.STAGE
 
@@ -281,6 +283,12 @@ def lane_tile(e:UOp, axes) -> UOp:
   if e.dtype is dtypes.bool: return t.ne(t.const_like(0))
   return t if wide is e or e.dtype in dtypes.weaks else t.cast(e.dtype)
 
+def exact_leaves(v:UOp) -> set[UOp]:
+  """The tile reads and reductions a comparison of two values reads through the ALU DAG (`placement.compares_values`): they must
+  reach it as fp32, not rounded to TF32 by a broadcast or a transpose through SrcA/SrcB."""
+  from tinygrad.renderer.tt.placement import compares_values
+  return {x for u in (v, *v.toposort(gate=lambda n:n.op not in (Ops.INDEX, Ops.REDUCE))) if compares_values(u) for x in leaves(u)}
+
 def place(v:UOp, axes:tuple[UOp, ...], plan) -> UOp:
   """Place a value that ends in Dst with lanes `axes`, as `plan` (`placement.Plan`) says: each node of `plan.fpu` is an FPU ELW op,
   everything else one fused SFPU program over fp32 Dst values. Its leaves: tiles unpacked to Dst, FPU results (ELW ops,
@@ -291,17 +299,25 @@ def place(v:UOp, axes:tuple[UOp, ...], plan) -> UOp:
   inner = {u:e for u in v.toposort(gate=lambda n:n.op not in (Ops.INDEX, Ops.REDUCE)) if u is not v and u in plan.fpu and (e:=place_elw(u)) is not None}
   if inner: v = replace_leaves(v, inner)
   subs = {e:lane_tile(e, axes) for e in lane_values(v, axes)}
+  exact = exact_leaves(v)
   for x in leaves(v):
     if in_dst(x):
       if x.src[1:] != axes: raise KernelOptError("TT SFPU operand needs a Dst broadcast")
       subs[x] = x
       continue
+    # SrcA/SrcB hold TF32: a broadcast or transpose through them rounds a fp32 value, wrong for one a comparison or a
+    # transcendental reads (exact broadcasts and transposes are SFPU work not done yet)
+    rounds = x.dtype is dtypes.float32 and x in exact
     if x.op is Ops.REDUCE:
       # a reduction with fewer lanes than the program (softmax's x - max) is broadcast like a tile read: its Dst row goes to L1
       # and comes back through SrcB
-      subs[x] = r if layout(r:=place_reduce(x, plan)) == axes or (mode:=read_mode(r, axes)) is None else \
+      if (r:=place_reduce(x, plan)).src[1:] != axes and read_mode(r, axes) is not None:
+        if x.dtype not in FLOATS: raise KernelOptError(f"TT SFPU operand needs a tile broadcast of {x.dtype}")
+        if rounds: raise KernelOptError("TT exact broadcast of a reduction (SrcB rounds fp32 to TF32)")
+      subs[x] = r if layout(r) == axes or (mode:=read_mode(r, axes)) is None else \
         stage(source(r, "srcb", layout(r), x.key, mode), "movb2d", axes)
     elif layout(x) == axes: subs[x] = source(x, "dst", axes)
+    elif rounds: raise KernelOptError("TT exact broadcast or transpose (SrcA/SrcB round fp32 to TF32)")
     elif x.dtype in FLOATS and (mode:=read_mode(x, axes)): subs[x] = stage(source(x, "srcb", layout(x), x.key, mode), "movb2d", axes)
     elif x.dtype in FLOATS and len(axes) == 2 and layout(x) == axes[::-1]:
       # a transposed tile: unpacker 0 transposes it into SrcA, MOVA2D copies it to Dst
@@ -327,8 +343,9 @@ def place_reduce(red:UOp, plan) -> UOp:
   Padded lanes are the reduction's identity, filled by the unpacker (a masked unpack)."""
   op, v, rngs = red.arg[0], red.src[0], red.src[1:]
   if is_contraction(v, rngs): raise NotImplementedError("TT matmul: dedicated session")
-  if op not in (Ops.ADD, Ops.MAX) or red.dtype not in FLOATS:
-    raise KernelOptError(f"TT {op.name} reduction of {red.dtype}")
+  # the FPU pools float sums (TF32 operands, fp32 Dst). A max is a selection: GMPOOL would return its TF32 rounding, which is no
+  # element of the operand (argmax's x == x.max() finds nothing), so maxes, every other dtype and products reduce on the SFPU
+  if op is not Ops.ADD or red.dtype not in FLOATS: return place_reduce_sfpu(red, plan)
   ident = identity_element(op, red.dtype)
   mask = None
   if v.op is Ops.WHERE and const_arg(v.src[2]) == ident: mask, v = v.src[0], v.src[1]
@@ -337,7 +354,7 @@ def place_reduce(red:UOp, plan) -> UOp:
     col = (layout(v) if is_read(v) else value_lanes(v))[-1]
     if col not in lane: raise KernelOptError("TT reduction over lanes its operand doesn't have")
     rows = place_reduce(red.replace(src=(red.src[0], *(r for r in rngs if r is not col))), plan)
-    return stage(red.replace(src=(rows, col)), "sfpu", ())
+    return stage(red.replace(src=(rows, col)), "sfpulanes", (), lanes="r")
   if len(lane) > 2: raise KernelOptError("TT reduction over more than two tile lanes")
   if is_read(v):
     axes = layout(v)
@@ -356,6 +373,24 @@ def place_reduce(red:UOp, plan) -> UOp:
             transpose=rl is axes[-1])
   ones = stage(stage(red.const_like(1.0), "read", (rl,)), "srcb", (rl,), red.key)
   return stage(red.replace(src=(a*ones, *rngs)), "pool", out)
+
+def place_reduce_sfpu(red:UOp, plan) -> UOp:
+  """A reduction on the SFPU, exact in its dtype: the operand placed in Dst over its own lanes, an SFPU accumulator that combines it
+  into its Dst tile across the reduce loops (ending them, as a pool does), then an SFPU lane reduction over the reduced tile lanes.
+  Padded lanes reach the accumulator as the identity (the WHERE the padding put on the operand, a constant tile mask)."""
+  op, v, rngs = red.arg[0], red.src[0], red.src[1:]
+  if op not in (Ops.ADD, Ops.MAX, Ops.MUL): raise KernelOptError(f"TT {op.name} reduction of {red.dtype}")
+  loops, lane = [r for r in rngs if r.axis_type is not AxisType.UPCAST], [r for r in rngs if r.axis_type is AxisType.UPCAST]
+  whole = {x:read_whole_tiles(x) for x in leaves(v) if is_read(x)}
+  v = replace_leaves(v, whole)
+  axes = layout(v) if is_read(v) else value_lanes(v)
+  if any(r not in axes for r in lane): raise KernelOptError("TT reduction over a lane its operand doesn't have")
+  acc = place(v, axes, plan.substitute(whole, replace_leaves))
+  if acc.src[1:] != axes: raise KernelOptError("TT SFPU reduction operand not in its own lanes")
+  if loops: acc = stage(red.replace(src=(acc, *loops)), "sfpuacc", axes)
+  if not lane: return acc
+  return stage(red.replace(src=(acc, *lane)), "sfpulanes", tuple(a for a in axes if a not in lane),
+               lanes="".join("r" if a in lane else "k" for a in axes))
 
 def read_whole_tiles(idx:UOp) -> UOp:
   """A reduction's read with its in-tile gate dropped: the unpacker masks the padded lanes, the transfer moves whole tiles."""

@@ -24,6 +24,12 @@ from tinygrad.uop.ops import Ops, UOp
 # ops the SFPU decomposes into polynomials: anything they read stays exact fp32 (never rounded to TF32 in SrcA/SrcB), DESIGN.md
 # "fp32-only values never enter SrcA/SrcB"
 TRANSCENDENTAL = {Ops.EXP2, Ops.LOG2, Ops.SIN, Ops.SQRT, Ops.RECIP, Ops.FDIV, Ops.POW}
+def compares_values(u:UOp) -> bool:
+  """An equality of two computed values (x == x.max() in argmax): rounding either one to TF32 makes it false. An order comparison
+  (x < y, maximum) only flips for values within a TF32 ulp, a rounding error like any other; one against a constant keeps its
+  answer (rounding is monotonic and keeps the sign)."""
+  from tinygrad.renderer.tt.ops import const_arg
+  return u.op in (Ops.CMPNE, Ops.CMPEQ) and all(const_arg(s) is None for s in u.src)
 MAX_EXHAUSTIVE = 6
 
 @dataclass(frozen=True)
@@ -41,10 +47,11 @@ class Choice:
   note: str = ""
 
 def fp32_only(sink:UOp) -> set[UOp]:
-  """The ALU nodes a transcendental reads, directly or through other ALU nodes (never through a tile read or a reduction)."""
+  """The ALU nodes a transcendental or a comparison reads, directly or through other ALU nodes (never through a tile read or a
+  reduction)."""
   out: set[UOp] = set()
   for u in sink.toposort():
-    if u.op in TRANSCENDENTAL:
+    if u.op in TRANSCENDENTAL or compares_values(u):
       out |= {n for s in u.src for n in s.toposort(gate=lambda n: n.op not in (Ops.INDEX, Ops.REDUCE))}
   return out
 

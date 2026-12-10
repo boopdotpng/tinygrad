@@ -478,18 +478,78 @@ def select_fpu(s:Step, x:UOp):
       mod = 1 if not last else 1 if phases == 1 else 2 if ph < phases-1 else 3
       word(ins(ELW[i.mode], release=3 if last and ph == phases-1 else 0, broadcast=BCAST[bcast], addr_mod=mod), row.simplify())
 
-def lane_reduce_words(x:UOp, src_row:int, out_row:int) -> list[UOp]:
-  """The SFPU words that finish a reduction the FPU left in one Dst row: its even and odd columns (two SFPU loads) combine, then
-  the eight lanes of the LReg row rotate-reduce (SFPSHFT2); the result lands in column 0 of the output row. Shared by isel and
-  the cost model (which counts them), as `sfpu_program` is."""
-  from tinygrad.renderer.tt.sfpu import _combine, _emit_lanes8, fix_sfpu_hazards
-  kind = {Ops.ADD:"add", Ops.MAX:"max"}[x.src_without_body[0].arg[0]]
-  fmt = tensix.SfpuFormat.INT32
-  w = [ins(tensix.SFPLOAD, lreg=0, format=fmt, addr=src_row), ins(tensix.SFPLOAD, lreg=1, format=fmt, addr=src_row+2),
-       _combine(0, 1, kind)]
-  _emit_lanes8(w, kind)
-  w.append(ins(tensix.SFPSTORE, lreg=0, format=fmt, addr=out_row))
-  return fix_sfpu_hazards(w)
+# How an SFPU reduction combines lanes: the native cross-lane op (sfpu.LANE_REDUCE kind) and the identity's raw bits. SFPSWAP's
+# max compares the raw words as sign-magnitude integers: right for floats and for 1.0/0 bools; a two's complement int is mapped to
+# sign-magnitude order first (`sm_order`, its own inverse).
+def lane_kind(op:Ops, dt) -> tuple[str, int]:
+  if op is Ops.ADD and dt in dtypes.ints: return "iadd", 0
+  if op is Ops.ADD: return "add", 0
+  if op is Ops.MUL and (dtypes.is_float(dt) or dt is dtypes.bool): return "mul", 0x3f800000
+  if op is Ops.MAX: return "max", 0xffffffff   # the least sign-magnitude word
+  raise KernelOptError(f"TT SFPU {op.name} lane reduction of {dt}")
+
+def sm_order(v:UOp, dt) -> UOp:
+  """An int in LRegs as a word whose sign-magnitude order is the int's order (an involution)."""
+  if dt is dtypes.uint32: v = v ^ v.const_like(-2**31)      # unsigned order as two's complement order
+  elif dt not in dtypes.sints: return v                     # narrower unsigned ints load non-negative: already in order
+  return v ^ ((v >> v.const_like(31)) & v.const_like(0x7fffffff))
+
+def lane_reduce_dag(op:Ops, dt, shape:tuple[int, ...], reduced:tuple[bool, ...], src_row:int, out_row:int) -> UOp:
+  """The SFPU program reducing the lanes `reduced` of a Dst tile (row-major lanes `shape`, 16 datums a Dst row) into a tile of the
+  kept lanes at `out_row`. An SFPU load is a footprint: 4 Dst rows of 8 even (or odd) columns, lane 8i+j = row i, column 2j+p.
+  - every lane reduced: combine the footprints, the 4 rows (ROWS4) and the 8 lanes (LANES8): the scalar lands in column 0;
+  - the row lane: combine the footprints of each column parity, then ROWS4: a row of the column results;
+  - the column lane (rows kept): LANES8 leaves row i's result in all its lanes; each output column c = 2j+p takes row c%4 of
+    footprint group c//4 (a lane mask), and ROWS4 moves it up into row 0."""
+  from tinygrad.renderer.tt.sfpu import LANE_REDUCE, L_LANE_X2, SFPUOps, dst_load, dst_store, _sfpu_const_uop
+  kind, ident = lane_kind(op, dt)
+  ld = dtypes.int32 if dt in dtypes.ints else dtypes.float32   # bools are 1.0 / 0 words
+  native = {"add":SFPUOps.FADD, "iadd":SFPUOps.IADD, "mul":SFPUOps.FMUL, "max":SFPUOps.FMAX}[kind]
+  def buf(row:int) -> UOp: return UOp.placeholder((128,), dtypes.float, row, AddrSpace.REG, name="dst")
+  def load(g:int, p:int) -> UOp:
+    v = dst_load(buf(src_row + 4*g + 2*p), ld)
+    return sm_order(v, dt) if kind == "max" and dt in dtypes.ints else v
+  def comb(a:UOp, b:UOp) -> UOp: return UOp.ins(native, (a, b), ld)
+  def lanes(v:UOp, how:str) -> UOp: return UOp.ins(LANE_REDUCE[(how, kind)], (v,), ld)
+  def unmap(v:UOp) -> UOp: return sm_order(v, dt) if kind == "max" and dt in dtypes.ints else v
+  identity = _sfpu_const_uop(UOp.const(ident, dtypes.uint32))
+  lx = UOp.ins(SFPUOps.MOV, (L_LANE_X2,), dtypes.int32)   # 2*lane = 16*row + 2*(column // 2)
+  def c(v:int) -> UOp: return UOp.const(v, dtypes.int32)
+  def first_rows(v:UOp, rows:int) -> UOp:   # a footprint group past the tile's rows reads as the identity
+    return v if rows >= 4 else UOp.ins(SFPUOps.WHERE, (lx < c(16*rows), v, identity), ld)
+  if len(shape) == 1 and shape[0] == 16 and reduced == (True,): shape, reduced = (1, 16), (False, True)
+  if len(shape) != 2 or shape[1] != 16: raise KernelOptError(f"TT SFPU lane reduction of a {shape} tile")
+  if (rows:=shape[0]) > 16: raise KernelOptError(f"TT SFPU lane reduction of {rows} rows (its row results fill one Dst row)")
+  groups = range((rows+3)//4)
+  if reduced == (False, True):
+    sums = [lanes(comb(load(g, 0), load(g, 1)), "lanes8") for g in groups]
+    if rows == 1: return dst_store(unmap(sums[0]), buf(out_row)).sink()
+    outs = []
+    for p in (0, 1):
+      # lane (i, j) of group g holds output column c = 4g+i; parity p's lane j takes c = 2j+p: 2j+p-i == 4g
+      d = ((lx & c(15)) + c(p)).alu(Ops.SUB, lx >> c(4))
+      acc = functools.reduce(comb, [UOp.ins(SFPUOps.WHERE, (d.eq(c(4*g)), v, identity), ld) for g, v in zip(groups, sums)])
+      outs.append(dst_store(unmap(lanes(acc, "rows4")), buf(out_row + 2*p)))
+    return UOp.sink(*outs)
+  if reduced == (True, False):
+    outs = [dst_store(unmap(lanes(first_rows(functools.reduce(comb, [load(g, p) for g in groups]), rows), "rows4")), buf(out_row + 2*p))
+            for p in (0, 1)]
+    return UOp.sink(*outs)
+  if reduced == (True, True):
+    v = first_rows(functools.reduce(comb, [comb(load(g, 0), load(g, 1)) for g in groups]), rows)
+    return dst_store(unmap(lanes(lanes(v, "rows4"), "lanes8")), buf(out_row)).sink()
+  raise KernelOptError(f"TT SFPU lane reduction of lanes {reduced}")
+
+def lane_reduce_words(x:UOp, src_row:int, out_row:int, spill_row:int) -> list[UOp]:
+  """The SFPU words of a lane reduction (`lane_reduce_dag`), rows relative to the Dst offset. Shared by isel and the cost model."""
+  from tinygrad.renderer.tt.sfpu import compile_sfpu_dag, fix_sfpu_hazards
+  red = x.src_without_body[0]
+  (src,) = tile_operands(red.src[0])
+  # which of the operand tile's lanes (row-major) are reduced: 'r' / 'k' per lane (`lower.place_reduce_sfpu`)
+  reduced = tuple(c == "r" for c in tile_ins(x).mode.removeprefix("LANES_"))
+  dag = lane_reduce_dag(red.arg[0], red.dtype, tile_ins(src).shape, reduced, src_row, out_row)
+  dag = graph_rewrite(graph_rewrite(dag, pm_commit_weak, name="TT SFPU dtypes"), pm_lower_weak, name="TT SFPU weak dtypes")
+  return fix_sfpu_hazards(compile_sfpu_dag(dag, spill_base_row=spill_row, spill_rows=2))
 
 def select_lane_reduce(s:Step, x:UOp):
   p = s.p
@@ -497,13 +557,93 @@ def select_lane_reduce(s:Step, x:UOp):
   p.words(*MATH_CONFIG)
   p.push(imm_word(tensix.SETC16, s.dst_base(x), word=cfg.THREAD.dst_offset.word))
   p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.SFPU, wait=tensix.Wait.MATH),
-          *lane_reduce_words(x, s.res.dst[src], s.res.dst[x]),
+          *lane_reduce_words(x, s.res.dst[src], s.res.dst[x], s.res.dst_rows),
           ins(tensix.STALLWAIT, stall=tensix.Stall.SYNC, wait=tensix.Wait.MATH|tensix.Wait.SFPU))
 
-def sfpu_program(x:UOp, leaf_row, out_row:int, spill_base_row:int) -> tuple[list[UOp], list[UOp], int, int]:
-  """The SFPU program of an SFPU tile op: (prologue, body run once per footprint, epilogue nops, footprints). `leaf_row` gives
-  the Dst row of each tile op the ALU DAG reads. Shared by isel and the cost model (which counts its words)."""
-  from tinygrad.renderer.tt.sfpu import build_sfpu_program, compile_sfpu_dag, dst_load, dst_store, param_word, scalar_word, SFPU_ALU
+ACC_X, ACC_A = 0, 512   # template Dst rows of an accumulator's operand and its tile: patched to their runtime rows
+
+def acc_words(x:UOp, first:bool) -> list[UOp]:
+  """The SFPU words of an accumulator step, one footprint at a time: the first iteration of the reduce loops copies the operand
+  into the accumulator tile, the others combine it in (the SFPU ALU op of the dtype: an exact int add, max, ...). Rows are
+  templates (operand at ACC_X, accumulator at ACC_A); `select_sfpu_acc` patches each load and store to its runtime row."""
+  from tinygrad.renderer.tt.sfpu import compile_sfpu_dag, dst_load, dst_store, fix_sfpu_hazards
+  op, dt = Ops[tile_ins(x).mode.removeprefix("ACC_")], x.dtype
+  def buf(row:int) -> UOp: return UOp.placeholder((128,), dtypes.float, row, AddrSpace.REG, name="dst")
+  out = []
+  for f in range(2*ceildiv(prod(tile_ins(x).shape), 64)):
+    off = 4*(f//2) + 2*(f%2)
+    v = dst_load(buf(ACC_X+off), dt)
+    if not first: v = dst_load(buf(ACC_A+off), dt).alu(op, v)
+    out += compile_sfpu_dag(dst_store(v, buf(ACC_A+off)).sink(), spill_base_row=-1, spill_rows=0)
+  if any(w.body.arg.code.op is tensix.TensixOp.SFPSTORE and w.body.arg.code.field("addr") < ACC_A for w in out):
+    raise KernelOptError("TT SFPU accumulator spills")
+  return fix_sfpu_hazards(out)
+
+def select_sfpu_acc(s:Step, x:UOp):
+  """An SFPU accumulator step. Its operand alternates Dst halves every reduce iteration while its tile stays in one (it ends the
+  reduce loops), so the Dst offset is 0 and every load and store carries its runtime row, as the ELW dst field does."""
+  p = s.p
+  (src,) = tile_operands(x.src_without_body[0])
+  acc = [r for r in x.src_without_body[1:] if r.op is Ops.RANGE]
+  base = {ACC_X: s.dst_base(src) + _cc(s.res.dst[src]), ACC_A: s.dst_base(x) + _cc(s.res.dst[x])}
+  p.words(*MATH_CONFIG)
+  p.push(imm_word(tensix.SETC16, _cc(0), word=cfg.THREAD.dst_offset.word))
+  p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.SFPU, wait=tensix.Wait.MATH))
+  first = functools.reduce(operator.and_, [s.subs[r].eq(0) for r in acc], UOp.const(True, dtypes.bool)).simplify()
+  for cond, words in ((first, acc_words(x, True)), (first.logical_not(), acc_words(x, False))):
+    g = p.gate(cond)
+    for w in words:
+      if w.body.arg.code.op in (tensix.TensixOp.SFPLOAD, tensix.TensixOp.SFPSTORE):
+        a = w.body.arg.code.field("addr")
+        t = ACC_A if a >= ACC_A else ACC_X
+        p.push(immediate(modify(w, addr=0)) | (base[t] + _cc(a - t)).simplify())
+      else: p.word(w)
+    p.end(g)
+  p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.SYNC, wait=tensix.Wait.MATH|tensix.Wait.SFPU))
+
+def step_scalars(value:UOp) -> tuple[UOp, list[UOp]]:
+  """The largest parts of an SFPU ALU DAG that depend only on loop and core indices (a loop index as a value, `16*t` of a padding
+  mask): the same at every lane, different per step. Each becomes a step scalar (SFPUOps.LOADS k) that trisc1 computes and writes
+  into the immediates of the SFPLOADIs that load it (`sfpu_word`). Lane-only parts are constant tiles (`lower.lane_tile`)."""
+  from tinygrad.renderer.tt.sfpu import SFPUOps
+  scalars: list[UOp] = []
+  subs: dict[UOp, UOp] = {}
+  @functools.cache
+  def kinds(u:UOp) -> tuple[bool, bool]:   # (reads a loop or core index, reads a lane or a Dst value)
+    if u.op is Ops.CALL: return False, True
+    if u.op is Ops.RANGE and u.axis_type is AxisType.UPCAST: return False, True
+    ks = [kinds(x) for x in u.src]
+    return u.op is Ops.RANGE or any(k[0] for k in ks), any(k[1] for k in ks)
+  def pure(u:UOp) -> bool: return kinds(u) == (True, False)
+  seen: set[UOp] = set()
+  def go(u:UOp):
+    if u in seen or u.op is Ops.CALL: return
+    seen.add(u)
+    if pure(u):
+      subs[u] = UOp.ins(SFPUOps.LOADS, (_cc(len(scalars)),), dtypes.int32 if u.dtype in dtypes.weaks else u.dtype)
+      scalars.append(u)
+    else:
+      for x in u.src: go(x)
+  go(value)
+  return (value.substitute(subs) if subs else value), scalars
+
+def scalar_bits(u:UOp) -> UOp:
+  """A step scalar's 32-bit LReg word: two's complement ints, IEEE floats, a bool as 1.0 / 0 (the SFPU's convention)."""
+  if u.dtype is dtypes.bool: return u.where(_cc(0x3f800000), _cc(0))
+  if dtypes.is_float(u.dtype): return u.cast(dtypes.float32).bitcast(dtypes.int32)
+  return u.cast(dtypes.int32)
+
+def sfpu_word(s:Step, w:UOp, scalars:list[UOp]):
+  """Emit an SFPU word; an SFPLOADI half of a step scalar gets its 16 bits at runtime."""
+  from tinygrad.renderer.tt.sfpu import scalar_word
+  if (t:=scalar_word(w)) is None: return s.p.word(w)
+  k, sh = t
+  s.p.push(immediate(w) | ((scalar_bits(scalars[k]).substitute(s.subs) >> _cc(sh)) & _cc(0xffff)).simplify())
+
+def sfpu_program(x:UOp, leaf_row, out_row:int, spill_base_row:int) -> tuple[list[UOp], list[UOp], int, int, list[UOp]]:
+  """The SFPU program of an SFPU tile op: (prologue, body run once per footprint, epilogue nops, footprints, step scalars).
+  `leaf_row` gives the Dst row of each tile op the ALU DAG reads. Shared by isel and the cost model (which counts its words)."""
+  from tinygrad.renderer.tt.sfpu import build_sfpu_program, compile_sfpu_dag, dst_load, dst_store, param_word, SFPU_ALU
   from tinygrad.codegen.decomp.op import get_simplifying_rewrite_patterns
   from tinygrad.uop.symbolic import symbolic_simple
   n = prod(tile_ins(x).shape)
@@ -514,28 +654,32 @@ def sfpu_program(x:UOp, leaf_row, out_row:int, spill_base_row:int) -> tuple[list
             for u in (u, *u.src) if u.op in (Ops.AFTER, Ops.END) or tile_ins(u) is not None}
   loads = {u:dst_load(dst(leaf_row(tile_operands(u)[0])), u.dtype) for u in leaves}
   value = value.substitute(loads, walk=True)
+  value, scalars = step_scalars(value)
   if value.dtype in dtypes.weaks: value = value.ccast(x.dtype)
-  value = graph_rewrite(graph_rewrite(value, pm_commit_weak, name="TT SFPU dtypes"), pm_lower_weak, name="TT SFPU weak dtypes")
   # floor DIV/MOD (and the rest of what tinygrad's renderers rely on) in terms of the ops the SFPU selects, as `lower_scalar` does
   value = graph_rewrite(value, symbolic_simple+get_simplifying_rewrite_patterns(SFPU_ALU), name="TT SFPU decompositions")
+  value = graph_rewrite(graph_rewrite(value, pm_commit_weak, name="TT SFPU dtypes"), pm_lower_weak, name="TT SFPU weak dtypes")
   value = graph_rewrite(value, pm_sfpu_consts, name="TT SFPU consts")
   dag = dst_store(value, dst(out_row)).sink()
   nfp = 2*ceildiv(n, 64)
   pre, body, nops = build_sfpu_program(compile_sfpu_dag(dag, spill_base_row=spill_base_row, spill_rows=2), nfp)
-  if any(param_word(w) is not None or scalar_word(w) is not None for w in pre+body): raise NotImplementedError("TT SFPU kernel scalars")
-  return pre, body, nops, nfp
+  if any(param_word(w) is not None for w in pre+body): raise NotImplementedError("TT SFPU kernel params")
+  return pre, body, nops, nfp, scalars
 
 def select_sfpu(s:Step, x:UOp):
-  if x.src_without_body[0].op is Ops.REDUCE: return select_lane_reduce(s, x)
+  if tile_ins(x).mode.startswith("ACC_"): return select_sfpu_acc(s, x)
+  if tile_ins(x).mode.startswith("LANES_"): return select_lane_reduce(s, x)
   p = s.p
-  pre, body, nops, nfp = sfpu_program(x, s.res.dst.__getitem__, s.res.dst[x], s.res.dst_rows)
+  pre, body, nops, nfp, scalars = sfpu_program(x, s.res.dst.__getitem__, s.res.dst[x], s.res.dst_rows)
   p.words(*MATH_CONFIG)
   p.push(imm_word(tensix.SETC16, s.dst_base(x), word=cfg.THREAD.dst_offset.word))
   # the FPU and the SFPU run concurrently: an SFPU program reading a Dst value the FPU wrote waits for it (boop-docs FPU.md,
   # FPU_TO_SFPLOAD_GAP: no interlock between them)
-  p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.SFPU, wait=tensix.Wait.MATH), *pre)
+  p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.SFPU, wait=tensix.Wait.MATH))
+  for w in pre: sfpu_word(s, w, scalars)
   r = p.loop(nfp)
-  p.words(*body[:-1], ins(tensix.STALLWAIT, stall=tensix.Stall.MATH, wait=tensix.Wait.SFPU), body[-1])
+  for w in body[:-1]: sfpu_word(s, w, scalars)
+  p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.MATH, wait=tensix.Wait.SFPU), body[-1])
   p.end(r)
   p.words(*[ins(tensix.SFPNOP)]*nops, ins(tensix.STALLWAIT, stall=tensix.Stall.SYNC, wait=tensix.Wait.MATH|tensix.Wait.SFPU))
 

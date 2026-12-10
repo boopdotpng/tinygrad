@@ -74,9 +74,14 @@ def select_stage(idx, st):
     end = value.src[1:]
     op, args = TTOps.FPU, (*value.src[0].src, *(r for r in end if r.axis_type is not AxisType.UPCAST))
     mode = {Ops.ADD:"GAPOOL", Ops.MAX:"GMPOOL"}[value.arg[0]]
+  elif mode == "sfpuacc":
+    # an SFPU accumulator: like a pool, it combines its operand into its Dst tile over the reduce loops, which it ends
+    end = value.src[1:]
+    op, args, mode = TTOps.SFPU, (value.src[0], *end), f"ACC_{value.arg[0].name}"
   elif mode == "movb2d": op, args, mode = TTOps.FPU, (value,), "MOVB2D"
   elif mode == "mova2d": op, args, mode = TTOps.FPU, (value,), "MOVA2D"
   elif mode == "sfpu": op, args = TTOps.SFPU, (value,)
+  elif mode == "sfpulanes": op, args, mode = TTOps.SFPU, (value,), f"LANES_{st.arg.lanes}"
   elif mode == "pack": op, args = TTOps.PACK, (value,)
   else: raise KernelOptError(f"TT unknown stage engine {mode}")
   a = st.arg
@@ -114,7 +119,8 @@ def operands_in_consumer_loops(x):
     if (ui:=tile_ins(u)) is None: return False
     # the stream engine sends each slot of a write once: an OUT's PACK fills a slot every time the OUT drains one
     if i.op is TTOps.OUT: return ui.op is TTOps.PACK
-    return ui.op in (TTOps.UNPACK, TTOps.SFPU) or (ui.op is TTOps.FPU and ui.mode not in ("GAPOOL", "GMPOOL"))
+    return (ui.op is TTOps.UNPACK or (ui.op is TTOps.SFPU and not ui.mode.startswith("ACC_")) or
+            (ui.op is TTOps.FPU and ui.mode not in ("GAPOOL", "GMPOOL")))
   widened = {u:UOp.ins(tile_ins(u), (*u.src_without_body, *missing), u.dtype) for a in x.src_without_body for u in tile_operands(a)
              if register(u) and (missing:=[r for r in loops if r not in u.ranges])}
   if not widened: return None

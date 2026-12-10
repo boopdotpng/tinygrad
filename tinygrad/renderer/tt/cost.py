@@ -42,11 +42,13 @@ SEM_LATENCY = 10.0       # overlap.json#epilogue-sync: T1 -> T2 Dst handoff
 def sfpu_cost(x:UOp) -> tuple[float, float]:
   """An SFPU program's (fixed, work) cycles: its words, prologue once and body once per footprint (`isel.sfpu_program`, the
   same build isel emits; hazard NOPs included)."""
-  from tinygrad.renderer.tt.isel import lane_reduce_words, sfpu_program
-  # a lane reduce: its words at placeholder rows (the rows don't change the count)
-  if x.src_without_body[0].op.name == "REDUCE": return MATH_SETUP + STALLWAIT, SFPU_WORD * len(lane_reduce_words(x, 0, 16))
+  from tinygrad.renderer.tt.isel import acc_words, lane_reduce_words, sfpu_program
+  # a lane reduction / an accumulator step: its words at placeholder rows (the rows don't change the count). An accumulator's
+  # first step copies, the rest combine: charge the combine
+  if (mode:=tile_ins(x).mode).startswith("LANES_"): return MATH_SETUP + STALLWAIT, SFPU_WORD * len(lane_reduce_words(x, 0, 16, 32))
+  if mode.startswith("ACC_"): return MATH_SETUP + STALLWAIT, SFPU_WORD * len(acc_words(x, False))
   rows:dict = {}
-  pre, body, nops, nfp = sfpu_program(x, lambda u: rows.setdefault(u, 16*len(rows)), 240, 256)
+  pre, body, nops, nfp, _ = sfpu_program(x, lambda u: rows.setdefault(u, 16*len(rows)), 240, 256)
   return MATH_SETUP + STALLWAIT, SFPU_WORD * (len(pre) + nops + nfp*len(body))
 
 @functools.cache

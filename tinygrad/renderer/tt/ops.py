@@ -62,7 +62,8 @@ def select_stage(idx, st):
   if tuple(axes) != idx.src[1:]: raise KernelOptError("TT non-identity stage index")
   shape = tuple(int(r.vmax)+1 for r in axes)
   mode, end = st.arg.engine, ()
-  if mode == "read" and const_arg(value) is not None: op, args = TTOps.FILL, (value,)   # a constant tile: trisc0 stores it
+  # a constant tile (one value, or a function of the lanes alone: `lower.lane_tile`): trisc0 stores it
+  if mode == "read" and value.op is not Ops.INDEX: op, args = TTOps.FILL, (value, *axes)
   elif mode == "read": op, args = TTOps.IN, tile_address(value, axes)
   elif mode in ("srca","srcb","dst"): op, args = TTOps.UNPACK, (value, *axes)   # its lanes, row-major: a masked unpack reads them
   elif mode == "elw":
@@ -176,12 +177,14 @@ def tile_gate(x) -> UOp:
   gates = dedup(tile_gate(p) for arg in x.src_without_body for p in tile_operands(arg))
   return functools.reduce(operator.and_, gates) if gates else UOp.const(True, dtypes.bool)
 
-def tile_operands(arg):
-  """The tile ops whose values `arg` (an operand of a tile op) reads: directly, or through an SFPU ALU DAG."""
-  if tile_ins(arg) is not None: return [arg]
+@functools.cache
+def tile_operands(arg) -> tuple[UOp, ...]:
+  """The tile ops whose values `arg` (an operand of a tile op) reads: directly, or through an SFPU ALU DAG (memoized: the DAG
+  shares subexpressions, and an unmemoized walk is exponential in them)."""
+  if tile_ins(arg) is not None: return (arg,)
   if arg.op in (Ops.AFTER, Ops.END, Ops.REDUCE): return tile_operands(arg.src[0])
-  if arg.op in GroupOp.ALU or arg.op in (Ops.CAST, Ops.BITCAST): return dedup(p for s in arg.src for p in tile_operands(s))
-  return []
+  if arg.op in GroupOp.ALU or arg.op in (Ops.CAST, Ops.BITCAST): return tuple(dedup(p for s in arg.src for p in tile_operands(s)))
+  return ()
 
 def role_programs(sink) -> dict[str, list[UOp]]:
   """A role's program: the tile and channel ops it issues, in a priority topological order of the graph (as tinygrad's

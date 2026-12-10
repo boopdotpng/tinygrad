@@ -42,8 +42,9 @@ SEM_LATENCY = 10.0       # overlap.json#epilogue-sync: T1 -> T2 Dst handoff
 def sfpu_cost(x:UOp) -> tuple[float, float]:
   """An SFPU program's (fixed, work) cycles: its words, prologue once and body once per footprint (`isel.sfpu_program`, the
   same build isel emits; hazard NOPs included)."""
-  from tinygrad.renderer.tt.isel import sfpu_program
-  if x.src_without_body[0].op.name == "REDUCE": return MATH_SETUP, 40   # lane reduce: two loads, a combine, 3 shuffles, a store
+  from tinygrad.renderer.tt.isel import lane_reduce_words, sfpu_program
+  # a lane reduce: its words at placeholder rows (the rows don't change the count)
+  if x.src_without_body[0].op.name == "REDUCE": return MATH_SETUP + STALLWAIT, SFPU_WORD * len(lane_reduce_words(x, 0, 16))
   rows:dict = {}
   pre, body, nops, nfp = sfpu_program(x, lambda u: rows.setdefault(u, 16*len(rows)), 240, 256)
   return MATH_SETUP + STALLWAIT, SFPU_WORD * (len(pre) + nops + nfp*len(body))

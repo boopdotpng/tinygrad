@@ -595,6 +595,10 @@ def _trunc(x:UOp) -> UOp:
   truncated = UOp.ins(SFPUOps.CAST_I2F,(integer,),x.dtype)
   return UOp.ins(SFPUOps.WHERE,(small,_binary(SFPUOps.OR,truncated,_binary(SFPUOps.AND,a,0x80000000)),a),x.dtype)
 
+# the tinygrad ALU ops `_SFPU_ISEL` selects: the generic decompositions rewrite everything else into them (floor DIV/MOD)
+SFPU_ALU = (Ops.ADD, Ops.SUB, Ops.MUL, Ops.NEG, Ops.MAX, Ops.MULACC, Ops.AND, Ops.OR, Ops.XOR, Ops.SHL, Ops.SHR, Ops.TRUNCDIV, Ops.TRUNCMOD,
+            Ops.CMPLT, Ops.CMPEQ, Ops.CMPNE, Ops.WHERE, Ops.EXP2, Ops.LOG2, Ops.SIN, Ops.SQRT, Ops.RECIP, Ops.TRUNC, Ops.THREEFRY)
+
 _SFPU_ISEL = PatternMatcher([
   # runtime scalar (Variable) arg: same raw 32-bit lane layout as LOADI (two's complement ints, IEEE fp32)
   (UPat(Ops.PARAM, name="p"), lambda p: UOp.ins(SFPUOps.LOADP, (_cc(p.arg.slot),), p.dtype)

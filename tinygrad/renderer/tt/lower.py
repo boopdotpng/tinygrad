@@ -255,6 +255,32 @@ DST_ENGINES = ("elw", "pool", "movb2d", "mova2d", "sfpu", "dst")
 
 def in_dst(x:UOp) -> bool: return is_stage(x) and x.src[0].arg.engine in DST_ENGINES
 
+def lane_values(v:UOp, axes) -> list[UOp]:
+  """The largest parts of an ALU DAG computed from the tile's lanes alone (triu's `col < row`, an arange): no tile read, reduction
+  or loop index, so each is the same constant tile at every step."""
+  def pure(u:UOp) -> bool:
+    nodes = u.toposort(gate=lambda n:n.op not in (Ops.INDEX, Ops.REDUCE))
+    rngs = [n for n in nodes if n.op is Ops.RANGE]
+    return bool(rngs) and all(r in axes for r in rngs) and not any(x.op in (Ops.INDEX, Ops.REDUCE) for n in nodes for x in (n, *n.src))
+  out: list[UOp] = []
+  seen: set[UOp] = set()
+  def go(u:UOp):
+    if u in seen or u.op in (Ops.INDEX, Ops.REDUCE): return
+    seen.add(u)
+    if pure(u): out.append(u)
+    else:
+      for s in u.src: go(s)
+  go(v)
+  return out
+
+def lane_tile(e:UOp, axes) -> UOp:
+  """A lane value as a constant tile in Dst: trisc0 fills it once (`isel.select_fill` evaluates it per datum), the unpacker reads
+  it. A tile holds 32-bit datums: a bool or narrower value is filled as int32 and narrowed on the SFPU."""
+  wide = e if e.dtype.itemsize == 4 and e.dtype not in dtypes.weaks else e.cast(dtypes.float32 if dtypes.is_float(e.dtype) else dtypes.int32)
+  t = stage(stage(wide, "read", axes), "dst", axes)
+  if e.dtype is dtypes.bool: return t.ne(t.const_like(0))
+  return t if wide is e or e.dtype in dtypes.weaks else t.cast(e.dtype)
+
 def place(v:UOp, axes:tuple[UOp, ...], plan) -> UOp:
   """Place a value that ends in Dst with lanes `axes`, as `plan` (`placement.Plan`) says: each node of `plan.fpu` is an FPU ELW op,
   everything else one fused SFPU program over fp32 Dst values. Its leaves: tiles unpacked to Dst, FPU results (ELW ops,
@@ -264,7 +290,7 @@ def place(v:UOp, axes:tuple[UOp, ...], plan) -> UOp:
   # FPU nodes inside the program: their Dst results are leaves of the SFPU program
   inner = {u:e for u in v.toposort(gate=lambda n:n.op not in (Ops.INDEX, Ops.REDUCE)) if u is not v and u in plan.fpu and (e:=place_elw(u)) is not None}
   if inner: v = replace_leaves(v, inner)
-  subs = {}
+  subs = {e:lane_tile(e, axes) for e in lane_values(v, axes)}
   for x in leaves(v):
     if in_dst(x):
       if x.src[1:] != axes: raise KernelOptError("TT SFPU operand needs a Dst broadcast")

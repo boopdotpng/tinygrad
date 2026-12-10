@@ -120,16 +120,17 @@ def operands_in_consumer_loops(x):
 pm_operand_loops = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.NATIVE),), allow_any_len=True, name="x"), operands_in_consumer_loops)])
 
 def one_reader_per_input(ctx:dict, x):
-  """The stream engine publishes one full count per CB, so an IN feeds one tile op: every other reader of the same tile (x - x
-  unpacks it into SrcA and SrcB) gets its own copy, a CB and a stream of its own. A PACK's CB can have several readers: the
-  TRISCs signal each channel themselves."""
+  """The stream engine publishes one full count per CB, so an IN feeds one role: its readers on that role share one channel
+  (x * x unpacks one slot into SrcA and SrcB, waiting before the first unpack and freeing after the last, `role_programs`). A
+  reader on another role (a copy beside a compute) gets its own copy of the IN, a CB and a stream of its own."""
   if (i:=tile_ins(x)) is None or i.op in (TTOps.IN, TTOps.FILL): return None
-  subs = {}
+  subs, role = {}, issuers[i.op]
   for a in x.src_without_body:
     for p in tile_operands(a):
       if (pi:=tile_ins(p)).op is not TTOps.IN or p in subs: continue
-      if (n:=ctx.setdefault(p, [0]))[0]: subs[p] = UOp.ins(replace(pi, consumer=b"%d" % n[0]), p.src_without_body, p.dtype)
-      n[0] += 1
+      readers = ctx.setdefault(p, {})
+      if role not in readers: readers[role] = None if not readers else UOp.ins(replace(pi, consumer=role.encode()), p.src_without_body, p.dtype)
+      if readers[role] is not None: subs[p] = readers[role]
   return UOp.ins(i, tuple(a.substitute(subs) for a in x.src_without_body), x.dtype) if subs else None
 
 pm_one_reader = PatternMatcher([(UPat(Ops.CALL, src=(UPat(Ops.NATIVE),), allow_any_len=True, name="x"), one_reader_per_input)])
@@ -146,12 +147,18 @@ class Channel:
   producer: bytes
   consumer: bytes
 
+SHARED = b"shared:"   # Channel.consumer of a channel every reader on one role shares (an IN's)
+
 @dataclass(frozen=True)
 class ChannelInstruction:
   op: TTOps
   role: str
   channel: Channel
   free: bool
+  op_key: bytes = b""   # the tile op it synchronizes
+
+  @property
+  def shared(self) -> bool: return self.channel.consumer.startswith(SHARED)
 
 def tile_ins(x):
   return x.body.arg.code if x.op is Ops.CALL and x.body.op is Ops.NATIVE and isinstance(x.body.arg.code, TileInstruction) else None
@@ -213,6 +220,12 @@ def role_programs(sink) -> dict[str, list[UOp]]:
       if deps[u] == 0: heapq.heappush(ready, (key(u), u))
   if sum(map(len, programs.values())) != sum(isinstance(code(x), (TileInstruction, ChannelInstruction)) for x in topo):
     raise RuntimeError("TT role programs lost an op")
+  # a shared channel's readers on a role are one consumer: it waits before the first of them and frees after the last
+  for role, prog in programs.items():
+    keep: dict[tuple, UOp] = {}
+    for y in prog:
+      if isinstance(e:=code(y), ChannelInstruction) and e.shared and (e.op is TTOps.SIGNAL or (e.op, e.channel) not in keep): keep[(e.op, e.channel)] = y
+    programs[role] = [y for y in prog if not (isinstance(e:=code(y), ChannelInstruction) and e.shared) or keep[(e.op, e.channel)] is y]
   return programs
 
 def event_owner(sink) -> dict[UOp, UOp]:
@@ -236,14 +249,16 @@ def discover_edges(ctx, x):
               (TTOps.UNPACK,TTOps.SFPU):"UNPACK_TO_DEST", (TTOps.UNPACK,TTOps.PACK):"UNPACK_TO_DEST", (TTOps.FPU,TTOps.PACK):"MATH_PACK",
               (TTOps.SFPU,TTOps.PACK):"MATH_PACK"}.get((prod.op,consumer.op))
       if kind is None: raise KernelOptError(f"TT unsupported channel {prod.op} to {consumer.op}")
-      ch = Channel(kind,p.key,x.key)
+      # an IN's readers on one role share its channel (`one_reader_per_input`): the engine fills the CB once per slot
+      ch = Channel(kind,p.key,SHARED+consumer.role.encode() if prod.op is TTOps.IN else x.key)
       ctx[p][ch] = True
       ctx[x][ch] = False
 
 def synchronize(ctx, x):
   if x not in ctx: return None
   role = tile_ins(x).role
-  def event(op, ch, free, *deps): return UOp.ins(ChannelInstruction(op,role,ch,free),deps,dtypes.void)
+  # tagged with their op: a shared channel's WAITs have no sources and would otherwise hash-cons into one event of one reader
+  def event(op, ch, free, *deps): return UOp.ins(ChannelInstruction(op,role,ch,free,x.key),deps,dtypes.void)
   waits = tuple(event(TTOps.WAIT,ch,free) for ch,free in ctx[x].items())
   issued = x.replace(src=(*x.src,*waits))
   return issued.after(*(event(TTOps.SIGNAL,ch,not free,issued) for ch,free in ctx[x].items()))

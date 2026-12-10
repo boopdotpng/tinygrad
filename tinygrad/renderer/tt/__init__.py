@@ -80,6 +80,11 @@ class TTRenderer(ISARenderer):
     from tinygrad.renderer.tt.lower import is_block, schedule_tiles, stage_tiles
     from tinygrad.renderer.tt.ops import insert_sync, lower_tile_ops, verify_channels
     from tinygrad.renderer.tt.isel import channel_depth, select_roles
+    # no 64-bit datums anywhere in Tensix (L1 formats, Src/Dst, the SFPU are 32-bit at most): a kernel that stores, loads or casts
+    # one is refused here, not half-lowered
+    wide = {dt for u in sink.toposort() if u.op in (Ops.PARAM, Ops.CAST, Ops.BITCAST, Ops.LOAD, Ops.STORE) and u.dtype not in dtypes.weaks
+            and (dt:=u.dtype) in (dtypes.int64, dtypes.uint64, dtypes.float64)}
+    if wide: raise NotImplementedError(f"TT has no 64-bit datums: {', '.join(sorted(map(str, wide)))} unsupported")
     tried: dict[int, tuple[float, UOp]] = {}
     for block in BLOCKS:
       synced = insert_sync(lower_tile_ops(stage_tiles(schedule_tiles(sink, self, block))))

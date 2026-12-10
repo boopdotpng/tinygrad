@@ -13,7 +13,7 @@ from tinygrad.codegen.opt import KernelOptError
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import ceildiv, round_up
 from tinygrad.renderer.tt.dst import config
-from tinygrad.renderer.tt.isa import ins, immediate
+from tinygrad.renderer.tt.isa import ins, immediate, modify
 from tinygrad.renderer.tt.lower import is_block
 from tinygrad.renderer.tt.ops import (Channel, ChannelInstruction, TTOps, code, const_arg, event_owner, role_programs, tile_gate, tile_ins,
                                       tile_operands)
@@ -426,7 +426,11 @@ def select_fpu(s:Step, x:UOp):
   if i.mode not in ELW: raise NotImplementedError(f"TT FPU {i.mode}")
   bcast = tile_ins(tile_operands(x.src_without_body[1])[0]).bcast
   p.words(*math_config(0 if bcast in ("row", "scalar") else 8))
-  p.push(imm_word(tensix.SETC16, s.dst_base(x), word=cfg.THREAD.dst_offset.word))
+  # the Dst offset moves per Dst half only: changing it per tile inside a block gives zeros (boop-docs PIPE.md "Legality"), so a
+  # block's tile is the ELW dst field and the ZEROACC face, built at runtime
+  half = (s.iter(s.res.loops[x]) & _cc(1)) * DST_HALF_ROWS
+  row = _cc(s.res.dst[x]) + s.tile(x) * s.res.dst_stride
+  p.push(imm_word(tensix.SETC16, half, word=cfg.THREAD.dst_offset.word))
   p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.MATH, wait=tensix.Wait.SRCA_VLD|tensix.Wait.SRCB_VLD))
   if bcast == "col":
     # the row vector sits in SrcB row 16: transpose it into column 0 of rows 16..31, and start SrcB (and its carriage return)
@@ -434,13 +438,16 @@ def select_fpu(s:Step, x:UOp):
     p.words(ins(tensix.TRNSPSRCB), ins(tensix.SETRWC, srcb=8, mask=2), ins(tensix.INCRWC, srcb=8, cr=2))
   blocks, phases = tile_rows(x)//8, PHASES[i.mode]
   # ELWMUL adds every fidelity phase into Dst: its faces start cleared (an undefined Dst row reads as zero)
+  def word(w:UOp, value:UOp):   # a constant word, or the word with its row field filled in at runtime
+    if value.op is Ops.CONST: p.word(modify(w, **{"where" if w.body.arg.code.op is tensix.TensixOp.ZEROACC else "dst": value.arg}))
+    else: p.push(immediate(w) | value)
   if i.mode == "ELWMUL":
-    p.words(*[ins(tensix.ZEROACC, mode=1, fp32=1, addr_mod=0, where=s.res.dst[x]//16+f) for f in range(ceildiv(tile_rows(x), 16))])
+    for f in range(ceildiv(tile_rows(x), 16)): word(ins(tensix.ZEROACC, mode=1, fp32=1, addr_mod=0), (row // _cc(16) + _cc(f)).simplify())
   for ph in range(phases):
     for b in range(blocks):
       last = b == blocks-1
       mod = 1 if not last else 1 if phases == 1 else 2 if ph < phases-1 else 3
-      p.word(ins(ELW[i.mode], release=3 if last and ph == phases-1 else 0, broadcast=BCAST[bcast], addr_mod=mod, dst=s.res.dst[x]))
+      word(ins(ELW[i.mode], release=3 if last and ph == phases-1 else 0, broadcast=BCAST[bcast], addr_mod=mod), row.simplify())
 
 def select_lane_reduce(s:Step, x:UOp):
   """The SFPU finishes a reduction the FPU left in one Dst row: its even and odd columns (two SFPU loads) combine, then the

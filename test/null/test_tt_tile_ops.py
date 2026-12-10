@@ -144,12 +144,21 @@ class TestTTTileOps(unittest.TestCase):
       for s in derive(synced):
         if s.cores > 1: self.assertEqual(s.cores, prod(grid(synced)))
 
-  def test_shared_input_own_stream(self):
-    # x - x unpacks one tile into SrcA and SrcB: the engine publishes one full count per CB, so each reader gets its own IN
+  def test_shared_input_one_stream(self):
+    # x - x unpacks one tile into SrcA and SrcB: one IN, one stream, one channel; trisc0 waits once and frees once per slot
+    from tinygrad.renderer.tt.ops import role_programs, code, ChannelInstruction
     synced = lower(kernel(lambda a,b: a-a, (16,16), (16,16)))
-    reads = [s for s in derive(synced) if not s.write]
-    self.assertEqual(len(reads), 2)
-    self.assertEqual(len({s.counter for s in reads}), 2)
+    self.assertEqual(len([s for s in derive(synced) if not s.write]), 1)
+    events = [(e.op, e.free) for x in role_programs(synced)["trisc0"] if isinstance(e:=code(x), ChannelInstruction)]
+    self.assertEqual(events, [(TTOps.WAIT, False), (TTOps.SIGNAL, True)])
+    for seed in range(4): verify_channels(synced, 3, lambda kind: 2, seed)
+
+  def test_no_64bit_datums(self):
+    from tinygrad import dtypes
+    with patch.object(Device.get_class("NULL"), "tile_shape", (16,16)), Context(DEV="NULL"):
+      x = Tensor.empty(16, dtype=dtypes.int64).realize()
+      ast = preprocess_logical_sink(next(c.body for c in (x+1).schedule_linear().src if c.op is Ops.CALL and c.body.op is Ops.SINK))
+    with self.assertRaisesRegex(NotImplementedError, "64-bit"): REN.lower_sink(ast)
 
   def test_small_tile_pack_stays_in_slot(self):
     # a PACR reads 4 Dst rows unless its read mask says fewer: a 16-datum tile packs one row of 16, not 64 datums over the next CB

@@ -460,7 +460,8 @@ def select_pack(s:Step, x:UOp):
 def commit_bare_consts(u:UOp):
   """A bare (weak) const beside a concrete operand takes its dtype: the SFPU loads it as that format."""
   if not any(c.op is Ops.CONST and c.dtype in dtypes.weaks for c in u.src): return None
-  if (dt:=next((c.dtype for c in u.src if c.dtype not in dtypes.weaks), None)) is None: return None
+  # a WHERE's condition is not one of its values: its constants take the other value's dtype
+  if (dt:=next((c.dtype for c in (u.src[1:] if u.op is Ops.WHERE else u.src) if c.dtype not in dtypes.weaks), None)) is None: return None
   return commit_weak_consts(u, dt)
 
 pm_sfpu_consts = PatternMatcher([(UPat(GroupOp.ALU, name="u"), commit_bare_consts)])

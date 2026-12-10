@@ -1,6 +1,6 @@
 # TT backend status (test/runtime/test_ops.py on card 0)
 
-**137 passed, 236 failed, 3 skipped**, ~40 s, no hangs (was 114 / 259 with two hanging tests at the start of this session).
+**142 passed, 231 failed, 3 skipped**, ~40 s, no hangs (was 114 / 259 with two hanging tests at the start of this session).
 
 ## Pipeline steps
 1. Schedule (`lower.schedule_tiles`): PADTO/SPLIT→UPCAST lanes, merged tile index, round-robin SPLIT→GLOBAL over 138 cores.
@@ -30,8 +30,12 @@
   (SrcA/SrcB are float-only: integer reductions and broadcasts need SFPU paths).
 - 12 pack needs tile transpose (outer-product results like (1,65)/(45,1) stored transposed, interpolate).
 - 7 integer MOD (`unallocated SFPU operand`), 6 MUL reductions (prod).
-- wrong values: clip, double_slice, masked_fill, pow (int paths), cast/div_int/hardswish (shape (N,)), cancelling sums
-  (GAPOOL rounds relative to the largest term; the test tolerance scales with the output).
+- **Wrong values (fix first, silent):** small slices `test_slice_in_bounds_1dim/_multidim`, `test_slice_with_none`,
+  `test_slice_int_indexing`, `test_double_slice` (tiny tiles, likely the gather path or (1,16) small reads at an offset);
+  `test_sub` (NaN - NaN gives 0: the FPU treats NaN as a large number), `test_cast`, `test_div_int` (int paths),
+  `test_log_softmax` shape (45,), `test_mulacc_with_zero_strides` (2x: a reduce over an expanded value), `test_depthwise_conv2d`,
+  backward passes of `max/min` (NaN), `std` (-inf), `sum_relu`, `rmsnorm`, `minimum`, `lerp`; scalar losses (bce, nll,
+  cross-entropy inf); cancelling sums (GAPOOL rounds relative to the largest term; the tolerance scales with the output).
 
 ## Known hangs
 None in test_ops. A hang fails in 2 s and the cores reboot; `smi.py -r` if a card won't boot.

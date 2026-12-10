@@ -200,6 +200,7 @@ def read_mode(v, axes) -> str|None:
   return None
 
 FLOATS = (dtypes.float, dtypes.half, dtypes.bfloat16)  # the formats SrcA/SrcB hold
+TF32_EXACT = (dtypes.half, dtypes.bfloat16)             # the floats a TF32 Src register holds without rounding
 
 def is_read(v): return v.op is Ops.INDEX and v.src[0].op is Ops.PARAM
 
@@ -343,9 +344,10 @@ def place_reduce(red:UOp, plan) -> UOp:
   Padded lanes are the reduction's identity, filled by the unpacker (a masked unpack)."""
   op, v, rngs = red.arg[0], red.src[0], red.src[1:]
   if is_contraction(v, rngs): raise NotImplementedError("TT matmul: dedicated session")
-  # the FPU pools float sums (TF32 operands, fp32 Dst). A max is a selection: GMPOOL would return its TF32 rounding, which is no
-  # element of the operand (argmax's x == x.max() finds nothing), so maxes, every other dtype and products reduce on the SFPU
-  if op is not Ops.ADD or red.dtype not in FLOATS: return place_reduce_sfpu(red, plan)
+  # the FPU pools float sums (TF32 operands, fp32 Dst), and maxes of floats TF32 holds exactly (fp16, bf16). A max is a selection:
+  # of fp32 values GMPOOL would return a TF32 rounding, no element of the operand (argmax's x == x.max() finds nothing), so fp32
+  # maxes, every other dtype and products reduce on the SFPU
+  if red.dtype not in FLOATS or not (op is Ops.ADD or (op is Ops.MAX and red.dtype in TF32_EXACT)): return place_reduce_sfpu(red, plan)
   ident = identity_element(op, red.dtype)
   mask = None
   if v.op is Ops.WHERE and const_arg(v.src[2]) == ident: mask, v = v.src[0], v.src[1]
@@ -371,7 +373,8 @@ def place_reduce(red:UOp, plan) -> UOp:
   if mask is None and prod(int(r.vmax)+1 for r in axes) < 256: mask = UOp.const(True, dtypes.bool)
   a = stage(mem if mask is None else UOp(Ops.WHERE, (mask, mem, mem.const_like(ident))), "srca", axes, red.key,
             transpose=rl is axes[-1])
-  ones = stage(stage(red.const_like(1.0), "read", (rl,)), "srcb", (rl,), red.key)
+  # the ones row is fp32 whatever the operand's float format (1.0 is exact in all of them; a constant tile holds 32-bit datums)
+  ones = stage(stage(UOp.const(1.0, dtypes.float32), "read", (rl,)), "srcb", (rl,), red.key)
   return stage(red.replace(src=(a*ones, *rngs)), "pool", out)
 
 def place_reduce_sfpu(red:UOp, plan) -> UOp:

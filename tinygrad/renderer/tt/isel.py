@@ -393,8 +393,8 @@ def select_sfpu(s:Step, x:UOp):
   def dst(row:int) -> UOp: return UOp.placeholder((round_up(n, 128),), dtypes.float, row, AddrSpace.REG, name="dst")
   value = x.src_without_body[0]
   # the leaves of the ALU DAG are the Dst tiles unpacked for it (each behind the AFTER of its synchronization)
-  leaves = {u for u in value.toposort(gate=lambda u: u.op is not Ops.AFTER and tile_ins(u) is None)
-            for u in (u, *u.src) if u.op is Ops.AFTER or tile_ins(u) is not None}
+  leaves = {u for u in value.toposort(gate=lambda u: u.op not in (Ops.AFTER, Ops.END) and tile_ins(u) is None)
+            for u in (u, *u.src) if u.op in (Ops.AFTER, Ops.END) or tile_ins(u) is not None}
   loads = {u:dst_load(dst(s.res.dst[tile_operands(u)[0]]), u.dtype) for u in leaves}
   value = value.substitute(loads, walk=True)
   if value.dtype in dtypes.weaks: value = value.ccast(x.dtype)

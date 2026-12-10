@@ -26,8 +26,9 @@ Goal: a lean lowering that stays in UOps end to end and uses tinygrad's own mach
 - **Storage rules** (`default_tile_layout`, `stage_tile_layout`):
   - tile the last two non-singleton dims; a last dim narrower than 16 merges into the one before it
     (conv weights are `(Cout, Cin·kh·kw)`, NCHW with small W is `(N, C, H·W)`);
-  - a per-row reduction result (softmax max/sum, norm statistics) is a column `(*outer, S, 1)`, heads/batch outside
-    the tile: what a row reduce leaves in Dst and a column broadcast reads. Matmul / dW / matvec outputs stay matrices.
+  - a per-row reduction result (softmax max/sum, norm statistics) is a row vector `(*outer, 1, S)` of `(1,16)` tiles,
+    heads/batch outside the tile: what a row reduce leaves in Dst (GAPOOL of the transposed tile fills one Dst row) and what
+    a column broadcast reads (TRNSPSRCB turns it into SrcB column 0). Matmul / dW / matvec outputs stay matrices.
 - **Tagged calls.** `CallInfo.tag` + `Compiled.lower_call` swap a tagged CALL's body before inlining. Convs (fwd, dx, dw)
   are tagged; `conv.py` lowers them to per-image im2col / col2im + one matmul. Pooling is untagged for now.
 

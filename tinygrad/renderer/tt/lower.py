@@ -205,7 +205,11 @@ def place(v:UOp, axes:tuple[UOp, ...]) -> UOp:
   if v.op is Ops.REDUCE: return place_reduce(v)
   subs = {}
   for x in leaves(v):
-    if x.op is Ops.REDUCE: subs[x] = place_reduce(x)
+    if x.op is Ops.REDUCE:
+      # a reduction with fewer lanes than the program (softmax's x - max) is broadcast like a tile read: its Dst row goes to L1
+      # and comes back through SrcB
+      subs[x] = r if layout(r:=place_reduce(x)) == axes or (mode:=read_mode(r, axes)) is None else \
+        stage(source(r, "srcb", layout(r), x.key, mode), "movb2d", axes)
     elif layout(x) == axes: subs[x] = source(x, "dst", axes)
     elif x.dtype in FLOATS and (mode:=read_mode(x, axes)): subs[x] = stage(source(x, "srcb", layout(x), x.key, mode), "movb2d", axes)
     else: raise KernelOptError(f"TT SFPU operand needs a tile {'transpose' if x.dtype in FLOATS else f'broadcast of {x.dtype}'}")
@@ -265,7 +269,8 @@ def pack_store(idx,v):
   # data movement: a tile read in the output's lane order is written back from its L1 slot, no compute
   if is_read(v) and storage_lanes(v) == axes: return idx.store(stage(v, "read", axes))
   v = place(v, axes)
-  if v.src[1:] != axes: raise KernelOptError("TT pack needs tile transpose")
+  # a staged block is row-major over its lanes: the stored tile must be too (a row in Dst can't be packed as a column)
+  if v.src[1:] != axes or any(lane_stride(idx, r) != lane_stride(v, r) for r in axes): raise KernelOptError("TT pack needs tile transpose")
   return idx.store(stage(v,"pack",axes))
 
 pm_output = PatternMatcher([(UPat(Ops.INDEX, name="idx").store(UPat.var("v")), pack_store)])

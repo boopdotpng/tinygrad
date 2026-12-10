@@ -123,8 +123,9 @@ def _read_coords(u:UOp) -> tuple[UOp, ...]|None:
 
 def reduce_column_layout(shape:tuple[sint, ...], value:UOp, out_idxs:tuple[UOp, ...], dev) -> TileLayout|None:
   """A reduction along the tile columns of its input, one value per input tile row (softmax max/sum, norm statistics), is stored as a
-  column vector (*outer, S, 1): the layout a row reduce leaves in Dst and a column broadcast reads, with outer dims (heads, batch)
-  outside the tile instead of packed into its rows. Anything else (matmul, dW, reductions over tile rows) returns None."""
+  row vector (*outer, 1, S) of (1, tc) tiles: the row a row reduce leaves in Dst (the FPU pools the transposed tile into one Dst row)
+  and the row vector a column broadcast reads (transposed into SrcB column 0), with outer dims (heads, batch) outside the tile
+  instead of packed into its rows. Anything else (matmul, dW, reductions over tile rows) returns None."""
   if (ts := dev_tile_shape(dev)) is None or not shape or not all_int(shape) or 0 in shape: return None
   rngs = [i for i in out_idxs if i.op is Ops.RANGE]
   if not rngs or out_idxs[-1] is not rngs[-1]: return None
@@ -157,8 +158,8 @@ def reduce_column_layout(shape:tuple[sint, ...], value:UOp, out_idxs:tuple[UOp, 
     if m.op is Ops.MUL and any((ra := reads(a)) and not any(per_row[v] for v in ra) and any(per_row[v] for v in reads(b))
                                for a, b in (m.src, m.src[::-1])): return None
   ishape = tuple(int(x) for x in shape)
-  view = (*(d for d in ishape[:-1] if d != 1), ishape[-1], 1)
-  return TileLayout(ishape, view, (row_tile(ishape[-1], ts[0]), ts[1]))
+  view = (*(d for d in ishape[:-1] if d != 1), 1, ishape[-1])
+  return TileLayout(ishape, view, (1, ts[1]))
 
 _stage_cache: dict[UOp, TileLayout|None] = {}
 def _stage_layout_cached(stage:UOp) -> TileLayout|None:

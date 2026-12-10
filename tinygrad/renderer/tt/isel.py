@@ -218,6 +218,7 @@ def lane_prefix(mask:UOp, lane:UOp) -> UOp:
   """How many lanes from 0 a mask keeps, for a mask that keeps a prefix of `lane` (a padded tile's valid lanes)."""
   n, size = _cc(int(lane.vmax)+1), int(lane.vmax)+1
   for c in mask.split_uop(Ops.AND):
+    if any(r.axis_type is AxisType.UPCAST and r is not lane for r in c.ranges): continue  # another lane's clause
     if lane not in c.ranges: k = c.where(_cc(size), _cc(0))
     elif c.op is Ops.CMPLT and lane not in c.src[1].ranges:
       a0, d = c.src[0].substitute({lane:lane.const_like(0)}).simplify(), (c.src[0].substitute({lane:lane.const_like(1)})-c.src[0].substitute({lane:lane.const_like(0)})).simplify()
@@ -260,32 +261,36 @@ def select_unpack(s:Step, x:UOp):
 
 def masked_unpack(s:Step, x:UOp, value:UOp, n:int, dt):
   """A SrcA unpack whose padded lanes read as the reduction's identity: fill the bank with it (0 or -inf), then unpack only the
-  valid prefix of the masked lane. A prefix of rows is one short unpack; a prefix of columns is one unpack per row (16 datums
-  apart in L1 and in SrcA, so the transposed rows land as columns)."""
+  valid lanes, a prefix of the tile's rows and of its columns. Whole rows are one short unpack; a prefix of columns is one unpack
+  per row (16 datums apart in L1 and in SrcA, so with a transpose the rows land as columns)."""
   i, p, (mask, _, ident) = tile_ins(x), s.p, value.src
   if i.mode != "srca" or (fill:=const_arg(ident)) not in (0.0, -math.inf): raise KernelOptError(f"TT masked {i.mode} unpack filling {fill}")
-  if len(lanes:=[r for r in mask.ranges if r.axis_type is AxisType.UPCAST]) != 1: raise KernelOptError("TT unpack mask over several lanes")
+  axes = [r for r in x.src_without_body[1:] if r.op is Ops.RANGE and r.axis_type is AxisType.UPCAST]
+  row_lane, col_lane = (axes[0], axes[1]) if len(axes) == 2 else (None, axes[0])
   rows, cols = (i.shape[0], i.shape[1]) if len(i.shape) == 2 else (1, i.shape[0])
-  # the mask is over the reduced lane: the tile's columns exactly when the reduction reads it transposed
-  per_row = i.transpose
-  valid = lane_prefix(mask.substitute(s.subs).simplify(), lanes[0])
-  full = s.p.loop(valid.eq(n if not per_row else cols).cast(dtypes.int32))
+  if any(r not in axes for r in mask.ranges if r.axis_type is AxisType.UPCAST): raise KernelOptError("TT unpack mask over another lane")
+  m = mask.substitute(s.subs).simplify()
+  nr = lane_prefix(m, row_lane) if row_lane is not None and row_lane in mask.ranges else _cc(rows)
+  nc = lane_prefix(m, col_lane) if col_lane in mask.ranges else _cc(cols)
+  full = s.p.loop((nr.eq(rows) & nc.eq(cols)).cast(dtypes.int32))
   p.words(ins(tensix.SETADCXX, counters=tensix.Adc.UNPACK0, x_end=n-1), ins(tensix.STALLWAIT, stall=tensix.Stall.UNPACK, wait=tensix.Wait.TRISC_CFG),
           ins(tensix.UNPACR, unpacker=0, steps=1, per_ctx=1, set_dvalid=1, last=1))
   p.end(full)
-  part = s.p.loop(valid.ne(n if not per_row else cols).cast(dtypes.int32))
+  part = s.p.loop((nr.ne(rows) | nc.ne(cols)).cast(dtypes.int32))
   p.word(ins(tensix.UNPACR_NOP, unpacker=0, bank_clear=1, fill_neg_inf=int(fill == -math.inf), mode=1))
-  if not per_row:
-    p.push(imm_word(tensix.SETADCXX, (valid*_cc(cols) - _cc(1)) << _cc(10), counters=tensix.Adc.UNPACK0))
+  if col_lane not in mask.ranges and not i.transpose:
+    p.push(imm_word(tensix.SETADCXX, (nr*_cc(cols) - _cc(1)) << _cc(10), counters=tensix.Adc.UNPACK0))
     p.words(ins(tensix.STALLWAIT, stall=tensix.Stall.UNPACK, wait=tensix.Wait.TRISC_CFG),
             ins(tensix.UNPACR, unpacker=0, steps=1, per_ctx=1, set_dvalid=1, last=1))
   else:
     p.words(config(cfg.UNPACK[0].x_dim(cols), cfg.UNPACK[0].tile_x_dim[0](cols), pre_stall=(tensix.Stall.SYNC, tensix.Wait.UNPACK0)),
             ins(tensix.SETADCXY, counters=tensix.Adc.UNPACK0, mask=15))
-    p.push(imm_word(tensix.SETADCXX, (valid - _cc(1)) << _cc(10), counters=tensix.Adc.UNPACK0))
+    p.push(imm_word(tensix.SETADCXX, (nc - _cc(1)) << _cc(10), counters=tensix.Adc.UNPACK0))
     p.word(ins(tensix.STALLWAIT, stall=tensix.Stall.UNPACK, wait=tensix.Wait.TRISC_CFG))
-    for r in range(rows): p.word(ins(tensix.UNPACR, unpacker=0, steps=0x44, per_ctx=1, set_dvalid=int(r == rows-1), last=1))
-    p.word(ins(tensix.SETADCXY, counters=tensix.Adc.UNPACK0, mask=15))
+    r = p.loop(nr - _cc(1))
+    p.word(ins(tensix.UNPACR, unpacker=0, steps=0x44, per_ctx=1, last=1))
+    p.end(r)
+    p.words(ins(tensix.UNPACR, unpacker=0, steps=0x44, per_ctx=1, set_dvalid=1, last=1), ins(tensix.SETADCXY, counters=tensix.Adc.UNPACK0, mask=15))
   p.end(part)
 
 _AM = cfg.ADDR_MOD
@@ -325,9 +330,25 @@ def select_pool(s:Step, x:UOp):
   if i.mode == "GAPOOL": p.words(ins(tensix.GAPOOL, mode=1, addr_mod=5, dst=dst), ins(tensix.GAPOOL, release=3, mode=1, addr_mod=6, dst=dst))
   else: p.word(ins(tensix.GMPOOL, release=3, addr_mod=4, dst=dst))
 
+def select_movb2d(s:Step, x:UOp):
+  """A broadcast SrcB operand copied into Dst: MOVB2D broadcasts SrcB's row 0 to 8 Dst rows (row, scalar), or moves 4 rows of a
+  column-0 broadcast at a time (col: the row vector TRNSPSRCB turned into column 0 of rows 16..31). SrcB is then released."""
+  i, p, dst = tile_ins(x), s.p, s.res.dst[x]
+  bcast = tile_ins(tile_operands(x.src_without_body[0])[0]).bcast
+  p.words(MATH_CONFIG[0], POOL_CONFIG)
+  p.push(imm_word(tensix.SETC16, s.half(x), word=cfg.THREAD.dst_offset.word))
+  p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.MATH, wait=tensix.Wait.SRCB_VLD))
+  rows = tile_rows(x)
+  if bcast == "col":
+    p.word(ins(tensix.TRNSPSRCB))
+    p.words(*[ins(tensix.MOVB2D, src=SRCB_COL_ROW+r, addr_mod=4, mode=0b101, dst=dst+r) for r in range(0, rows, 4)])
+  else: p.words(*[ins(tensix.MOVB2D, src=0, addr_mod=4, mode=0b010|int(bcast == "scalar"), dst=dst+r) for r in range(0, rows, 8)])
+  p.word(ins(tensix.SETRWC, release=2, mask=0))
+
 def select_fpu(s:Step, x:UOp):
   i, p = tile_ins(x), s.p
   if i.mode in ("GAPOOL", "GMPOOL"): return select_pool(s, x)
+  if i.mode == "MOVB2D": return select_movb2d(s, x)
   if i.mode not in ELW: raise NotImplementedError(f"TT FPU {i.mode}")
   bcast = tile_ins(tile_operands(x.src_without_body[1])[0]).bcast
   p.words(*math_config(0 if bcast in ("row", "scalar") else 8))
@@ -347,7 +368,24 @@ def select_fpu(s:Step, x:UOp):
       mod = 1 if not last else 1 if phases == 1 else 2 if ph < phases-1 else 3
       p.word(ins(ELW[i.mode], release=3 if last and ph == phases-1 else 0, broadcast=BCAST[bcast], addr_mod=mod, dst=s.res.dst[x]))
 
+def select_lane_reduce(s:Step, x:UOp):
+  """The SFPU finishes a reduction the FPU left in one Dst row: its even and odd columns (two SFPU loads) combine, then the
+  eight lanes of the LReg row rotate-reduce (SFPSHFT2); the result lands in column 0 of the output row."""
+  from tinygrad.renderer.tt.sfpu import _combine, _emit_lanes8, fix_sfpu_hazards
+  p, red = s.p, x.src_without_body[0]
+  (src,) = tile_operands(red.src[0])
+  kind = {Ops.ADD:"add", Ops.MAX:"max"}[red.arg[0]]
+  fmt, row = tensix.SfpuFormat.INT32, s.res.dst[src]
+  w = [ins(tensix.SFPLOAD, lreg=0, format=fmt, addr=row), ins(tensix.SFPLOAD, lreg=1, format=fmt, addr=row+2), _combine(0, 1, kind)]
+  _emit_lanes8(w, kind)
+  w.append(ins(tensix.SFPSTORE, lreg=0, format=fmt, addr=s.res.dst[x]))
+  p.words(*MATH_CONFIG)
+  p.push(imm_word(tensix.SETC16, s.half(x), word=cfg.THREAD.dst_offset.word))
+  p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.SFPU, wait=tensix.Wait.MATH), *fix_sfpu_hazards(w),
+          ins(tensix.STALLWAIT, stall=tensix.Stall.SYNC, wait=tensix.Wait.MATH|tensix.Wait.SFPU))
+
 def select_sfpu(s:Step, x:UOp):
+  if x.src_without_body[0].op is Ops.REDUCE: return select_lane_reduce(s, x)
   from tinygrad.renderer.tt.sfpu import build_sfpu_program, compile_sfpu_dag, dst_load, dst_store, param_word, scalar_word
   p, n = s.p, prod(tile_ins(x).shape)
   def dst(row:int) -> UOp: return UOp.placeholder((round_up(n, 128),), dtypes.float, row, AddrSpace.REG, name="dst")
@@ -366,7 +404,9 @@ def select_sfpu(s:Step, x:UOp):
   if any(param_word(w) is not None or scalar_word(w) is not None for w in pre+body): raise NotImplementedError("TT SFPU kernel scalars")
   p.words(*MATH_CONFIG)
   p.push(imm_word(tensix.SETC16, s.half(x), word=cfg.THREAD.dst_offset.word))
-  p.words(ins(tensix.SETRWC, mask=15), *pre)
+  # the FPU and the SFPU run concurrently: an SFPU program reading a Dst value the FPU wrote waits for it (boop-docs FPU.md,
+  # FPU_TO_SFPLOAD_GAP: no interlock between them)
+  p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.SFPU, wait=tensix.Wait.MATH), *pre)
   r = p.loop(nfp)
   p.words(*body[:-1], ins(tensix.STALLWAIT, stall=tensix.Stall.MATH, wait=tensix.Wait.SFPU), body[-1])
   p.end(r)

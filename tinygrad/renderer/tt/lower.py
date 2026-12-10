@@ -157,13 +157,15 @@ def read_mode(v, axes) -> str|None:
     if len(axes) == 2 and lanes[0] == axes[0]: return "col"
   return None
 
+FLOATS = (dtypes.float, dtypes.half, dtypes.bfloat16)  # the formats SrcA/SrcB hold
+
 def is_read(v): return v.op is Ops.INDEX and v.src[0].op is Ops.PARAM
 
 def place_elw(x:UOp) -> UOp|None:
   """An FPU ELW op: ADD/SUB/MUL of two float tiles read from memory. The operand with every lane goes to SrcA; the other
   is read by SrcB, broadcast if it has fewer lanes (SrcB is the only port that broadcasts: a - b with a broadcast is
   -(b - a), the negation an SFPU epilogue on the Dst result)."""
-  if x.op not in (Ops.ADD, Ops.SUB, Ops.MUL) or x.dtype not in (dtypes.float, dtypes.half, dtypes.bfloat16): return None
+  if x.op not in (Ops.ADD, Ops.SUB, Ops.MUL) or x.dtype not in FLOATS: return None
   a, b = x.src
   if not (is_read(a) and is_read(b)): return None
   if (swap:=len(layout(a)) < len(layout(b))): a, b = b, a
@@ -199,12 +201,14 @@ def place(v:UOp, axes:tuple[UOp, ...]) -> UOp:
   So an add or mul that feeds an SFPU op (a decomposed transcendental's polynomial, an epilogue) stays in that SFPU program,
   never rounded to TF32 on the FPU."""
   if (elw:=place_elw(v)) is not None: return elw if is_stage(elw) else stage(elw, "sfpu", axes)
+  # a broadcast operand reaches Dst through SrcB: MOVB2D broadcasts a row to 8 rows and/or column 0 across a row
   if v.op is Ops.REDUCE: return place_reduce(v)
   subs = {}
   for x in leaves(v):
     if x.op is Ops.REDUCE: subs[x] = place_reduce(x)
     elif layout(x) == axes: subs[x] = source(x, "dst", axes)
-    else: raise KernelOptError("TT SFPU operand needs a tile broadcast or transpose")
+    elif x.dtype in FLOATS and (mode:=read_mode(x, axes)): subs[x] = stage(source(x, "srcb", layout(x), x.key, mode), "movb2d", axes)
+    else: raise KernelOptError(f"TT SFPU operand needs a tile {'transpose' if x.dtype in FLOATS else f'broadcast of {x.dtype}'}")
     if subs[x].src[1:] != axes: raise KernelOptError("TT SFPU operand needs a tile broadcast or transpose")
   return stage(replace_leaves(v, subs), "sfpu", axes)
 
@@ -224,12 +228,18 @@ def place_reduce(red:UOp) -> UOp:
   Padded lanes are the reduction's identity, filled by the unpacker (a masked unpack)."""
   op, v, rngs = red.arg[0], red.src[0], red.src[1:]
   if is_contraction(v, rngs): raise NotImplementedError("TT matmul: dedicated session")
-  if op not in (Ops.ADD, Ops.MAX) or red.dtype not in (dtypes.float, dtypes.half, dtypes.bfloat16):
+  if op not in (Ops.ADD, Ops.MAX) or red.dtype not in FLOATS:
     raise KernelOptError(f"TT {op.name} reduction of {red.dtype}")
   ident = identity_element(op, red.dtype)
   mask = None
   if v.op is Ops.WHERE and const_arg(v.src[2]) == ident: mask, v = v.src[0], v.src[1]
-  if (lane:=[r for r in rngs if r.axis_type is AxisType.UPCAST]) and len(lane) != 1: raise KernelOptError("TT reduction over two tile lanes")
+  if len(lane:=[r for r in rngs if r.axis_type is AxisType.UPCAST]) == 2:
+    # the FPU reduces the loops and the tile's rows, leaving one Dst row; the SFPU reduces that row's lanes
+    col = (layout(v) if is_read(v) else value_lanes(v))[-1]
+    if col not in lane: raise KernelOptError("TT reduction over lanes its operand doesn't have")
+    rows = place_reduce(red.replace(src=(red.src[0], *(r for r in rngs if r is not col))))
+    return stage(red.replace(src=(rows, col)), "sfpu", ())
+  if len(lane) > 2: raise KernelOptError("TT reduction over more than two tile lanes")
   if is_read(v):
     axes = layout(v)
     mem = stage(read_whole_tiles(v), "read", axes)

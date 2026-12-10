@@ -52,7 +52,7 @@ def select_stage(idx, st):
   mode, end = st.arg.engine, ()
   if mode == "read" and const_arg(value) is not None: op, args = TTOps.READ, (value,)   # a constant tile: the reader fills its slot
   elif mode == "read": op, args = TTOps.READ, tile_address(value, axes)
-  elif mode in ("srca","srcb","dst"): op, args = TTOps.UNPACK, (value,)
+  elif mode in ("srca","srcb","dst"): op, args = TTOps.UNPACK, (value, *axes)   # its lanes, row-major: a masked unpack reads them
   elif mode == "elw":
     op, args = TTOps.FPU, value.src
     mode = {Ops.ADD:"ELWADD", Ops.SUB:"ELWSUB", Ops.MUL:"ELWMUL"}[value.op]
@@ -61,6 +61,7 @@ def select_stage(idx, st):
     end = value.src[1:]
     op, args = TTOps.FPU, (*value.src[0].src, *(r for r in end if r.axis_type is not AxisType.UPCAST))
     mode = {Ops.ADD:"GAPOOL", Ops.MAX:"GMPOOL"}[value.arg[0]]
+  elif mode == "movb2d": op, args, mode = TTOps.FPU, (value,), "MOVB2D"
   elif mode == "sfpu": op, args = TTOps.SFPU, (value,)
   elif mode == "pack": op, args = TTOps.PACK, (value,)
   else: raise KernelOptError(f"TT unknown stage engine {mode}")
@@ -132,7 +133,7 @@ def tile_gate(x) -> UOp:
 def tile_operands(arg):
   """The tile ops whose values `arg` (an operand of a tile op) reads: directly, or through an SFPU ALU DAG."""
   if tile_ins(arg) is not None: return [arg]
-  if arg.op in (Ops.AFTER, Ops.END): return tile_operands(arg.src[0])
+  if arg.op in (Ops.AFTER, Ops.END, Ops.REDUCE): return tile_operands(arg.src[0])
   if arg.op in GroupOp.ALU or arg.op in (Ops.CAST, Ops.BITCAST): return dedup(p for s in arg.src for p in tile_operands(s))
   return []
 

@@ -6,7 +6,7 @@ from tinygrad.codegen import preprocess_logical_sink
 from tinygrad.helpers import Context, Target
 from tinygrad.renderer.tt import TTRenderer
 from tinygrad.renderer.tt.lower import schedule_tiles, stage_tiles
-from tinygrad.renderer.tt.ops import ChannelInstruction, TTOps, insert_sync, lower_tile_ops, tile_ins, verify_channels
+from tinygrad.renderer.tt.ops import ChannelInstruction, TTOps, insert_sync, lower_tile_ops, tile_ins, verify_src_fifos
 from tinygrad.renderer.tt.isel import select_roles
 from tinygrad.renderer.tt.streams import derive
 from tinygrad.uop.ops import AxisType, Ops
@@ -33,7 +33,7 @@ class TestTTTileOps(unittest.TestCase):
         events = [x.body.arg.code for x in synced.toposort() if x.op is Ops.CALL and isinstance(x.body.arg.code, ChannelInstruction)]
         # wait+signal on each side of every channel: IN->UNPACK (two for an ELW), UNPACK->SFPU (Dst), math->PACK, PACK->OUT
         self.assertEqual(len(events), 16)
-        for seed in range(16): verify_channels(synced, 4, lambda kind: 2, seed)
+        verify_src_fifos(synced)
         progs, _, cores = select_roles(synced)
         self.assertEqual(cores, 138)
         # BRISC / NCRISC run the stream engine: only the TRISCs get programs
@@ -57,7 +57,7 @@ class TestTTTileOps(unittest.TestCase):
             per_core[c] += int(gate.substitute({core:core.const_like(c), loop:loop.const_like(i)}).simplify().arg)
         self.assertEqual(sum(per_core), tiles)
         self.assertLessEqual(max(per_core)-min(per_core), 1)
-        for seed in range(8): verify_channels(synced, 3, lambda kind: 2, seed)
+        verify_src_fifos(synced)
 
   def test_two_tile_axes_fill_grid(self):
     # 3 batches x 5 column tiles: the tile index covers both axes
@@ -87,7 +87,7 @@ class TestTTTileOps(unittest.TestCase):
     tried = search(sched, cands)
     self.assertEqual(len(tried), 2)
     self.assertEqual(tried[0].plan.fpu, frozenset(cands))
-    for c in tried: verify_channels(insert_sync(lower_tile_ops(stage_tiles(sched, c.plan))), 3, lambda kind: 2)
+    for c in tried: verify_src_fifos(insert_sync(lower_tile_ops(stage_tiles(sched, c.plan))))
 
   def test_transcendental_operands_stay_exact(self):
     # a product feeding exp stays in the fp32 SFPU program, never a TF32 ELWMUL
@@ -126,7 +126,7 @@ class TestTTTileOps(unittest.TestCase):
     for s in derive(synced):
       self.assertEqual((s.per_slot, s.total, s.cores), (4, 138, 138))
       self.assertEqual(set(requests(s)), {4096})
-    for seed in range(8): verify_channels(synced, 3, lambda kind: 2, seed)
+    verify_src_fifos(synced)
     self.assertLess(estimate(synced).cycles, estimate(flat).cycles)
     # a block that doesn't divide the tiles, or would leave cores idle, shrinks
     self.assertEqual([r for r in lower(kernel(lambda a,b: a+b, (139*16,16), (139*16,16)), 4).toposort() if is_block(r)], [])
@@ -151,7 +151,7 @@ class TestTTTileOps(unittest.TestCase):
     self.assertEqual(len([s for s in derive(synced) if not s.write]), 1)
     events = [(e.op, e.free) for x in role_programs(synced)["trisc0"] if isinstance(e:=code(x), ChannelInstruction)]
     self.assertEqual(events, [(TTOps.WAIT, False), (TTOps.SIGNAL, True)])
-    for seed in range(4): verify_channels(synced, 3, lambda kind: 2, seed)
+    verify_src_fifos(synced)
 
   def test_no_64bit_datums(self):
     from tinygrad import dtypes

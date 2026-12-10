@@ -274,47 +274,19 @@ def insert_sync(sink):
   graph_rewrite(sink, pm_channels, ctx=edges, name="TT channels")
   return graph_rewrite(sink, pm_sync, ctx=edges, bottom_up=True, name="TT channel synchronization")
 
-def verify_channels(sink, iterations:int, depth, seed:int=0):
-  """Run one coroutine per issuer, using independent full/free credits on every channel."""
-  import random
-  # depth: slots per channel, a function of its kind (L1 CBs and Dst halves differ)
-  if iterations < 1: raise KernelOptError("TT invalid channel simulation bounds")
-  # SrcA/SrcB hand over by hardware dvalid, which the FPU op reading them clears: one unpack per FPU read
+def verify_src_fifos(sink):
+  """SrcA/SrcB are FIFOs the FPU drains (DESIGN.md "Hardware facts"): each SrcA/SrcB unpack has exactly one FPU reader, and trisc0
+  unpacks each port in the order trisc1's FPU consumes it. Either broken is a hang on the card (`x**3`), so it is a compile error
+  here. Deadlock and channel balance are checked by running the kernel, on a card or in ttsim: the roles are fixed programs on
+  single-producer, single-consumer channels, so a kernel that deadlocks does so on every run."""
   readers = Counter(p for x in sink.toposort() if (i:=tile_ins(x)) is not None and i.op is TTOps.FPU
                     for arg in x.src_without_body for p in tile_operands(arg))
   for x in sink.toposort():
     if (i:=tile_ins(x)) is not None and i.op is TTOps.UNPACK and i.mode in ("srca","srcb") and readers[x] != 1:
       raise KernelOptError(f"TT {i.mode} unpack read by {readers[x]} FPU ops, the FPU consumes it once")
-  # and in the order trisc0 unpacked them
   programs = role_programs(sink)
   for port in ("srca", "srcb"):
     unpacked = [x for x in programs.get("trisc0", []) if (i:=tile_ins(x)) is not None and i.mode == port]
     consumed = [u for x in programs.get("trisc1", []) if (i:=tile_ins(x)) is not None and i.op is TTOps.FPU
                 for a in x.src_without_body for u in tile_operands(a) if (ui:=tile_ins(u)) is not None and ui.mode == port]
     if unpacked != consumed: raise KernelOptError(f"TT {port} unpacks out of the FPU's order")
-  initial = {}
-  for node in sink.toposort():
-    if isinstance(ins:=code(node), ChannelInstruction):
-      initial[ins.channel,False], initial[ins.channel,True] = 0, depth(ins.channel.kind)
-  credits = initial.copy()
-  def run(program):
-    for _ in range(iterations):
-      for x in program:
-        if isinstance(ins:=code(x), ChannelInstruction):
-          key = ins.channel,ins.free
-          if ins.op is TTOps.WAIT:
-            while not credits[key]: yield False
-            credits[key] -= 1
-          else: credits[key] += 1
-        yield True
-  rng = random.Random(seed)
-  roles = [run(program) for program in role_programs(sink).values()]
-  while roles:
-    rng.shuffle(roles)
-    progress = False
-    for role in roles.copy():
-      advanced = next(role,None)
-      if advanced is None: roles.remove(role)
-      progress |= advanced is not False
-    if not progress: raise KernelOptError("TT channel deadlock")
-  if credits != initial: raise KernelOptError("TT unbalanced channel")

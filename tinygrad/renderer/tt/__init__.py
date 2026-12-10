@@ -78,8 +78,8 @@ class TTRenderer(ISARenderer):
     from tinygrad.codegen.opt import KernelOptError
     from tinygrad.renderer.tt.cost import estimate
     from tinygrad.renderer.tt.lower import is_block, schedule_tiles, stage_tiles
-    from tinygrad.renderer.tt.ops import insert_sync, lower_tile_ops, verify_channels
-    from tinygrad.renderer.tt.isel import channel_depth, select_roles
+    from tinygrad.renderer.tt.ops import insert_sync, lower_tile_ops, verify_src_fifos
+    from tinygrad.renderer.tt.isel import select_roles
     # no 64-bit datums anywhere in Tensix (L1 formats, Src/Dst, the SFPU are 32-bit at most): a kernel that stores, loads or casts
     # one is refused here, not half-lowered
     wide = {dt for u in sink.toposort() if u.op in (Ops.PARAM, Ops.CAST, Ops.BITCAST, Ops.LOAD, Ops.STORE) and u.dtype not in dtypes.weaks
@@ -94,7 +94,7 @@ class TTRenderer(ISARenderer):
         if B == 1: raise
     cycles, synced = min(tried.values(), key=lambda t: t[0])
     if DEBUG >= 3: print("TT blocks: " + "  ".join(f"B={B} {c:.0f}" for B, (c, _) in tried.items()))
-    verify_channels(synced, iterations=4, depth=channel_depth)
+    verify_src_fifos(synced)
     progs, ctrl_bytes, cores = select_roles(synced)
     roles = tuple(UOp.ins(Role(role, ctrl_bytes), prog.src, dtypes.void) for role, prog in progs.items()) + stream_roles(synced, ctrl_bytes)
     return UOp(Ops.SINK, src=roles, arg=sink.arg), (cores, 1, 1)

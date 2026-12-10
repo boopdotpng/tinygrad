@@ -52,12 +52,15 @@ Operand reads: whole tile · transposed tile · row broadcast · column broadcas
 4. **Placement: legal → choose → materialize** (section below). A PM tags each compute node with the engines that
    may run it; one pure function over the SINK picks the cheapest assignment; a PM inserts a move (`STAGE`) on every
    edge whose producer and consumer spaces differ. `STAGE(AddrSpace.LOCAL)` = L1 circular buffer,
-   `STAGE(AddrSpace.REG)` = SrcA / SrcB / Dst. Still a plain UOp graph, still `eval_uop_sink`-able.
+   `STAGE(AddrSpace.REG)` = SrcA / SrcB / Dst. Still a plain UOp graph.
 5. **TT ops.** A PM replaces each staged node by one TT op (vocabulary below). Loops stay `RANGE`/`END`.
 6. **Roles.** A PM assigns every TT op to the one RISC that issues it (fixed by op, table below). Still one graph.
 7. **Sync.** A PM over cross-role edges inserts `WAIT`/`SIGNAL` (below). No lifetime tables, no hand ordering.
-8. **Verify.** `sim.py` runs the synced TT-op graph, one coroutine per role under random interleavings: values match the logical kernel, every channel's counts balance,
-   no deadlock, L1 / Dst / semaphores fit (`KernelOptError` otherwise). Isel never runs on an unverified schedule.
+8. **Verify.** Compile-time checks are invariants only: L1 / Dst / semaphores fit, and SrcA/SrcB unpacks have one FPU reader each, in
+   the FPU's order (`ops.verify_src_fifos`); `KernelOptError` otherwise. Values, sync and deadlock are checked by running the
+   kernel, on a card or in ttsim (bit-exact with silicon, and it stops at undefined behaviour such as a missing stall), as tinygrad
+   checks AMD code on hardware and MOCKGPU. No third model of the machine: the roles are fixed programs on single-producer,
+   single-consumer channels, so a kernel that deadlocks does so on every run, and one run of each loop shape finds it.
 9. **Isel.** Per-role PatternMatchers, TT op → RV32 / Tensix (`rv32.py`, `sfpu.py`, `dst.py`, `isa.py`, `tiles.py`),
    roughly 1:1. Tile addresses via `TileLayout.view_coords_to_phys` (tile base + lane offset). Isel decides nothing.
 
@@ -391,8 +394,8 @@ The old backend was correct but slow for three reasons. Each is a hard rule, che
      latency.
    - The reader issues blocks i+1 and i+2 before the consumer finishes block i; the writer drains behind the packer.
    - The cost model trades slot bytes × depth × CBs against the accumulators' L1 at opt time.
-   - Step 8's sim checks the reader can run ahead by the full depth. A schedule where every role waits on the
-     previous one in lockstep is a failure, not a pass.
+   - The reader must run ahead by the full depth: a schedule where every role waits on the previous one in lockstep is
+     a failure, not a pass (measure it with `TT_PMC`).
 3. **Use the whole chip.** 138 worker cores (14×10 minus CQ/DMA, column 13 has 8 rows; read from
    the device: `ren.target.props` `workers`; never hardcoded). The default policy fills the grid: `GLOBAL` splits until
    `cores × work-per-core` covers the kernel, and a kernel left on < ~all cores needs a cost-model reason (too
@@ -447,7 +450,7 @@ simplest kernel, then widen coverage; never finish one step for every op before 
   opts; each core runs the same role programs with its core id substituted for those ranges, and multicast falls out
   of step 3 (an address that doesn't use a `GLOBAL` axis). Single core is merely the grid of size 1. Every kernel
   goes through the multi-core path from the first commit.
-- Rough order of coverage (each one in sim at step 8, then on hardware): elementwise FPU and SFPU maps on the full
+- Rough order of coverage (each one in ttsim or on hardware): elementwise FPU and SFPU maps on the full
   grid → row/col reductions incl. split reductions (softmax, RMSNorm, partial tiles) → matmul via `OptOps.TC`,
   transposed B, prologue/epilogue, K slabs with ≥ 2-deep CBs → data movement (gather, pad, flatten, im2col/col2im,
   convs) and tile transpose → the rest of `test_ops`. Then cost model + BEAM on hardware for speed.
@@ -457,7 +460,7 @@ simplest kernel, then widen coverage; never finish one step for every op before 
 ## Rules
 - No graph repair in the lowering: if a graph shape is awkward, fix storage or tag the op upstream of `lower_sink`.
 - Decisions are opts, mechanics are derived, emission only reads axis types and staged buffers.
-- Tile padding holds garbage (sim NaN-poisons it). An in-tile PADTO gate may be dropped only where padded lanes never
+- Tile padding holds garbage. An in-tile PADTO gate may be dropped only where padded lanes never
   reach a kept value (store destinations, elementwise into padded output lanes). Where a padded lane reaches a REDUCE
   (sum, max, matmul K), keep it as an identity select or a zero-padded unpack the packer guarantees.
 - Every step between `lower_sink` and isel is a `graph_rewrite` with a PatternMatcher. No Python walk that both
@@ -470,7 +473,7 @@ simplest kernel, then widen coverage; never finish one step for every op before 
 - **SrcA/SrcB are FIFOs.** The FPU takes Src banks in the order trisc0 unpacked them, not by identity, and an FPU op clears
   their dvalid. So an `UNPACK(srca|srcb)` belongs to exactly one FPU op (`TileStage.consumer` keeps hash-consing from merging
   two), and trisc0's unpacks per port must be in trisc1's FPU order: role programs order such an unpack as its FPU op, and
-  `verify_channels` checks both. (The `x**3` hang: two FPU ops shared one hash-consed SrcB unpack.)
+  `verify_src_fifos` checks both. (The `x**3` hang: two FPU ops shared one hash-consed SrcB unpack.)
 - **Register values live one iteration.** Dst alternates halves every iteration of its buffer's loops, and Src banks are
   consumed: anything a trisc1 op reads from a register (unpacks, the ones row, a MOVB2D broadcast, an ELW/SFPU value) is
   produced in that op's loops (`pm_operand_loops`), even when it is loop-invariant. Only an accumulator outlives its loops.

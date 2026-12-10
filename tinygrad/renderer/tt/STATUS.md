@@ -19,8 +19,8 @@ the ADC W counter). Gathers off the tile grid still fail to lower (DESIGN.md "Ga
 5. TT ops (`ops.select_stage`): IN, OUT (stream engine), FILL, UNPACK, FPU (ELW*, GAPOOL, GMPOOL, MOVB2D, MOVA2D), SFPU, PACK.
 6. Roles: fixed by op: trisc0 unpack + fill, trisc1 FPU + SFPU, trisc2 pack; BRISC/NCRISC a stream stub + table.
 7. Sync (`ops.insert_sync`, PMs): CB / UNPACK_TO_DEST / MATH_PACK channels; buffer-loop iteration, first/last gating (blocks too).
-8. Verify: channel-count sim (no loop modelling yet), SrcA/SrcB FIFO order and single-consumer checks.
-9. Isel: still a Python walk (`isel.emit_role` + `select_*`), not ISARenderer matchers; config hoisted per role.
+8. Verify: SrcA/SrcB FIFO order and single-consumer checks (`verify_src_fifos`); sync, deadlock and values are checked by running.
+9. Isel: `isel.role_graph` (order, loops, gates as `Issue`s) then `pm_isel`, a PatternMatcher, selects each; config hoisted per role.
 
 ## Failure buckets (count: message)
 - 35 matmul/conv (by design, dedicated session).
@@ -40,8 +40,8 @@ the ADC W counter). Gathers off the tile grid still fail to lower (DESIGN.md "Ga
 None in test_ops. A hang fails in 2 s and the cores reboot; `smi.py -r` if a card won't boot.
 
 ## Deviations from DESIGN.md still open
-- isel is a Python walk, not `ISARenderer` matchers; CB depth fixed at 2; one NoC request per tile (no coalescing).
-- Sim (`verify_channels`) doesn't model loops, so loop-structure sync bugs are only caught on hardware.
+- CB depth fixed at 2; one NoC request per tile (no coalescing).
+- No ttsim path yet: sync, deadlock and values are only checked on a card.
 - Reductions over a small output run on few cores (no split-K / split_reduceop tuning).
 
 ## Next steps
@@ -49,4 +49,4 @@ None in test_ops. A hang fails in 2 s and the cores reboot; `smi.py -r` if a car
 2. Masked gathers (padding: fill the gated datums), per-datum gathers past 64 runs (pooling, flip, diagonal).
 3. Integer reductions and broadcasts on the SFPU path; prod reductions; reductions split across cores.
 4. Exact fp32 data movement for expand/transpose (gather or unpack-to-Dst instead of Src registers).
-5. Loop-aware channel sim; isel as matchers; CB depth from the cost model; NoC coalescing across tiles.
+5. A ttsim path (like MOCKGPU); CB depth from the cost model; NoC coalescing across tiles.

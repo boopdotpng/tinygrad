@@ -157,7 +157,10 @@ def eval_uop_sink(sink:UOp, bufs:dict[int, np.ndarray], scalar_args:dict[int, in
     elif u.op is Ops.RANGE:
       if u in coords: res = LaneVal(np.asarray(coords[u]), ())
       else: res = LaneVal(np.arange(u.src[0].arg, dtype=_np_dtype(u.dtype)), (u,))
-    elif u.op is Ops.INDEX and u.src[0].op is Ops.STAGE: res = value(u.src[0].src[0])
+    elif u.op is Ops.INDEX and u.src[0].op is Ops.STAGE:
+      res = value(u.src[0].src[0])
+      # a pack with the packer's ReLU writes datums <= 0 as zero (NaN passes)
+      if getattr(u.src[0].arg, "relu", False): res = LaneVal(np.where(res.arr <= 0, np.zeros_like(res.arr), res.arr), res.axes)
     elif u.op is Ops.INDEX:
       buf, indices, valid, _, axes = access(u)
       arr = np.zeros(valid.shape, dtype=buf.dtype)

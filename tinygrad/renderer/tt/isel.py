@@ -503,7 +503,9 @@ def select_sfpu(s:Step, x:UOp):
 def select_pack(s:Step, x:UOp):
   p, n = s.p, prod(tile_ins(x).shape)
   (src,) = tile_operands(x.src_without_body[0])
-  p.words(*_pack_config(cb_dtype(x), dtypes.float))
+  # the ReLU stage is read as datums pass through the packer, not when a PACR starts: the write waits for the packer (tt-isa PACR.md)
+  relu = config(cfg.MATH.relu_mode(int(tile_ins(x).relu)), pre_stall=(tensix.Stall.CFG, tensix.Wait.PACK0))
+  p.words(*_pack_config(cb_dtype(x), dtypes.float), relu)
   row = s.dst_base(src) + _cc(s.res.dst[src])
   p.push(imm_word(tensix.SETADC, row >> _cc(6), counters=tensix.Adc.PACK, dim=3))
   p.push(imm_word(tensix.SETADC, row & _cc(63), counters=tensix.Adc.PACK, dim=1))

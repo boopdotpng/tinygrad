@@ -155,6 +155,7 @@ class TileStage(StageOpts):
   # how a SrcB operand with fewer lanes than its FPU op is read (ELW SrcB broadcast, see `read_mode`)
   bcast: str = ""
   transpose: bool = False   # a SrcA unpack transposes the tile (unpacker 0 only)
+  relu: bool = False        # a pack zeroes datums <= 0 on their way to L1 (`packer_relu`)
 
 def lanes(u:UOp):
   return tuple(sorted((r for r in u.ranges if r.axis_type is AxisType.UPCAST), key=lambda r:r.axis_id))
@@ -169,9 +170,9 @@ def storage_lanes(idx):
     return int(delta.vmin)
   return tuple(sorted(lanes(idx), key=stride, reverse=True))
 
-def stage(v, engine, axes, consumer=b"", bcast="", transpose=False):
+def stage(v, engine, axes, consumer=b"", bcast="", transpose=False, relu=False):
   space = AddrSpace.LOCAL if engine in ("read", "pack") else AddrSpace.REG
-  return v.stage(*axes, arg=TileStage(None,space,engine=engine,consumer=consumer,bcast=bcast,transpose=transpose)).index(*axes)
+  return v.stage(*axes, arg=TileStage(None,space,engine=engine,consumer=consumer,bcast=bcast,transpose=transpose,relu=relu)).index(*axes)
 
 def is_stage(x): return x.op is Ops.INDEX and x.src[0].op is Ops.STAGE
 
@@ -349,13 +350,26 @@ def same_phase(a:UOp, b:UOp, axes) -> bool:
   d = ((off(a) - off(b)) % 64).simplify()
   return d.op is Ops.CONST and d.arg == 0
 
+def packer_relu(v:UOp) -> UOp|None:
+  """x for a stored float relu, `max(x, 0)` (what symbolic makes of `(x > 0).where(x, 0)`) or the WHERE itself: the packer's
+  ZERO_RELU writes datums <= 0 as zero on their way to L1 (tt-isa Packers/ReLU.md), so the ReLU costs no SFPU program."""
+  if v.dtype not in FLOATS: return None
+  if v.op is Ops.MAX:
+    zero = [i for i,s in enumerate(v.src) if const_arg(s) == 0]
+    return v.src[1-zero[0]] if zero else None
+  if v.op is not Ops.WHERE or const_arg(v.src[2]) != 0: return None
+  c, x = v.src[0], v.src[1]
+  return x if c.op is Ops.CMPLT and const_arg(c.src[0]) == 0 and c.src[1] is x else None
+
 def pack_store(ctx, idx, v):
   plan = ctx
   axes = storage_lanes(idx)
   if v.dtype in dtypes.weaks: v = v.ccast(idx.dtype)
+  relu = (x:=packer_relu(v)) is not None
+  if x is not None: v = x
   # data movement: a tile read in the output's lane order is written back from its L1 slot, no compute; any other read of the
   # same datum size is gathered into the slot run by run
-  if is_read(v) and v.dtype.itemsize == idx.dtype.itemsize:
+  if is_read(v) and v.dtype.itemsize == idx.dtype.itemsize and not relu:
     # the engine writes a slot from where its read landed: the read's 64-byte phase must be the write's. Otherwise the TRISCs copy
     # the tile, unpacking it at its phase (a slice at an element offset)
     if contiguous(v, axes) and same_phase(v, idx, axes): return idx.store(stage(v, "read", axes))
@@ -366,7 +380,7 @@ def pack_store(ctx, idx, v):
   v = place(v, axes, plan)
   # a staged block is row-major over its lanes: the stored tile must be too (a row in Dst can't be packed as a column)
   if v.src[1:] != axes or any(lane_stride(idx, r) != lane_stride(v, r) for r in axes): raise KernelOptError("TT pack needs tile transpose")
-  return idx.store(stage(v,"pack",axes))
+  return idx.store(stage(v,"pack",axes,relu=relu))
 
 pm_output = PatternMatcher([(UPat(Ops.INDEX, name="idx").store(UPat.var("v")), pack_store)])
 

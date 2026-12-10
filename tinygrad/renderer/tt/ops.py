@@ -20,6 +20,7 @@ class TileInstruction:
   consumer: bytes = b""   # a SrcA/SrcB UNPACK feeds exactly one FPU op (`TileStage.consumer`)
   bcast: str = ""         # a SrcB UNPACK's broadcast: "", "row", "col" (a row vector transposed into column 0), "scalar"
   transpose: bool = False # a SrcA UNPACK transposes the tile
+  relu: bool = False      # a PACK writes datums <= 0 as zero (the packer's ZERO_RELU)
 
 # The NoC is not codegen: an IN is a CB the firmware's stream engine fills from a buffer (BRISC, NoC0) and an OUT a buffer it
 # drains a CB to (NCRISC, NoC1); `streams.py` derives the table from them. The engine walks each stream independently, so each
@@ -77,7 +78,8 @@ def select_stage(idx, st):
   elif mode == "sfpu": op, args = TTOps.SFPU, (value,)
   elif mode == "pack": op, args = TTOps.PACK, (value,)
   else: raise KernelOptError(f"TT unknown stage engine {mode}")
-  ret = UOp.ins(TileInstruction(op, shape, mode, consumer=st.arg.consumer, bcast=st.arg.bcast, transpose=st.arg.transpose), args, idx.dtype)
+  a = st.arg
+  ret = UOp.ins(TileInstruction(op, shape, mode, consumer=a.consumer, bcast=a.bcast, transpose=a.transpose, relu=a.relu), args, idx.dtype)
   return ret.end(*end) if end else ret
 
 def select_write(idx, value):

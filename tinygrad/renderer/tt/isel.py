@@ -17,7 +17,7 @@ from tinygrad.renderer.tt.isa import ins, immediate, modify
 from tinygrad.renderer.tt.lower import is_block
 from tinygrad.renderer.tt.ops import (Channel, ChannelInstruction, TTOps, code, const_arg, event_owner, role_programs, tile_gate, tile_ins,
                                       tile_operands)
-from tinygrad.renderer.tt.rv32 import RVOps, _cc
+from tinygrad.renderer.tt.rv32 import GATE, RVOps, _cc
 from tinygrad.renderer.tt.tiles import FMT, _pack_config, _unpack_sets
 from tinygrad.runtime.autogen.tt import cfg, hw, tensix
 from tinygrad.uop.ops import AxisType, GroupOp, Ops, PatternMatcher, UOp, UPat, graph_rewrite
@@ -108,8 +108,17 @@ def allocate(sink:UOp) -> Resources:
 def _dep(dep:UOp) -> tuple[UOp, ...]: return (UOp(Ops.NOOP, src=(dep,)),)
 
 class Chain:
-  """One role's program: each word depends on the one before it, so the linearizer keeps program order."""
-  def __init__(self, uid:itertools.count): self.dep, self.uid = UOp(Ops.NOOP), uid
+  """One role's program: each side effect (a Tensix word, a store, a spin) depends on the one before it, the role's ordering token.
+  A loop's RANGE stays pure (its source is only its bound) while the program is built, so selection may simplify and substitute
+  addresses over it freely; the body's first word depends on the token and the RANGE, and its END closes it. `control_flow` then
+  orders each RANGE after the token it was opened at, the way tinygrad's `add_control_flow` does, as the last step."""
+  def __init__(self, uid:itertools.count):
+    self.dep, self.uid = UOp(Ops.NOOP), uid
+    self.opened: dict[UOp, UOp] = {}   # RANGE -> the token it was opened at
+  def open(self, rng:UOp) -> UOp:
+    self.opened[rng] = self.dep
+    self.dep = UOp(Ops.NOOP, src=(self.dep, rng))
+    return rng
   def __call__(self, u:UOp) -> UOp:
     self.dep = u
     return u
@@ -127,14 +136,23 @@ class Chain:
     self(UOp.ins(RVOps.ANDI, (self.lw(hw.PC_BUF+4), _cc(0)), dtypes.int32))
   def spin(self, addr:int, done):
     """Re-read the word at `addr` until done(value)."""
-    loop = UOp.range(UOp(Ops.NOOP).after(self.dep), next(self.uid), dtype=dtypes.void)
-    self.dep = loop
+    loop = self.open(UOp.loop(next(self.uid)))
     self.fence()
     cur = self.lw(addr)
     self.dep = cur.backedge(loop, done(cur).logical_not())
   def loop(self, bound:UOp|int, axis_type=AxisType.LOOP) -> UOp:
-    return self(UOp.range((_cc(bound) if isinstance(bound, int) else bound).after(self.dep), next(self.uid), axis_type, dtype=dtypes.int32))
-  def end(self, r:UOp): self(self.dep.end(r))
+    return self.open(UOp.range(_cc(bound) if isinstance(bound, int) else bound, next(self.uid), axis_type, dtype=dtypes.int32))
+  def gate(self, cond:UOp) -> UOp|None:
+    """Run the words until the matching `end` only if `cond`: a 0/1-trip RANGE tagged `GATE`, so the linearizer scopes the values
+    inside it like a loop's, which RV32 renders as one branch around the body (no counter). None if `cond` is always true."""
+    if (c:=const_arg(cond)) is not None and c: return None
+    r = UOp.range(cond.cast(dtypes.int32), next(self.uid), dtype=dtypes.int32)
+    return self.open(r.replace(arg=(*r.arg, GATE)))
+  def control_flow(self, sink:UOp) -> UOp:
+    """Each RANGE after the token it was opened at (its bound wrapped in AFTER, as `add_control_flow` orders sibling loops)."""
+    return sink.substitute({r:r.replace(src=(r.src[0].after(dep),)) for r,dep in self.opened.items()}, name="tt role control flow")
+  def end(self, r:UOp|None):
+    if r is not None: self(self.dep.end(r))
   def l1_reg(self, addr:UOp, gpr:int):
     """An L1 address as the unpacker/packer config takes it: in 16-byte units, minus one."""
     self.dma_reg((addr >> _cc(4)) - _cc(1), gpr)
@@ -335,11 +353,11 @@ def masked_unpack(s:Step, x:UOp, value:UOp, n:int, dt):
   nc = lane_prefix(m, col_lane) if col_lane in mask.ranges else _cc(cols)
   # a whole face needs no fill; a smaller tile always does (the pool reads every row of the face)
   whole = (nr.eq(rows) & nc.eq(cols)) if rows*cols == 256 else UOp.const(False, dtypes.bool)
-  full = s.p.loop(whole.cast(dtypes.int32))
+  full = s.p.gate(whole)
   p.words(ins(tensix.SETADCXX, counters=tensix.Adc.UNPACK0, x_end=n-1), ins(tensix.STALLWAIT, stall=tensix.Stall.UNPACK, wait=tensix.Wait.TRISC_CFG),
           ins(tensix.UNPACR, unpacker=0, steps=1, per_ctx=1, set_dvalid=1, last=1))
   p.end(full)
-  part = s.p.loop(whole.logical_not().cast(dtypes.int32))
+  part = s.p.gate(whole.logical_not())
   p.word(ins(tensix.UNPACR_NOP, unpacker=0, bank_clear=1, fill_neg_inf=int(fill == -math.inf), mode=1))
   if col_lane not in mask.ranges and not i.transpose:
     p.push(imm_word(tensix.SETADCXX, (nr*_cc(cols) - _cc(1)) << _cc(10), counters=tensix.Adc.UNPACK0))
@@ -388,10 +406,10 @@ def select_pool(s:Step, x:UOp):
   p.push(imm_word(tensix.SETC16, s.dst_base(x), word=cfg.THREAD.dst_offset.word))
   p.words(ins(tensix.SETRWC, mask=15), ins(tensix.STALLWAIT, stall=tensix.Stall.MATH, wait=tensix.Wait.SRCA_VLD|tensix.Wait.SRCB_VLD))
   first = functools.reduce(operator.and_, [s.subs[r].eq(0) for r in acc], UOp.const(True, dtypes.bool)).simplify()
-  g = p.loop(first.cast(dtypes.int32)) if const_arg(first) is None else None
+  g = p.gate(first)
   if i.mode == "GAPOOL": p.word(ins(tensix.ZEROACC, mode=0, fp32=1, addr_mod=4, where=dst))
   else: p.word(ins(tensix.MOVA2D, src=0, addr_mod=4, rows=0, dst=dst))
-  if g is not None: p.end(g)
+  p.end(g)
   if i.mode == "GAPOOL": p.words(ins(tensix.GAPOOL, mode=1, addr_mod=5, dst=dst), ins(tensix.GAPOOL, release=3, mode=1, addr_mod=6, dst=dst))
   else: p.word(ins(tensix.GMPOOL, release=3, addr_mod=4, dst=dst))
 
@@ -569,45 +587,71 @@ def hoisted_config(program:list[UOp], res:Resources, cores:dict) -> list[UOp]:
     SELECT[i.op](Step(p, [(r, _cc(0)) for r in loops], {**cores, **{r:r.const_like(0) for r in loops}}, res), x)
   return [u for u in p.dep.toposort() if u.op is Ops.CALL and isinstance(u.body.arg.code, Configure)]
 
-def emit_role(role:str, program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes, UOp], res:Resources, cores:dict, uid) -> UOp|None:
+def place_events(program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes, UOp], by_key:dict[bytes, UOp],
+                 res:Resources) -> list[tuple[UOp, list[UOp]]]:
+  """Each item of a role program with the loops it runs in. A channel steps once per iteration of its buffer's loops, so an event of
+  an op in more loops (the tiles of a block, an accumulator, a re-read loop-invariant tile) happens on their first (WAIT) or last
+  (SIGNAL) iteration: when those loops are innermost, the event runs outside them, before they open or after they end, rather than
+  gated inside. Within a run of ops in one loop nest the moved WAITs come first and SIGNALs last. That is only moved on a CB whose
+  other end is the stream engine (an IN's consumer, a PACK feeding an OUT): the engine serves every stream independently, so
+  waiting for its slot earlier or freeing ours later never stalls it. Every other event keeps its place and its gate."""
+  def engine_end(e:ChannelInstruction) -> bool:
+    if e.channel.kind != "CB": return False
+    if tile_ins(ops[e.channel.producer]).op is TTOps.IN: return True
+    return (c:=by_key.get(e.channel.consumer)) is not None and tile_ins(c).op is TTOps.OUT
+  items: list[tuple[UOp, list[UOp], list[UOp]]] = []   # (item, its op's loops, the loops it runs in)
+  for x in program:
+    op = owner.get(x, x)
+    need = list(op_loops(op))
+    place = need
+    if isinstance(e:=code(x), ChannelInstruction) and engine_end(e):
+      buf = res.loops[ops[e.channel.producer]]
+      k = next((j for j,r in enumerate(need) if r not in buf), len(need))
+      if all(r not in buf for r in need[k:]) and not any(r in tile_gate(op).ranges for r in need[k:]): place = need[:k]
+    items.append((x, need, place))
+  out: list[tuple[UOp, list[UOp]]] = []
+  i = 0
+  while i < len(items):
+    j = i
+    while j < len(items) and items[j][1] == items[i][1]: j += 1
+    run = items[i:j]
+    moved_wait = sorted([t for t in run if t[2] != t[1] and code(t[0]).op is TTOps.WAIT], key=lambda t:len(t[2]))
+    moved_signal = sorted([t for t in run if t[2] != t[1] and code(t[0]).op is TTOps.SIGNAL], key=lambda t:-len(t[2]))
+    out += [(x, place) for x,_,place in (*moved_wait, *(t for t in run if t[2] == t[1]), *moved_signal)]
+    i = j
+  return out
+
+def emit_role(role:str, program:list[UOp], owner:dict[UOp, UOp], ops:dict[bytes, UOp], by_key:dict[bytes, UOp], res:Resources, cores:dict,
+              uid) -> UOp|None:
   if not program: return None
   p = Chain(uid)
   for ch, sem in res.sems.items():  # the producer sizes its semaphore before its first post
     if any(isinstance(c:=code(x), ChannelInstruction) and c.channel == ch and c.op is TTOps.SIGNAL and not c.free for x in program):
       p.word(ins(tensix.SEMINIT, max=DST_DEPTH, init=0, sems=1 << sem))
   p.words(*hoisted_config(program, res, cores))
-  # selection computes over a bounded variable per open loop, never the loop's RANGE itself: a RANGE's source is the whole word
-  # chain before it, so simplifying or substituting an address that held it would rewrite inside the chain and hash-cons a second
-  # RANGE with the same id (an END closes only one of them). The variables become the RANGEs once the program is complete.
+  # each opening of a graph loop is a fresh RANGE of this program (a role may run one loop twice, after sibling loops)
   open_loops: list[tuple[UOp, UOp]] = []
-  loop_of: dict[UOp, UOp] = {}
-  def open_loop(r:UOp) -> tuple[UOp, UOp]:
-    rng = p.loop(int(r.vmax)+1)
-    loop_of[v:=UOp.variable(f"tt_loop{rng.arg[1]}", 0, int(r.vmax), dtypes.int32)] = rng
-    return r, v
-  for x in program:
+  def open_loop(r:UOp) -> tuple[UOp, UOp]: return r, p.loop(int(r.vmax)+1)
+  for x, need in place_events(program, owner, ops, by_key, res):
     op = owner.get(x, x)
-    need = list(op_loops(op))
-    while open_loops and [o for o,_ in open_loops] != need[:len(open_loops)]: p.end(loop_of[open_loops.pop()[1]])
+    while open_loops and [o for o,_ in open_loops] != need[:len(open_loops)]: p.end(open_loops.pop()[1])
     for r in need[len(open_loops):]: open_loops.append(open_loop(r))
     subs = {**cores, **{o:n.cast(o.dtype) for o,n in open_loops}}
     gate = tile_gate(op).substitute(subs)
     s = Step(p, list(open_loops), subs, res)
     if isinstance(e:=code(x), ChannelInstruction):
-      # a channel steps with its buffer: once per iteration of the loops the buffer is indexed by. An op that runs in more loops
-      # (an accumulator, a consumer re-reading a loop-invariant tile, the tiles of a block) waits on its first iteration of them
-      # and signals on its last.
+      # an event left inside loops its buffer isn't indexed by (`place_events`) runs on their first (WAIT) or last (SIGNAL) iteration
       buf = res.loops[ops[e.channel.producer]]
       edge = [(n, int(o.vmax)) for o,n in open_loops if o not in buf]
       at = (lambda n,_: n.eq(0)) if e.op is TTOps.WAIT else (lambda n,last: n.eq(last))
       gate = functools.reduce(operator.and_, [at(n, last) for n,last in edge], gate)
     gate = gate.simplify()
-    g = p.loop(gate.cast(dtypes.int32)) if gate.vmin != gate.vmax or not gate.vmin else None
+    g = p.gate(gate)
     if isinstance(e, ChannelInstruction): select_event(s, x, s.iter(res.loops[ops[e.channel.producer]]))
     else: SELECT[tile_ins(x).op](s, x)
-    if g is not None: p.end(g)
-  while open_loops: p.end(loop_of[open_loops.pop()[1]])
-  return lower_scalar(p.dep.sink().substitute(loop_of))
+    p.end(g)
+  while open_loops: p.end(open_loops.pop()[1])
+  return lower_scalar(p.control_flow(p.dep.sink()))
 
 def select_roles(sink:UOp) -> tuple[dict[str, UOp], int, int]:
   res = allocate(sink)
@@ -615,7 +659,8 @@ def select_roles(sink:UOp) -> tuple[dict[str, UOp], int, int]:
   owner, programs, uid = event_owner(sink), role_programs(sink), itertools.count(9000)
   # each channel's producer: the op that waits for a free slot and signals a full one
   ops = {e.channel.producer:owner[x] for x in owner if isinstance(e:=code(x), ChannelInstruction) and e.free == (e.op is TTOps.WAIT)}
-  progs = {role:prog for role in ROLES if (prog:=emit_role(role, programs.get(role, []), owner, ops, res, cores, uid)) is not None}
+  by_key = {x.key:x for x in sink.toposort() if tile_ins(x) is not None}
+  progs = {role:prog for role in ROLES if (prog:=emit_role(role, programs.get(role, []), owner, ops, by_key, res, cores, uid)) is not None}
   return progs, res.ctrl_bytes, ncores
 
 def lower_scalar(prog:UOp) -> UOp:

@@ -339,6 +339,17 @@ A block's ops run in the block range, which no buffer is indexed by: their chann
 last (the same rule as an accumulator's), the slot holds the B tiles back to back and tile b's Dst values start b · stride
 rows into the half (`Step.slot`, `Step.dst_base`).
 
+Where an event goes (`isel.place_events`): an event of an op in more loops than its buffer is indexed by runs on their first (WAIT) or
+last (SIGNAL) iteration. When those loops are innermost and the CB's other end is the stream engine (an IN's consumer, a PACK feeding
+an OUT), the event runs outside them instead, WAITs before the loops open and SIGNALs after they end, with no gate: the engine serves
+every stream independently, so waiting earlier or freeing later never stalls it. Other events (Dst semaphores, PACK → UNPACK CBs)
+keep their place inside, under a gate.
+
+Role programs are tinygrad graphs (`isel.Chain`): side effects are ordered by one token per role, a loop's RANGE is pure while the
+program is built (addresses over it simplify and substitute safely) and is ordered after its token at the end, as
+`add_control_flow` does. A gate is a 0/1-trip RANGE tagged `rv32.GATE`, so the linearizer scopes values inside it like any loop's;
+RV32 renders it as one branch around its body and the config tracker treats it as an IF.
+
 ## Performance rules (what sank the previous backend; check these from step 1, not at the end)
 The old backend was correct but slow for three reasons. Each is a hard rule, checked in step 8 and by tests.
 1. **Coalesce NoC traffic: requests of ≥ 512 B, ideally 2–4 KiB.** Measured (boop-docs `notes/noc_findings.md`):

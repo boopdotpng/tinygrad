@@ -61,6 +61,9 @@ def _imm_val(x:UOp) -> int: return int(_strip_cast(x).arg)
 def _fits12(v:int) -> bool: return -2048 <= v <= 2047
 def _cc(v:int) -> UOp: return UOp.cconst(v, dtypes.int32)
 def _label(x:UOp) -> UOp: return UOp.ins(RVOps.LABEL, (x,), dtypes.void)
+# a RANGE whose arg ends in GATE runs 0 or 1 times (its bound is a condition): a branch around its body, no counter
+GATE = "if"
+def is_gate(r:UOp) -> bool: return r.op is Ops.RANGE and r.arg[-1] == GATE
 
 def rv_li_words(rd:int, val:int) -> list[int]:
   """Load arbitrary 32-bit integer into `rd` in 1-2 RV32 instructions."""
@@ -256,16 +259,26 @@ def _lower_if(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
     ins.append(cond)
   return x, ins + [UOp.ins(RVOps.BEQ, (x, cond, ZERO), dtypes.void)]
 
+def _lower_gate(ctx:LinearContext, x:UOp) -> tuple[UOp, list[UOp]]:
+  cond = _mov_imm(x.src[0].without_after)
+  ins: list[UOp] = []
+  if cond.op is Ops.CALL and vdef(cond, ctx.ren) is None:
+    cond = UOp.ins(cond.body.arg.code, cond.src_without_body, cond.dtype, *vreg(next(ctx.vregs), cond.dtype, ALLOC_GPR))
+    ins.append(cond)
+  # no loop variable: the body never reads it. Its END is the label the branch skips to
+  return x, ins + [x, UOp.ins(RVOps.BEQ, (_label(x), cond, ZERO), dtypes.void)]
+
 _PRE_REGALLOC = PatternMatcher([
   (UPat().backedge(UPat(), UPat.var("m"), name="x"), lambda x,m: (x, [UOp.ins(RVOps.BNE, (x.src[1], m, ZERO), dtypes.void)])),
   (UPat(Ops.CALL, name="x"), _alloc_vregs),
-  (UPat(Ops.RANGE, name="x"), _lower_range),
+  (UPat(Ops.RANGE, name="x"), lambda ctx,x: _lower_gate(ctx, x) if is_gate(x) else _lower_range(ctx, x)),
   (UPat(Ops.END, src=(UPat(), UPat(Ops.AFTER, name="c")), name="x"), _lower_end),
   (UPat(Ops.IF, name="x"), _lower_if),
   (UPat(Ops.ENDIF, name="x"), lambda x: (x, [_label(x.src[0])])),
 ])
 
 _POST_REGALLOC = PatternMatcher([
+  (UPat(Ops.END, name="x"), lambda x: (x, [_label(_label(x.src[1]))]) if is_gate(x.src[1]) else None),
   (UPat(Ops.END, name="x"), lambda x: (x, [UOp.ins(RVOps.J, (x.src[1],), dtypes.void), _label(_label(x.src[1]))])),
 ])
 

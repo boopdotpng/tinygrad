@@ -148,9 +148,13 @@ def config(*fields:cfg.Set, pre_stall:tuple[int,int]|None=None) -> UOp:
   return UOp.ins(Configure(fields, pre_stall), (), dtypes.void)
 
 def lower_config(stream:list[UOp]) -> list[UOp]:
+  from tinygrad.renderer.tt.rv32 import is_gate
   state, out = StateTracker(), list[UOp]()
   for u in stream:
-    if u.op is Ops.RANGE: state.loop_enter()
+    # a gate (a 0/1-trip RANGE, `rv32.is_gate`) is an IF: its body may not run, and it never repeats
+    if u.op is Ops.RANGE and is_gate(u): state.if_enter()
+    elif u.op is Ops.END and is_gate(u.src[1]): state.if_exit()
+    elif u.op is Ops.RANGE: state.loop_enter()
     elif u.op is Ops.END:
       state.loop_back(out)
       state.loop_exit()
